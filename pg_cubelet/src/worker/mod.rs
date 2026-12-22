@@ -706,8 +706,8 @@ fn pause(duration: Duration) -> bool {
     true
 }
 
-/// Pins what a database's owner could set for its sessions: the
-/// `search_path`, as statements run as a table's owner
+/// Pins two settings a database's owner could set for its sessions:
+/// the `search_path`, as statements run as a table's owner
 /// ([`top_level`]) fire event triggers, which must not resolve names
 /// in a schema that owner controls; and the isolation level, as a
 /// check under a lock must see what was committed before it.

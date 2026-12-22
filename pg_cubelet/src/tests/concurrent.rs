@@ -2301,6 +2301,66 @@ fn the_worker_pins_what_a_databases_owner_can_set() {
     assert_eq!(setting("search_path"), "pg_catalog, pg_temp");
 }
 
+/// And not for one transaction: the rebuild after a check, with the
+/// table's owner as its user, is at READ COMMITTED too.
+#[pg_test]
+fn the_workers_rebuild_is_at_read_committed() {
+    let db = "cubelet_worker_isolation";
+    let (conninfo, _) = drifted_schedule(db);
+    dblink_exec(
+        &conninfo,
+        r#"
+            CREATE TABLE seen (
+                isolation TEXT
+            );
+
+            CREATE FUNCTION see() RETURNS EVENT_TRIGGER
+                LANGUAGE plpgsql
+                SECURITY DEFINER
+                AS $f$
+            BEGIN
+                INSERT INTO public.seen
+                VALUES
+                    (CURRENT_SETTING('transaction_isolation'));
+            END
+            $f$;
+
+            CREATE EVENT TRIGGER see_reindex ON ddl_command_end
+                WHEN TAG IN ('REINDEX')
+                EXECUTE FUNCTION see()
+        "#,
+    );
+    dblink_exec(
+        &conninfo,
+        &format_sql(
+            "ALTER DATABASE %I SET default_transaction_isolation = \
+             'serializable'",
+            &[&db],
+        ),
+    );
+    let (worker, _) = start_round(db);
+    worker.wait_for_shutdown().expect("the round ended");
+    let seen = |isolation: &str| {
+        dblink_i64(
+            &conninfo,
+            &format_sql(
+                r#"
+                    SELECT COUNT(*)
+                    FROM seen
+                    WHERE
+                        isolation = %L
+                "#,
+                &[&isolation],
+            ),
+        )
+    };
+    assert_eq!(
+        (seen("read committed"), seen("serializable")),
+        (1, 0)
+    );
+    drop_scratch(db);
+}
+
 /// A round reads the searches Postgres counted, of other sessions.
 #[pg_test]
 fn a_round_reads_the_searches_postgres_counted() {

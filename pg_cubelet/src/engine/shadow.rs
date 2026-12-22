@@ -68,7 +68,7 @@ const TRUTH_PROBES: usize = 4;
 const MIN_TRUTH_PROBES: usize = 64;
 /// Candidates rescored for them, at least and at most: an index's
 /// own pool goes to 100,000 (`rescore_multiplier`), and rescoring
-/// twice that many a query would cost more than a rebuild.
+/// twice that many a query could cost more than a rebuild.
 const TRUTH_POOL: usize = 400;
 const MOST_TRUTH_POOL: usize = 4_000;
 

@@ -22,7 +22,7 @@ use pgrx::pg_sys;
 use super::buffer::{OpenIndex, corrupt};
 use super::filter::FilterKind;
 use super::metric::{Metric, exact_key, exact_key_fp16s};
-use crate::{spi::format_sql, vector::Components};
+use crate::{opclass::VectorType, spi::format_sql, vector::Components};
 
 /// The indexed table, the index's OID and the scan's snapshot, for
 /// `'scan`.
@@ -99,67 +99,89 @@ impl Drop for OpenTable {
     }
 }
 
-/// Hands `each` the vectors in column `attnum` (a `halfvec` for
-/// `half`) of the rows of `table` the active snapshot sees, NULLs
-/// left out, until it breaks. A plain scan: no planner and no
-/// function but pgvector's own type.
-///
-/// # Safety
-/// `table` is a table or materialized view the caller holds a lock
-/// on, and column `attnum` of it, under that lock, a `halfvec` if
-/// `half`, else a `vector`, or a domain over it. A snapshot is
-/// active.
-pub(crate) unsafe fn scan_vectors(
+/// Hands `each` the vectors in column `attnum` of the rows of `table`
+/// the active snapshot sees, NULLs left out, until it breaks. A plain
+/// scan: no planner and no function but pgvector's own type `ty`, a
+/// `vector` or `halfvec`. False, and nothing read, unless `table` is
+/// a table or materialized view and its column is of `ty` or a domain
+/// over it: checked here, under a lock of the scan's own, as the
+/// bytes are parsed by it.
+pub(crate) fn scan_vectors(
     table: pg_sys::Oid,
     attnum: i16,
-    half: bool,
+    ty: pg_sys::Oid,
     mut each: impl FnMut(
         Result<Components<'_>, crate::vector::Malformed>,
     ) -> ControlFlow<()>,
-) {
-    // SAFETY: the caller's; the scan and the slot are ended below,
-    // or by the abort after an ERROR.
-    unsafe {
-        let no_lock = pg_sys::NoLock as pg_sys::LOCKMODE;
-        let rel = pg_sys::table_open(table, no_lock);
-        let scan = pg_sys::table_beginscan(
-            rel,
-            pg_sys::GetActiveSnapshot(),
-            0,
-            std::ptr::null_mut(),
-            pg_sys::ScanOptions::SO_NONE,
-        );
-        let slot =
-            pg_sys::table_slot_create(rel, std::ptr::null_mut());
-        while pg_sys::table_scan_getnextslot(
-            scan,
-            pg_sys::ScanDirection::ForwardScanDirection,
-            slot,
-        ) {
-            pgrx::check_for_interrupts();
-            let mut null = true;
-            let datum =
-                pg_sys::slot_getattr(slot, attnum as i32, &mut null);
-            if null {
-                continue;
-            }
-            // `Err` before `each` has run, so it runs once.
-            let flow = match crate::vector::with_components(
-                datum,
-                half,
-                |v| each(Ok(v)),
-            ) {
-                Ok(flow) => flow,
-                Err(malformed) => each(Err(malformed)),
-            };
-            if flow.is_break() {
-                break;
-            }
-        }
-        pg_sys::ExecDropSingleTupleTableSlot(slot);
-        pg_sys::table_endscan(scan);
-        pg_sys::table_close(rel, no_lock);
+) -> bool {
+    let Some(vector_type) = VectorType::of_column(ty) else {
+        return false;
+    };
+    let half = vector_type == VectorType::Halfvec;
+    // SAFETY: `try_table_open` takes any OID.
+    let rel = unsafe { pg_sys::try_table_open(table, ACCESS_SHARE) };
+    if rel.is_null() {
+        return false;
     }
+    // SAFETY: an open relation's `rd_rel`.
+    let kind =
+        unsafe { crate::pg::char_byte((*(*rel).rd_rel).relkind) };
+    let column = crate::pg::column_type(table, attnum);
+    // A dropped column has no type.
+    let scannable = matches!(kind, b'r' | b'm')
+        && column != pg_sys::InvalidOid
+        && crate::pg::base_type(column) == ty;
+    if scannable {
+        // SAFETY: a relation with a table's storage, open and locked,
+        // and its column's type, checked above under that lock; the
+        // scan and the slot are ended below, or by the abort after an
+        // ERROR.
+        unsafe {
+            let scan = pg_sys::table_beginscan(
+                rel,
+                pg_sys::GetActiveSnapshot(),
+                0,
+                std::ptr::null_mut(),
+                pg_sys::ScanOptions::SO_NONE,
+            );
+            let slot =
+                pg_sys::table_slot_create(rel, std::ptr::null_mut());
+            while pg_sys::table_scan_getnextslot(
+                scan,
+                pg_sys::ScanDirection::ForwardScanDirection,
+                slot,
+            ) {
+                pgrx::check_for_interrupts();
+                let mut null = true;
+                let datum = pg_sys::slot_getattr(
+                    slot,
+                    attnum as i32,
+                    &mut null,
+                );
+                if null {
+                    continue;
+                }
+                // `Err` before `each` has run, so it runs once.
+                let flow = match crate::vector::with_components(
+                    datum,
+                    half,
+                    |v| each(Ok(v)),
+                ) {
+                    Ok(flow) => flow,
+                    Err(malformed) => each(Err(malformed)),
+                };
+                if flow.is_break() {
+                    break;
+                }
+            }
+            pg_sys::ExecDropSingleTupleTableSlot(slot);
+            pg_sys::table_endscan(scan);
+        }
+    }
+    // SAFETY: opened above.
+    unsafe { pg_sys::table_close(rel, ACCESS_SHARE) };
+
+    scannable
 }
 
 impl<'scan> Heap<'scan> {

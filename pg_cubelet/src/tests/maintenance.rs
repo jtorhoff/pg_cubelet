@@ -1959,7 +1959,7 @@ fn a_round_reads_queries_without_running_their_owners_code() {
                 id BIGINT,
                 embedding VECTOR(16)
             )
-                PARTITION BY RANGE (id);
+            PARTITION BY RANGE (id);
 
             CREATE MATERIALIZED VIEW plain_sample AS
             SELECT *
@@ -2019,6 +2019,10 @@ fn a_round_reads_queries_without_running_their_owners_code() {
                 && w.contains(
                     "ALTER INDEX public.plain_idx SET \
                      (calibration_queries"
+                )
+                && w.contains(
+                    "ALTER INDEX public.plain_idx RESET \
+                     (calibration_queries);"
                 )),
             "{what}: {warned:?}"
         );
@@ -2120,6 +2124,7 @@ fn a_round_refuses_queries_it_cannot_scan() {
 /// indexed type any more (altered before the lock) is not read.
 #[pg_test]
 fn a_scan_reads_no_column_of_another_type() {
+    use crate::engine::calibration_queries::{Column, scan};
     install_am_opclasses();
     run_sql(
         r#"
@@ -2141,21 +2146,28 @@ fn a_scan_reads_no_column_of_another_type() {
     let table = oid("SELECT 'retyped'::REGCLASS::OID");
     let vector = oid("SELECT 'VECTOR'::REGTYPE::OID");
     let halfvec = oid("SELECT 'HALFVEC'::REGTYPE::OID");
-    let scan = |attnum, ty| {
+    let scan = |attnum, ty, dim, limit| {
+        let column = Column {
+            attnum,
+            name: "embedding".into(),
+            type_name: String::new(),
+            typmod: -1,
+            is_vector: true,
+            is_domain: false,
+        };
         // The test's statement began before the rows were there.
         crate::pg::with_latest_snapshot(|| {
-            // SAFETY: a table of this transaction, which so has it
-            // locked, under the snapshot above.
-            unsafe {
-                crate::engine::calibration_queries::scan(
-                    table, "retyped", attnum, ty, 8, 7, 100,
-                )
-            }
+            scan(table, "retyped", &column, ty, dim, 7, limit)
         })
     };
+    let int8 = oid("SELECT 'BIGINT'::REGTYPE::OID");
 
-    for (attnum, ty) in [(1, vector), (2, vector), (3, vector)] {
-        let error = scan(attnum, ty).unwrap_err();
+    // Another type, none (no such column), and one that is the
+    // column's but no vector.
+    for (attnum, ty) in
+        [(1, vector), (2, vector), (3, vector), (1, int8)]
+    {
+        let error = scan(attnum, ty, 8, 100).unwrap_err();
         assert_eq!(
             error.code,
             PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH,
@@ -2163,8 +2175,22 @@ fn a_scan_reads_no_column_of_another_type() {
         );
         assert!(error.message.contains("changed type"), "{error:?}");
     }
-    let read = scan(2, halfvec).expect("its own type").unwrap();
+    let read = scan(2, halfvec, 8, 100).expect("its type").unwrap();
     assert_eq!(read.len(), 60);
+
+    // Refused as it is read: none is drawn to be checked after.
+    let error = scan(2, halfvec, 4, 0).unwrap_err();
+    assert!(error.message.contains("has 8 dimensions"), "{error:?}");
+    assert_eq!(
+        error.hint.as_deref(),
+        Some(
+            "Re-embed or delete such rows: SELECT * FROM retyped \
+             WHERE vector_dims(embedding) <> '4';"
+        )
+    );
+    run_sql(
+        "SELECT * FROM retyped WHERE vector_dims(embedding) <> '4'",
+    );
 }
 
 /// The worker's scan reads a `halfvec` as one, and draws as many as
@@ -2270,6 +2296,11 @@ fn a_schedule_of_another_kind_of_index_fails() {
         "#,
     );
     assert_eq!(shown, Ok(Some("other_btree".to_string())));
+    // What it says to run ends the schedule.
+    let error = error.unwrap();
+    let at = error.find("DELETE FROM").expect("the statement");
+    run_sql(&error[at..]);
+    assert_eq!(schedules_where("TRUE"), 0);
 }
 
 /// A cancel raised in a round's own REINDEX, by a view of the

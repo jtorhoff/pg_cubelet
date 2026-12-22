@@ -226,9 +226,11 @@ report, and the first round after charges the searches made meanwhile. What the 
   With `track_counts` off, for the server, a database or a role, those searches are not counted and prompt no
   rebuild: `cubelet.doctor()` warns, and so does the worker unless only another role has it off.
 - **It runs no code of the table's owner to test an index**, since that could hold up or end the worker for
-  every table. So `calibration_queries` must be a table or a **materialized view**: for a plain view, or a table
-  with row security, partitions or child tables, or over 800 MB, it tests on rows of the indexed table and
-  warns in the server log. (`cubelet.index_overread` reads them all.)
+  every table. So `calibration_queries` must be a table or a populated **materialized view**, every query in it
+  of the index's dimension. For a plain view, for a table with row security, partitions or child tables, over
+  800 MB, or with one vector of another dimension, it tests on rows of the indexed table and warns in the
+  server log. (`cubelet.index_overread` and a build read a plain view and such tables too, and notice only a
+  vector they draw.)
 - **Known limitation: its rebuilds do run that code.** A rebuild reads whatever `calibration_queries` names, as
   the table's owner and with no time limit, so a view that is slow, never ends or ends the session holds up or
   stops maintenance of every index in the database. Name a table or a materialized view. To get out of it, set

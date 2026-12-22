@@ -38,7 +38,6 @@ use crate::{
         wrong_state, wrong_type,
     },
     guard::{self, Caught, sqlstate},
-    opclass::VectorType,
     vector::{Components, Malformed},
     spi::format_sql,
 };
@@ -364,29 +363,22 @@ pub(crate) fn choose_column<'a>(
     }
 }
 
-fn check_dim(
-    table: &str,
-    got: usize,
-    dim: usize,
-) -> Result<(), SqlError> {
-    if got == dim {
-        return Ok(());
-    }
-
-    Err(wrong_type(about(format!(
-        "a query in \"{table}\" has {got} dimensions, the index has \
-         {dim}"
-    )))
-    .hint("Embed the queries with the model of the indexed column."))
-}
-
 /// A query must have the index's dimension and finite components.
 pub(crate) fn check_vector(
     table: &str,
     vector: &[f32],
     dim: usize,
 ) -> Result<(), SqlError> {
-    check_dim(table, vector.len(), dim)?;
+    if vector.len() != dim {
+        return Err(wrong_type(about(format!(
+            "a query in \"{table}\" has {} dimensions, the index \
+             has {dim}",
+            vector.len()
+        )))
+        .hint(
+            "Embed the queries with the model of the indexed column.",
+        ));
+    }
     if let Some(at) = first_non_finite(vector) {
         let what = if vector[at].is_nan() {
             "NaN"
@@ -753,20 +745,16 @@ fn fetch(
                 dim,
             )?;
             may_read(column)?;
-            // SAFETY: locked above, and what `may_be_scanned` lets
-            // through; the snapshot is this closure's.
-            let scanned = unsafe {
-                scan(
-                    relid,
-                    &name,
-                    column.attnum,
-                    indexed_type,
-                    dim,
-                    seed,
-                    limit,
-                )
-            };
-            let vectors = scanned?.ok_or_else(|| {
+            let vectors = scan(
+                relid,
+                &name,
+                column,
+                indexed_type,
+                dim,
+                seed,
+                limit,
+            )?
+            .ok_or_else(|| {
                 too_big(&format!("more than {MAX_ROWS:.0}"))
             })?;
 
@@ -806,8 +794,8 @@ fn max_scanned_bytes() -> i64 {
 
 /// Whether [`scan`] may read `relid`, called `name`: a table or a
 /// filled materialized view, without row security or children, of
-/// no more than [`MAX_SCANNED_BYTES`]. A refusal's hint names the
-/// tested `index`.
+/// no more than [`MAX_SCANNED_BYTES`]. The hint of the first refusal
+/// names the tested `index`.
 fn may_be_scanned(
     relid: pg_sys::Oid,
     name: &str,
@@ -891,36 +879,18 @@ fn may_be_scanned(
 
 /// [`read`]'s draw without SQL ([`Purpose::WorkerTest`]), by another
 /// hash, so not of the same queries: up to `limit` distinct vectors
-/// of column `attnum` of `relid`, which is locked and
-/// [`may_be_scanned`], those of the least seeded hash of their
-/// components. `None` past [`MAX_ROWS`] queries.
-///
-/// # Safety
-/// The caller holds a lock on `relid`, a table or materialized view,
-/// and a snapshot is active.
-pub(crate) unsafe fn scan(
+/// of `column` of `relid`, which [`may_be_scanned`], those of the
+/// least seeded hash of their components. `None` past [`MAX_ROWS`]
+/// queries. Every row is checked, where [`read`] checks those drawn.
+pub(crate) fn scan(
     relid: pg_sys::Oid,
     name: &str,
-    attnum: i16,
+    column: &Column,
     indexed_type: pg_sys::Oid,
     dim: u32,
     seed: u64,
     limit: usize,
 ) -> Result<Option<Vec<Vec<f32>>>, SqlError> {
-    // The scan parses the column's bytes as this type's.
-    let ty = crate::pg::column_type(relid, attnum);
-    // A dropped column has none.
-    if ty == pg_sys::InvalidOid
-        || crate::pg::base_type(ty) != indexed_type
-    {
-        return Err(wrong_type(about(format!(
-            "a column of \"{name}\" changed type while it was being \
-             read"
-        )))
-        .hint("Retry."));
-    }
-    let half = VectorType::of_column(indexed_type)
-        == Some(VectorType::Halfvec);
     let mut least: BTreeMap<u64, Vec<f32>> = BTreeMap::new();
     let mut rows = 0usize;
     let mut rejected = None;
@@ -936,7 +906,14 @@ pub(crate) unsafe fn scan(
                     .hint("Re-embed or delete the row.")
             })
             .and_then(|vector| {
-                check_dim(name, vector.dim(), dim as usize)?;
+                if vector.dim() != dim as usize {
+                    return Err(another_dim(
+                        name,
+                        &column.name,
+                        vector.dim(),
+                        dim,
+                    ));
+                }
 
                 Ok(vector.to_vec())
             });
@@ -959,9 +936,20 @@ pub(crate) unsafe fn scan(
             ControlFlow::Continue(())
         }
     };
-    // SAFETY: the caller's; the column's type is checked above, under
-    // its lock.
-    unsafe { super::heap::scan_vectors(relid, attnum, half, each) };
+    let scanned = super::heap::scan_vectors(
+        relid,
+        column.attnum,
+        indexed_type,
+        each,
+    );
+    if !scanned {
+        return Err(wrong_type(about(format!(
+            "column \"{}\" of \"{name}\" changed type while it was \
+             being read",
+            column.name
+        )))
+        .hint("Retry."));
+    }
     if let Some(error) = rejected {
         return Err(error);
     }
@@ -973,6 +961,26 @@ pub(crate) unsafe fn scan(
     }
 
     Ok(Some(least.into_values().collect()))
+}
+
+/// The refusal of a table for one row of `got` dimensions, which a
+/// build passes over unless it draws it.
+fn another_dim(
+    name: &str,
+    column: &str,
+    got: usize,
+    dim: u32,
+) -> SqlError {
+    wrong_type(about(format!(
+        "a query in \"{name}\" has {got} dimensions, the index has \
+         {dim}: a scheduled test reads every row, and one is enough \
+         to refuse the table"
+    )))
+    .hint(format_sql(
+        "Re-embed or delete such rows: SELECT * FROM %s WHERE \
+         vector_dims(%I) <> %L;",
+        &[&name, &column, &dim],
+    ))
 }
 
 fn seeded_hash(
@@ -1179,7 +1187,7 @@ fn read(
                             "Re-embed or delete the row: SELECT * \
                              FROM %s WHERE pg_catalog.\
                              hashtextextended(%I::pg_catalog.\
-                             text, %L) = %L",
+                             text, %L) = %L;",
                             &[&table, &column, &(seed as i64), &hash],
                         )),
                     );
