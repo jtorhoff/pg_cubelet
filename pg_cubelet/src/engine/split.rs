@@ -21,7 +21,9 @@
 //! ## How, for list `l`
 //! 1. Seal: the `SEALED` flag on `l`'s tail. An insert that meets it
 //!    appends to the nearest unsealed list (`engine::insert`), so
-//!    `l`'s records are frozen.
+//!    `l`'s records are frozen. That row stays there until a
+//!    REINDEX, and the farther the list's centroid, the coarser its
+//!    code: a scan can miss it where clusters lie far apart.
 //! 2. 2-means on a sample of `l`'s rows, read from the heap
 //!    (`heap::Fetch::split_read`), into centroids `c1` and `c2`.
 //! 3. Take two chain ids in the metapage, then stream `l`'s rows into

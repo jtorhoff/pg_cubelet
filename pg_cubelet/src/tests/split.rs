@@ -597,7 +597,11 @@ fn a_sealed_list_takes_no_insert_until_a_vacuum_unseals_it() {
     });
 
     assert_ne!(split_insert_one(&case, oid, 1_001, probe), home);
+    // Its code is about a far centroid, so its estimate is coarse:
+    // the calibrated pool can miss it (`engine::split`, "How").
+    Spi::run("SET cubelet.rescore_multiplier = 100").unwrap();
     let mut two = split_nearest(case.table, "<->", probe, 2, false);
+    Spi::run("RESET cubelet.rescore_multiplier").unwrap();
     two.sort_unstable();
     assert_eq!(two, vec![1, 1_001]);
 
