@@ -658,11 +658,12 @@ fn an_insert_a_split_overtakes_is_placed_anew() {
     let oid = case.build(&vectors);
     let lists = index_meta(&case.index()).n_lists as usize;
     let largest = split_largest(oid);
-    let mut center = Vec::new();
+    let (mut center, mut old, mut new) = (Vec::new(), 0, 0);
     split_with(oid, |index, meta| {
-        center = crate::engine::scan::cached_directory(index, meta)
-            .centroid(largest)
-            .to_vec()
+        let directory =
+            crate::engine::scan::cached_directory(index, meta);
+        center = directory.centroid(largest).to_vec();
+        old = directory.chain(largest).id;
     });
     let splits = std::rc::Rc::new(std::cell::Cell::new(0));
     let seen = splits.clone();
@@ -677,6 +678,12 @@ fn an_insert_a_split_overtakes_is_placed_anew() {
     let took = split_insert_one(&case, oid, 10_000, &center);
 
     assert!(splits.get() > 0);
+    split_with(oid, |index, meta| {
+        new = crate::engine::scan::cached_directory(index, meta)
+            .chain(largest)
+            .id
+    });
+    assert_ne!(new, old, "the chosen list was split");
     assert!(took == largest || took >= lists, "list {took}");
     assert_eq!(took, split_home(oid, &center));
     assert_eq!(split_rows(oid), vectors.len() + 1);
