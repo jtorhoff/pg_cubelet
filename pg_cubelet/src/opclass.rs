@@ -508,8 +508,7 @@ fn join_extension(
 // `halfvec`. `SECURITY DEFINER` because `CREATE EXTENSION
 // vector` is open to a database owner and `CREATE OPERATOR CLASS` is
 // not; a failure is a WARNING, never a failed `CREATE EXTENSION
-// vector`. The opclasses go where `CREATE EXTENSION pg_cubelet` put
-// them: its own schema.
+// vector`.
 extension_sql!(
     r#"
         CREATE FUNCTION cubelet._on_create_vector()
@@ -518,8 +517,6 @@ extension_sql!(
             SECURITY DEFINER
             SET search_path = pg_catalog, pg_temp
             AS $$
-        DECLARE
-            v_schema text;
         BEGIN
             IF NOT EXISTS (
                 SELECT
@@ -532,18 +529,6 @@ extension_sql!(
                     AND object_identity = 'vector') THEN
                 RETURN;
             END IF;
-            SELECT
-                n.nspname
-            INTO
-                v_schema
-            FROM
-                pg_extension e
-                JOIN pg_namespace n ON n.oid = e.extnamespace
-            WHERE
-                e.extname = 'pg_cubelet';
-            PERFORM
-                pg_catalog.set_config('search_path',
-                    pg_catalog.format('%I, pg_temp', v_schema), TRUE);
             BEGIN
                 PERFORM
                     cubelet._install_opclasses ();

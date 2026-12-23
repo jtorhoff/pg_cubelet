@@ -378,8 +378,6 @@ CREATE FUNCTION cubelet._on_create_vector()
 RETURNS event_trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path TO pg_catalog, pg_temp
 AS $$
-        DECLARE
-            v_schema text;
         BEGIN
             IF NOT EXISTS (
                 SELECT
@@ -392,18 +390,6 @@ AS $$
                     AND object_identity = 'vector') THEN
                 RETURN;
             END IF;
-            SELECT
-                n.nspname
-            INTO
-                v_schema
-            FROM
-                pg_extension e
-                JOIN pg_namespace n ON n.oid = e.extnamespace
-            WHERE
-                e.extname = 'pg_cubelet';
-            PERFORM
-                pg_catalog.set_config('search_path',
-                    pg_catalog.format('%I, pg_temp', v_schema), TRUE);
             BEGIN
                 PERFORM
                     cubelet._install_opclasses ();
