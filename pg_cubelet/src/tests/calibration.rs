@@ -639,7 +639,7 @@ fn native_calib_flat_and_tiny_indexes_skip_and_report_the_fallback_defaults()
             calib_reached: None,
         }
     );
-    assert!(index_meta(&flat).is_flat);
+    assert!(index_meta(&flat).is_flat());
     let q = rq_literal(&flat_data.queries[0]);
     let exact = rq_exact(
         "calib_flat",
@@ -666,7 +666,7 @@ fn native_calib_flat_and_tiny_indexes_skip_and_report_the_fallback_defaults()
         "seed = 1, small_n_threshold = 100",
     );
     let meta = index_meta(&tiny);
-    assert!(!meta.is_flat);
+    assert!(!meta.is_flat());
     let row = calib_of(&tiny);
     let fallback =
         crate::engine::options::fallback_nprobe(meta.n_lists) as i32;

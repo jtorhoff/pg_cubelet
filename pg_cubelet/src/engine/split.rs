@@ -17,6 +17,17 @@
 //! matched recall within -4..+10% of a fresh build, where the
 //! unsplit index paid +6..+50%.
 //!
+//! An index built flat (`MetaPage::built_flat`) has one list, split
+//! once it holds `small_n_threshold` rows as if the index had been
+//! built with that many ([`flat_split_bound`]). Halving one list
+//! again and again parts the rows worse than k-means does: at 20,000
+//! rows loaded at once, a search read about three times a fresh
+//! build's records for recall@10 0.95, where the whole list is far
+//! more. So the maintenance worker rebuilds such an index all the
+//! same (`maintain::outgrown`). A filtered one has its filter values
+//! counted anew before each VACUUM's splits
+//! ([`count_filter_values`]).
+//!
 //! ## How, for list `l`
 //! 1. 2-means on a sample of `l`'s rows, read from the heap
 //!    (`heap::Fetch::split_read`), into centroids `c1` and `c2`.
@@ -95,12 +106,15 @@ use super::{
     heap::{Heap, SplitRead, tid_of},
     metapage::{self, INVALID_BLOCK, MetaPage, SplitFields},
     metric::{Metric, exact_key},
-    options::MAX_N_LISTS,
+    options::{self, MAX_N_LISTS},
     pages::{self, Geometry, ListBody, ListPage, ListRecord},
     rabitq,
     rng::{SplitMix64, domain},
     rotation::Rotation,
     scan::{cached_directory, cached_rotation},
+    shadow::lists_for,
+    sorter::{User, Values},
+    stats::{self, FilterStats},
 };
 use crate::{errors::Notice, guard::Caught};
 
@@ -294,9 +308,29 @@ pub(crate) fn split_bound(
     Some((SPLIT_FACTOR * fresh).max(MIN_SPLIT_ROWS as f64))
 }
 
+/// [`split_bound`] of an index built flat, whose build made no lists
+/// to scale from: as if it had been built on `small_n_threshold`
+/// rows, or on its own if there were more (all dead). `None` below
+/// `small_n_threshold` rows, where a rebuild makes one list too.
+pub(crate) fn flat_split_bound(
+    rows: u64,
+    built_rows: u32,
+    small_n_threshold: u32,
+    n_lists: u32,
+) -> Option<f64> {
+    if rows < u64::from(small_n_threshold.max(1)) {
+        return None;
+    }
+    let base = built_rows.max(small_n_threshold).max(1);
+    let lists = lists_for(base as usize, n_lists);
+
+    split_bound(rows, base, lists as u32)
+}
+
 /// `amvacuumcleanup`'s list maintenance (module docs): walks every
 /// list; past the stamp, reuses retired pages; then splits each list
-/// past [`split_bound`], largest first. What it did goes to
+/// past its bound ([`split_bound`], [`flat_split_bound`]), largest
+/// first. What it did goes to
 /// `outcome`, which outlives an error.
 pub(crate) fn maintain(
     index: Index,
@@ -320,10 +354,10 @@ pub(crate) fn maintain_with(
     outcome: &mut Outcome,
 ) {
     let meta = metapage::read(index);
-    if meta.is_flat {
-        return;
-    }
     let state = metapage::read_split_state(index);
+    // Before the survey: a row that comes meanwhile is one the count
+    // of the filter values missed, not one it has.
+    let inserted = metapage::read_inserted_count_fresh(index);
     // First: `recycle` trusts the chain ids this checks.
     let lists = survey(index, &meta);
     let past = state.recycle.is_some_and(|x| removable(x.get()));
@@ -338,10 +372,28 @@ pub(crate) fn maintain_with(
     }
     outcome.repaired = state.interrupted;
     let rows: u64 = lists.iter().map(|l| l.rows as u64).sum();
-    let bound =
+    let bound = if meta.built_flat() {
+        let opts = options::effective(index);
+        flat_split_bound(
+            rows,
+            meta.total_vectors,
+            opts.small_n_threshold,
+            opts.n_lists,
+        )
+    } else {
         split_bound(rows, meta.total_vectors, meta.built_lists)
-            .unwrap_or(f64::INFINITY);
-    let queue = due(&lists, bound, &mut outcome.unsplit);
+    }
+    .unwrap_or(f64::INFINITY);
+    let mut queue = due(&lists, bound, &mut outcome.unsplit);
+    if !queue.is_empty()
+        && meta.built_flat()
+        && meta.has_filter()
+        && !recounted(index, &meta, &lists, inserted)
+        && meta.is_flat()
+    {
+        // The build's counts say nothing: better one exact list.
+        queue.clear();
+    }
     if !queue.is_empty() {
         set_running(index, true);
         if !split_all(index, heap, queue, bound, outcome) {
@@ -352,6 +404,92 @@ pub(crate) fn maintain_with(
         return;
     }
     set_running(index, false);
+}
+
+/// [`count_filter_values`] in a subtransaction of its own. An error
+/// is a WARNING, and false.
+fn recounted(
+    index: Index,
+    meta: &MetaPage,
+    lists: &[Pending],
+    inserted: u32,
+) -> bool {
+    let counted = isolated(|| {
+        count_filter_values(index, meta, lists, inserted)
+    });
+    if let Err(caught) = &counted {
+        let next = if meta.is_flat() {
+            "the index keeps its one list, which every search reads \
+             whole, until a VACUUM can count them"
+        } else {
+            "the lists are split all the same, and searches go by \
+             the last count"
+        };
+        warn_of(
+            index,
+            "counting the filter values stopped",
+            next,
+            caught,
+        );
+    }
+
+    counted.is_ok()
+}
+
+/// Filter values handed to the sort at a time.
+const VALUES_BATCH: usize = 1024;
+
+/// Counts the filter values of the records in `lists` anew into the
+/// stats page (`engine::stats`), before a split makes scans go by it.
+/// An index built flat was built on too few rows to tell its keys'
+/// shares, and a key counted as rare runs mode L, priced as next to
+/// nothing, however many rows it matches. `inserted` is the insert
+/// counter from before `lists` were surveyed.
+fn count_filter_values(
+    index: Index,
+    meta: &MetaPage,
+    lists: &[Pending],
+    inserted: u32,
+) {
+    let directory = cached_directory(index, meta);
+    let geometry = Walker::new(index).geometry(meta);
+    let memory = crate::pg::vacuum_work_mem_bytes() as u64 / 2;
+    let mut values = Values::new(memory, User::Vacuum);
+    let mut batch = Vec::with_capacity(VALUES_BATCH);
+    let mut nulls = 0;
+    for list in lists {
+        let chain = directory.chain(list.entry);
+        let start = Cursor::start(chain);
+        walk_records(
+            index,
+            chain,
+            &geometry,
+            start,
+            list.rows,
+            |record| {
+                if record.fnull {
+                    nulls += 1;
+
+                    return;
+                }
+                batch.push(record.fval);
+                if batch.len() == VALUES_BATCH {
+                    values.put(batch.drain(..));
+                }
+            },
+        );
+    }
+    values.put(batch.into_iter());
+    values.finish();
+    let stats = FilterStats {
+        inserted,
+        ..FilterStats::from_sorted(
+            std::iter::from_fn(|| values.next()),
+            nulls,
+        )
+    };
+
+    stats::rewrite(index, meta.stats_start, &stats);
 }
 
 /// Splits the lists of `queue`, largest first, and their halves still
@@ -586,13 +724,25 @@ fn survey(
         .map(|entry| {
             let chain = directory.chain(entry);
             let (mut rows, mut tried) = (0, 0);
-            walker.chain_pages(chain, &geometry, |block, page| {
+            let mut hops = walker.hops(Chain::List);
+            let mut block = chain.head;
+            while block != INVALID_BLOCK {
+                hops.step();
+                let page =
+                    read_chain_page(index, chain, block, Lock::Share);
+                let (page, (n, waits, next)) =
+                    parsed(index, page, &geometry, |page| {
+                        (page.n, page.tried, page.next_block)
+                    });
+                // No lock is held through a cost delay.
+                drop(page);
                 if block == chain.head {
-                    tried = page.tried;
+                    tried = waits;
                 }
-                rows += page.n;
-            });
-            crate::pg::vacuum_delay();
+                rows += n;
+                block = next;
+                crate::pg::vacuum_delay();
+            }
 
             Pending { rows, entry, tried }
         })
@@ -1825,6 +1975,25 @@ pub(crate) fn test_set_entry_chain_id(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_flat_index_is_split_as_if_built_at_its_threshold() {
+        let bound = |rows, built_rows, n_lists| {
+            flat_split_bound(rows, built_rows, 1_024, n_lists)
+        };
+        // A rebuild keeps one list.
+        assert_eq!(bound(1_023, 0, 0), None);
+        assert_eq!(flat_split_bound(0, 0, 0, 0), None);
+        assert_eq!(bound(1_024, 0, 0), Some(64.0));
+        // A rebuild of 10,000 rows makes 100 lists of 100.
+        assert_eq!(bound(10_000, 0, 0), Some(SPLIT_FACTOR * 100.0));
+        // `n_lists` set: that many at the threshold, more later at
+        // the same pace, one included.
+        assert_eq!(bound(4_096, 0, 16), Some(SPLIT_FACTOR * 128.0));
+        assert_eq!(bound(4_096, 0, 1), Some(SPLIT_FACTOR * 2_048.0));
+        // Built on more rows, all dead.
+        assert_eq!(bound(4_096, 4_096, 1), Some(6_144.0));
+    }
 
     #[test]
     fn the_bound_is_a_fresh_builds_list_size_times_the_factor() {

@@ -18,18 +18,18 @@ use super::{BuildCtx, Encoded, Trained, Written, phases::Phases};
 
 /// Returns each list's head block (`INVALID_BLOCK` if it has no
 /// page) and page count, laid out in list order from block
-/// `first`. A flat index's one chain has a head even when empty.
+/// `first`. An only list has a head page even when empty, for the
+/// first insert.
 fn layout_lists(
     counts: &[u32],
     code_bytes: usize,
     has_filter: bool,
-    is_flat: bool,
     first: u32,
 ) -> (Vec<u32>, Vec<u32>) {
     let mut heads = vec![INVALID_BLOCK; counts.len()];
     let mut lengths = vec![0u32; counts.len()];
     let mut next_block = first;
-    let min_pages = is_flat as usize;
+    let min_pages = usize::from(counts.len() == 1);
     for (i, &count) in counts.iter().enumerate() {
         let page_count = pages::list_page_count(
             count as usize,
@@ -66,7 +66,7 @@ pub(super) fn write_index(
     } = encoded;
     let (idx, dim_n) = (ctx.idx, ctx.dim_n);
     let (code_bytes, has_filter) = (ctx.code_bytes, ctx.has_filter());
-    let (km, is_flat) = (&trained.km, trained.is_flat);
+    let km = &trained.km;
     let n_lists = km.centroids.len();
     records.finish();
     match records.on_disk() {
@@ -88,7 +88,6 @@ pub(super) fn write_index(
         &counts,
         code_bytes,
         has_filter,
-        is_flat,
         dir_start + d_pages as u32,
     );
     let (rotation_rounds, bq_bits, code_bits) =
@@ -98,7 +97,6 @@ pub(super) fn write_index(
     let meta = MetaPage {
         format: Format::CURRENT,
         metric: ctx.metric,
-        is_flat,
         heap_attnum: ctx.heap_attnum,
         dim: ctx.dim,
         n_lists: n_lists as u32,
@@ -114,24 +112,24 @@ pub(super) fn write_index(
         calib_recall: 0.0,
         calib_queries: QueriesSource::Rows,
         calib_fallback: fallback,
-        target_recall: if is_flat {
-            0.0
-        } else {
-            opts.target_recall as f32
-        },
+        target_recall: opts.target_recall as f32,
         total_vectors: total as u32,
         seed: ctx.seed,
         centroid_dir_start: dir_start,
         filter_kind,
         filter_heap_attnum,
         stats_start: if has_filter {
-            1
+            metapage::STATS_BLOCK
         } else {
             INVALID_BLOCK
         },
         inserted_since_build: 0,
         generation: 0,
-        built_lists: n_lists as u32,
+        built_lists: if trained.is_flat {
+            0
+        } else {
+            n_lists as u32
+        },
     };
     metapage::write(idx, &meta);
     if let Some(mut values) = values {
@@ -183,12 +181,10 @@ pub(crate) fn empty_index(built: &MetaPage) -> Vec<Vec<u8>> {
         &[0],
         code_bytes,
         has_filter,
-        true,
         dir_start + pages::dir_page_count(1, dim) as u32,
     );
     let meta = MetaPage {
         format: Format::CURRENT,
-        is_flat: true,
         n_lists: 1,
         calib_nprobe: 0,
         calib_pool: 0,
@@ -197,12 +193,11 @@ pub(crate) fn empty_index(built: &MetaPage) -> Vec<Vec<u8>> {
         calib_recall: 0.0,
         calib_queries: QueriesSource::Rows,
         calib_fallback: Fallback::None,
-        target_recall: 0.0,
         total_vectors: 0,
         centroid_dir_start: dir_start,
         inserted_since_build: 0,
         generation: 0,
-        built_lists: 1,
+        built_lists: 0,
         ..*built
     };
     let geometry =
@@ -361,7 +356,7 @@ pub(crate) fn test_overwrite_directory_entry(
     list_head: u32,
 ) {
     assert!(
-        !meta.is_flat,
+        !meta.is_flat(),
         "directory surgery needs a clustered index"
     );
     assert_eq!(

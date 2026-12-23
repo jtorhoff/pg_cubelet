@@ -214,7 +214,7 @@ fn a_thousand_rows_build_lists_by_default() {
         ))
         .expect("create pg_cubelet index");
         let meta = index_meta(&format!("{table}_idx"));
-        assert_eq!(meta.is_flat, flat, "{n} rows");
+        assert_eq!(meta.is_flat(), flat, "{n} rows");
         assert_eq!(meta.calibrated(), !flat, "{n} rows");
         assert_eq!(meta.small_n_threshold, 1_000);
     }
@@ -246,7 +246,7 @@ fn a_reindex_takes_the_default_small_n_threshold() {
     ))
     .expect("create pg_cubelet index");
     let meta = index_meta(&index);
-    assert!(meta.is_flat);
+    assert!(meta.is_flat());
     assert_eq!(meta.small_n_threshold, 10_000);
 
     for sql in [
@@ -259,7 +259,7 @@ fn a_reindex_takes_the_default_small_n_threshold() {
         Spi::run(&sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
     let meta = index_meta(&index);
-    assert!(!meta.is_flat);
+    assert!(!meta.is_flat());
     assert_eq!(meta.small_n_threshold, 1_000);
 }
 
@@ -607,7 +607,7 @@ fn an_init_fork_is_what_an_empty_table_builds() {
                  seed = 9)",
                 &[&index, &table, &columns],
             );
-            assert_eq!(index_meta(&index).is_flat, held == 0);
+            assert_eq!(index_meta(&index).is_flat(), held == 0);
             forks.push(fork_pages(&index, fork));
         }
         assert_eq!(forks[0].len(), forks[1].len(), "{name}, {rows}");
@@ -644,7 +644,7 @@ fn an_unlogged_index_serves_after_a_reset() {
                 (small_n_threshold = 10);
         "#,
     );
-    assert!(!index_meta("am_reset_idx").is_flat);
+    assert!(!index_meta("am_reset_idx").is_flat());
     let init = fork_pages("am_reset_idx", "init");
     assert_eq!(init.len(), 4, "metapage, stats, directory, list");
     {
@@ -666,7 +666,7 @@ fn an_unlogged_index_serves_after_a_reset() {
     }
     run_sql("DELETE FROM am_reset");
     let meta = index_meta("am_reset_idx");
-    assert!(meta.is_flat && meta.n_lists == 1);
+    assert!(meta.is_flat() && meta.n_lists == 1);
     assert!(listed_tids("am_reset_idx").is_empty());
     let query = [0.0, 1.0, 0.0, 0.0];
     assert!(nearest_ids("am_reset", &query, 5, false).is_empty());
@@ -817,7 +817,7 @@ fn am_vacuum_sweep_removes_marked_dead_entries_from_list_pages() {
         let index = index_open.index();
         let meta = crate::engine::metapage::read(index);
         assert!(
-            !meta.is_flat,
+            !meta.is_flat(),
             "fixture sanity: must be the clustered IVF path"
         );
         let stats = crate::engine::vacuum::bulk_delete(

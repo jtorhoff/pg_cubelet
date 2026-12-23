@@ -20,18 +20,21 @@
 //! few seconds ([`concurrent`]).
 //!
 //! ## Flat indexes
-//! A flat index's scans score every row, and an insert cannot rebuild
-//! it (`engine::insert`). Once inserts have grown one to twice its
-//! `small_n_threshold`, a round schedules it at the default threshold
-//! and the same round rebuilds it into lists, and it stays scheduled.
+//! An index built flat, on too few rows to cluster, has one list and
+//! no calibration (`MetaPage::built_flat`). VACUUM splits the list as
+//! it grows (`engine::split`), into worse lists than a rebuild makes
+//! and with uncalibrated defaults. So once inserts have grown one to
+//! twice its `small_n_threshold`, split or not, a round schedules it
+//! at the default threshold and the same round rebuilds it, and it
+//! stays scheduled.
 //!
 //! Only where the table's statistics say that the rebuild makes
 //! lists ([`FlatGrowth`]): the insert counter also counts rows
 //! deleted or rolled back since, so a small table can reach it,
 //! and a rebuild that leaves the index flat changes nothing. For
-//! the same reason a round rebuilds a scheduled flat index, whose
-//! scans are exact and run up no debt, only from twice its
-//! threshold, and not against the statistics.
+//! the same reason a round rebuilds a scheduled flat index only from
+//! twice its threshold, and not against the statistics, whatever its
+//! searches read: it runs up no debt.
 //!
 //! ## Schedule
 //! `cubelet.index_maintenance` is keyed by the index oid. Each round

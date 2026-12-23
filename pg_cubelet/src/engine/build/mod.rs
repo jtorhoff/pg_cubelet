@@ -11,8 +11,8 @@
 //! A flat index (below `small_n_threshold` rows) is one list at a
 //! zero centroid, with no k-means and no calibration. Its scans
 //! rescore every record (`scan`'s module docs), so the codes go
-//! unread. Its chain has a head page even when empty, so an insert
-//! always has one.
+//! unread, until VACUUM splits the list (`split`'s). Its chain has a
+//! head page even when empty, so an insert always has one.
 //!
 //! `Index::extend_unshared` hands out sequential blocks to the new
 //! relation, which no other backend writes yet, so the directory's

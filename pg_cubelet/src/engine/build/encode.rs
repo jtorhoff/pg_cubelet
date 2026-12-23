@@ -14,7 +14,7 @@ use crate::engine::{
     pages::{self, ListRecord},
     rabitq::{self, Code, EncodeScratch},
     rotation::Rotation,
-    sorter::{Records, Values},
+    sorter::{Records, User, Values},
     source::{Batch, HeldRows},
 };
 
@@ -58,7 +58,10 @@ pub(super) fn encode<'q>(
         test_sort_memory().unwrap_or(records_memory),
     );
     let mut values = has_filter.then(|| {
-        Values::new(test_sort_memory().unwrap_or(values_memory))
+        Values::new(
+            test_sort_memory().unwrap_or(values_memory),
+            User::Build,
+        )
     });
     let mut counts = vec![0u32; n_lists];
     let mut nulls = 0u32;

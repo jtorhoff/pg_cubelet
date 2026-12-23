@@ -197,24 +197,8 @@ fn am_insert_flat_mode_and_reindex_transition() {
         &[&format!("{table}_idx"), &table, &threshold],
     ))
     .expect("create flat index");
-    let is_flat = |index: &str| -> i64 {
-        Spi::get_one_with_args::<i64>(
-            r#"
-                SELECT get_byte(p, 29)::BIGINT
-                FROM get_raw_page($1, 'main', 0) AS p
-            "#,
-            &[index.into()],
-        )
-        .expect("is_flat query")
-        .expect("not null")
-    };
-    Spi::run("CREATE EXTENSION IF NOT EXISTS pageinspect")
-        .expect("create pageinspect");
-    assert_eq!(
-        is_flat(&format!("{table}_idx")),
-        1,
-        "must bootstrap flat"
-    );
+    let index = format!("{table}_idx");
+    assert!(index_meta(&index).is_flat(), "must bootstrap flat");
 
     // Insert rows 101..500 — grows past the threshold (and past
     // 2x = 400, where the WARNING fires); scans stay
@@ -244,9 +228,8 @@ fn am_insert_flat_mode_and_reindex_transition() {
         &[&format!("{table}_idx")],
     ))
     .expect("reindex");
-    assert_eq!(
-        is_flat(&format!("{table}_idx")),
-        0,
+    assert!(
+        !index_meta(&index).built_flat(),
         "REINDEX past the threshold must build the clustered engine"
     );
     assert_eq!(
@@ -288,7 +271,7 @@ fn a_flat_index_returns_rows_after_a_hot_update() {
                 USING cubelet (embedding vector_l2_ops, tenant);
         "#,
     );
-    assert!(index_meta("flat_hot_idx").is_flat);
+    assert!(index_meta("flat_hot_idx").is_flat());
     let listed = listed_tids("flat_hot_idx");
     run_sql(
         r#"
@@ -354,7 +337,7 @@ fn a_flat_index_is_exact_past_the_pool_and_far_from_the_origin() {
     bulk_insert_vectors_with_tenant("flat_far", &vectors, |i| {
         Some((i % 2).to_string())
     });
-    assert!(index_meta("flat_far_idx").is_flat);
+    assert!(index_meta("flat_far_idx").is_flat());
     run_sql("SET cubelet.force_scan_mode = 'h'");
 
     for (where_sql, rows) in [("TRUE", 2_500), ("tenant = 1", 1_250)]
@@ -403,7 +386,7 @@ fn the_insert_that_outgrows_a_flat_index_hands_over_its_rows() {
     let rel_open = open_index_oid(am_format_oid(&index));
     let rel = rel_open.index();
     let meta = crate::engine::metapage::read(rel);
-    assert!(meta.is_flat, "50 rows under a threshold of 100");
+    assert!(meta.is_flat(), "50 rows under a threshold of 100");
     let mut outgrown = Vec::new();
     for (i, vector) in vectors.iter().enumerate().skip(50) {
         crate::engine::insert::insert_row(
@@ -427,6 +410,65 @@ fn the_insert_that_outgrows_a_flat_index_hands_over_its_rows() {
             }
         )],
         "only the insert at 200 rows, twice the threshold"
+    );
+}
+
+/// An index built flat counts as one once VACUUM has split its list:
+/// the insert that takes it to twice its threshold still warns and
+/// hands over its rows, as splits do not stand in for a rebuild.
+#[pg_test]
+fn an_index_built_flat_and_split_still_outgrows_its_threshold() {
+    install_am_opclasses();
+    let table = "am_insert_split_outgrows";
+    let index = format!("{table}_idx");
+    run_fmt(
+        r#"
+            CREATE TABLE %I (
+                id BIGINT PRIMARY KEY,
+                embedding VECTOR(8)
+            )
+        "#,
+        &[&table],
+    );
+    let vectors = deterministic_clustered_vectors(73, 200, 8, 4);
+    bulk_insert_vectors(table, &vectors[..50]);
+    run_fmt(
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops) WITH (small_n_threshold = 100)",
+        &[&index, &table],
+    );
+    insert_more_vectors(table, &vectors, 50, 199);
+    let oid = am_format_oid(&index);
+    let done = crate::am::test_vacuum_cleanup(oid, false);
+    assert!(done.splits > 0, "{done:?}");
+
+    let open = open_index_oid(oid);
+    let meta = crate::engine::metapage::read(open.index());
+    assert!(meta.built_flat() && !meta.is_flat());
+    let mut outgrown = Vec::new();
+    let (_, warnings) = capture_level(pg_sys::WARNING, || {
+        crate::engine::insert::insert_row(
+            open.index(),
+            vectors[199].clone(),
+            None,
+            (0, 200),
+            &meta,
+            |rows| outgrown.push(rows),
+        )
+    });
+    assert_eq!(
+        outgrown,
+        [crate::engine::metapage::FlatRows {
+            built: 50,
+            inserted: 150,
+            small_n_threshold: 100,
+        }]
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("bootstrapped as a flat")),
+        "{warnings:?}"
     );
 }
 
@@ -908,7 +950,7 @@ fn am_empty_list_never_wastes_probe_slots_and_redirects_inserts() {
         let index_open = open_index_oid(index_oid);
         let index = index_open.index();
         let meta = crate::engine::metapage::read(index);
-        assert!(!meta.is_flat, "fixture sanity: clustered build");
+        assert!(!meta.is_flat(), "fixture sanity: clustered build");
         assert_eq!(meta.n_lists, 2, "fixture sanity: two lists");
         crate::engine::build::test_overwrite_directory_entry(
             index,

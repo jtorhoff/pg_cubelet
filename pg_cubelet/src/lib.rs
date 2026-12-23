@@ -334,8 +334,9 @@ mod cubelet {
     /// have read `debt_threshold` rebuilds' worth of records more
     /// than a fresh index's would (`cubelet.index_overread`):
     /// `CONCURRENTLY` unless `cubelet.maintain_concurrently` is off.
-    /// `'infinity'`: never, but for a flat index, which is rebuilt
-    /// once grown to twice its `small_n_threshold`. Re-running it
+    /// `'infinity'`: never, but for an index built flat, split since
+    /// or not, which is rebuilt once grown to twice its
+    /// `small_n_threshold`. Re-running it
     /// updates the threshold and clears any park (see `maintain`).
     #[pg_extern]
     fn schedule_maintenance(
@@ -372,9 +373,9 @@ mod cubelet {
     /// Lists every index registered via
     /// `cubelet.schedule_maintenance`, with a fresh drift read per
     /// row, and the search `debt`, in rebuilds, and `overread` as of
-    /// the worker's last round: both `NULL` for a flat index and from
-    /// a rebuild of the index to the next round. `overread` is
-    /// `index_overread`'s reading less the one after the build,
+    /// the worker's last round: both `NULL` for an index built flat
+    /// and from a rebuild of the index to the next round. `overread`
+    /// is `index_overread`'s reading less the one after the build,
     /// averaged over the tests: about 0 for a fresh index, `NULL`
     /// before a reading. Under 0.05 (0.10 where the tests ran on
     /// rows) it adds no debt. An index dropped since it was scheduled

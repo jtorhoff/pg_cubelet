@@ -107,7 +107,7 @@ SELECT * FROM cubelet.index_calibration('items_idx');
 -- nprobe | pool | calib_nprobe | calib_pool | calib_recall | calib_samples | target_recall | calib_reached | queries_source | queries_count | calib_fallback
 ```
 
-- `nprobe` and `pool` are what an unfiltered scan uses (`SET cubelet.scan_fraction` and `cubelet.rescore_multiplier` override them per session). `calib_samples = 0` on a clustered index means the build measured nothing and the fallback defaults apply, `ceil(4 x sqrt(n_lists))` lists and 1,000 rows. `calib_fallback` says why: `NULL` for a table under 500 rows; `too_few_live` for a clustered table of 500 rows or more with fewer than 500 live, or a concurrent build that found fewer than 50 of its sample rows still live. `VACUUM` and `REINDEX` fix the latter. A flat index scans exactly and shows `NULL`s.
+- `nprobe` and `pool` are what an unfiltered scan uses (`SET cubelet.scan_fraction` and `cubelet.rescore_multiplier` override them per session). `calib_samples = 0` on a clustered index means the build measured nothing and the fallback defaults apply, `ceil(4 x sqrt(n_lists))` lists and 1,000 rows. `calib_fallback` says why: `NULL` for a table under 500 rows; `too_few_live` for a clustered table of 500 rows or more with fewer than 500 live, or a concurrent build that found fewer than 50 of its sample rows still live. `VACUUM` and `REINDEX` fix the latter. A flat index scans exactly and shows `NULL`s; once `VACUUM` has split its list it shows the fallback defaults with `calib_samples = 0`, at any size, until it is rebuilt.
 - `calib_reached = f` means no pair on the grid reached the target (the NOTICE said so) and the cheapest pair near the best recall was kept, which on data with no cluster structure can be a near-exhaustive scan. Lower `target_recall` to trade recall for speed, unset a `rescore_multiplier` that pins the pool too low, or raise `n_lists`.
 - By default the sample is rows of the table (each left out of its own search), so the numbers describe queries that look like the rows; for a query set unlike the data, [calibrate on real queries](#calibrate-with-real-queries) instead. A query set unlike the data (question embeddings against passage embeddings, queries concentrated on a few tenants) can land below the target: on wiki_dpr rows read 0.01 to 0.04 above held-out queries, and the build's 0.01 offset covers a part of that. Measure recall@10 of real queries against the exact answers (the same query with `SET cubelet.am_enabled = off`), sweep `cubelet.scan_fraction` and `cubelet.rescore_multiplier` with `SET`, then pin the pool in the index with `ALTER INDEX items_idx SET (rescore_multiplier = 5)` and `REINDEX` (the build calibrates the probe count for that pool), or raise `target_recall` until the measured recall is where you want it.
 - A query the first batch cannot fill (a `LIMIT` above the pool, a selective `WHERE` the index cannot push) goes on under `cubelet.iterative_scan = auto`, up to `cubelet.max_scan_tuples` rescored rows: watch `capped` in `cubelet.last_scan_stats()`; `SET cubelet.iterative_scan = off` returns the whole rescored pool and nothing more (the early stop, `cubelet.scan_prune`, is `auto`'s first batch only).
@@ -205,10 +205,10 @@ one the worker cannot use.
 
 `schedule_maintenance` only registers a policy — it never runs a REINDEX by itself. The
 background worker brings every scheduled index's debt up to date each round and REINDEXes it once `debt`
-reaches `debt_threshold` (a flat index only once it has grown to twice its `small_n_threshold`, see below),
-**while `cubelet.auto_maintain` is `on`** (the default). `'infinity'` never tests or rebuilds an index with
-lists (a flat one is still rebuilt once it has outgrown its `small_n_threshold`). To stop its tests and
-rebuilds:
+reaches `debt_threshold` (an index built flat, split since or not, only once it has grown to twice its
+`small_n_threshold`, see below), **while `cubelet.auto_maintain` is `on`** (the default). `'infinity'` never
+tests or rebuilds an index (but one built flat is still rebuilt once it has outgrown its `small_n_threshold`).
+To stop its tests and rebuilds:
 
 ```sql
 ALTER SYSTEM SET cubelet.auto_maintain = off;   -- or per database: ALTER DATABASE .. SET
@@ -259,8 +259,15 @@ report, and the first round after charges the searches made meanwhile. What the 
 - **Deletes alone** prompt no test. Lists that VACUUM emptied still take up probes until a `REINDEX`.
 
 **A flat index that outgrows its threshold is scheduled for you.** A flat index (a table below
-`small_n_threshold` at its build) scores every row for a query, which stops paying as the table grows. Once
-inserts have grown it to twice the threshold, the insert that gets there warns, and the worker schedules
+`small_n_threshold` at its build) has one list and scores every row of it for a query, which stops paying as
+the table grows. Once the index holds `small_n_threshold` rows, `VACUUM` (so autovacuum) splits the list into
+about as many as a rebuild would make, worker or not. From then on searches probe some of the lists: they are
+fast, and no longer exact. A rebuild still does better, since it clusters all rows at once and calibrates the
+defaults: at 20,000 rows loaded in one go and split by one `VACUUM`, a search had to read about three times a
+fresh index's records for the same recall (about 0.95). For a bulk load, create the index after it or `REINDEX`
+once it is done: the splits also leave up to several times the index's size in pages that the next `VACUUM`s
+free for reuse. The worker does that rebuild: once
+inserts have grown the index to twice the threshold, the insert that gets there warns, and the worker schedules
 the index as `cubelet.schedule_maintenance(idx)` would (the default threshold, `scheduled_by` the worker's
 role; the server log says so) and rebuilds it into lists, as soon as the table's statistics show the
 threshold's worth of vectors too: `pg_class.reltuples` less the vector column's share of NULLs, which
@@ -276,10 +283,11 @@ after they catch up). From then on it is a scheduled index like any other: it sh
 `cubelet.auto_maintain = off` stops the scheduling too: then, and where no worker runs (`cubelet.doctor()`
 warns on `worker`), `REINDEX` the index yourself. Where nothing refreshes the statistics, `ANALYZE` the
 table and the worker goes on. The warning repeats at each doubling. To keep an index flat, raise its
-`small_n_threshold` (`ALTER INDEX .. SET`): the worker goes by the threshold a rebuild would build under.
+`small_n_threshold` (`ALTER INDEX .. SET`): the worker and `VACUUM` go by the threshold a rebuild would build
+under. Lists already split stay until a `REINDEX`.
 
-A rebuild that leaves a flat index flat changes nothing, and a flat index runs up no debt: it reads every
-row whatever its age. So the worker rebuilds a scheduled flat index, whatever its `debt_threshold`, by the
+A rebuild that leaves a flat index flat changes nothing, and an index built flat runs up no debt, split since
+or not: its growth decides. So the worker rebuilds a scheduled flat index, whatever its `debt_threshold`, by the
 same two counts: only once inserts have grown it to twice its `small_n_threshold`, and not while the table's
 statistics say the rebuild would stay flat (a table without statistics goes by the index's own count).
 `cubelet.maintenance_status()` shows no debt for it.
@@ -412,7 +420,7 @@ A changed function signature or default lives in the catalog, so it takes effect
 
 **A native index of an older on-disk format keeps working.** A release that changes the format reads and writes every format a release wrote, as Postgres's btree and GIN do (pg_cubelet writes format 3 and has never written another): the update needs no `REINDEX`. Its changelog says what a `REINDEX INDEX CONCURRENTLY` gains, if anything.
 
-**An index a development build wrote with another format or page layout is refused from the restart until `REINDEX`** (no release wrote one): a query it could serve, an `INSERT` into its table and a `VACUUM` (autovacuum too) that has dead rows to remove fail (one that has none goes on with a WARNING, `list maintenance stopped`) with `pg_cubelet: index metapage has unknown version N` (another metapage layout: every development build before list splits) or `pg_cubelet index '...' has format version 3 with page layout N (this build reads layout 4): REINDEX it` (SQLSTATE 55000 both), and `cubelet.index_format()` says `readable = false`. `cubelet.doctor()`'s `index_format` row lists them; `REINDEX INDEX` each (about 4 minutes per million 768-d rows, blocking writes; `REINDEX INDEX CONCURRENTLY` lets them go on).
+**An index a development build wrote with another format or page layout is refused from the restart until `REINDEX`** (no release wrote one): a query it could serve, an `INSERT` into its table and a `VACUUM` (autovacuum too) that has dead rows to remove fail (one that has none goes on with a WARNING, `list maintenance stopped`) with `pg_cubelet: index metapage has unknown version N` (the metapage layout of an older development build) or `pg_cubelet index '...' has format version 3 with page layout N (this build reads layout 4): REINDEX it` (SQLSTATE 55000 both), and `cubelet.index_format()` says `readable = false`. `cubelet.doctor()`'s `index_format` row lists them; `REINDEX INDEX` each (about 4 minutes per million 768-d rows, blocking writes; `REINDEX INDEX CONCURRENTLY` lets them go on).
 
 Do not update before the restart. With `pg_cubelet` in `shared_preload_libraries` the session still has the old library mapped, so a release that adds a function fails to update (`could not find function "..._wrapper" in file ".../pg_cubelet.so"`) and the update rolls back; restart and run it again. Check `cubelet.doctor()` and one query per index afterwards. `scripts/upgrade-drill.sh` drills install, restart, update against the last release (in the window between restart and update too, catalog identical to a fresh install).
 

@@ -5,11 +5,17 @@
 pg_cubelet's first release. Entries are relative to pg_pinecone 0.13.0; the ones below this section are
 pg_pinecone's history.
 
+- **VACUUM splits a flat index's list.** An index made on an empty or small table has one list, and every search
+  scored all of it until the maintenance worker rebuilt the index. Once the index holds `small_n_threshold` rows,
+  VACUUM now splits the list as it does any other, so searches get faster without a worker too; from then on
+  they are no longer exact. Loaded with 20,000 rows at once, such an index had recall@10 0.95 to 1.00 at its
+  default settings, reading 4 to 5 times the records of a fresh, calibrated one: the worker still rebuilds it
+  once it has grown to twice its threshold. `small_n_threshold` raised with `ALTER INDEX` keeps the list whole.
 - **A flat index no longer misses updated rows.** A search of a flat index (a table below `small_n_threshold` at
   its build) read the table and left out every row whose last update was HOT (one that changed no indexed column
   and found room on the row's page), with no error: at default settings the planner ran it for a `LIMIT` of 20
   to 200 on 900 rows of 768 dimensions. It now rescores every row its one list holds, as a selective filter's
-  scan does (mode L): still exact at any size. No reindex.
+  scan does (mode L): exact at any size, until VACUUM splits the list (above).
   - `cubelet.last_scan_mode()` returns `l` for it, no longer `flat`.
   - After a crash, the index of an unlogged table is an empty flat index that lists what is inserted; it
     listed nothing until a `REINDEX`.
@@ -57,7 +63,7 @@ pg_pinecone's history.
   - A VACUUM that split a list, or left one past the bound, logs a line: INFO under `VERBOSE`, else LOG. A
     split's sample stays within half of the memory a VACUUM may use (`maintenance_work_mem`, or
     `autovacuum_work_mem`); where that holds fewer than 256 rows, the limit is 256.
-  - The metapage (tag 5) and list pages (layout 4) changed: an index a development build wrote needs a
+  - The metapage (tag 6) and list pages (layout 4) changed: an index a development build wrote needs a
     REINDEX.
 - **A damaged column in the metapage is an error, not a crash.** Scans and inserts trusted the column numbers
   and the filter's type stored in the index; they must now match the index's own columns, else XX002 with a
@@ -211,7 +217,7 @@ pg_pinecone's history.
   naptime), with one such round per database per `cubelet.worker_naptime_ms`; for this a preloaded
   pg_cubelet now keeps a few bytes of shared memory. `cubelet.auto_maintain = off` stops it; to keep an
   index flat, raise its `small_n_threshold` (`ALTER INDEX .. SET`). The insert that reaches twice the
-  threshold still warns, and while the index stays flat (no worker runs, which `cubelet.doctor()` now
+  threshold still warns, and while the index is not rebuilt (no worker runs, which `cubelet.doctor()` now
   warns of on `worker` for such an index too, or `auto_maintain` is off) the warning repeats at each
   doubling after (4,000, 8,000 rows), no longer at every multiple: an index made on an empty table warned
   99 times through a load of a million rows, and would 999 times under the new default. An index built
@@ -265,7 +271,7 @@ pg_pinecone's history.
 - **Renamed: pg_cubelet, a fork of pg_pinecone (native engine only).** Extension, library and crate
   `pg_cubelet`; access method `USING cubelet`; schema `cubelet`; settings `cubelet.*`; message prefix
   `pg_cubelet:`; default index name `<table>_<column>_cubelet_idx`. Operator class names are unchanged; the
-  on-disk format is not: one metapage layout (tag 5, no `mode` byte) for filtered and unfiltered indexes,
+  on-disk format is not: one metapage layout (tag 6, no `mode` byte) for filtered and unfiltered indexes,
   and the list page layout below. A pg_pinecone index's metapage is an unknown version: every scan and
   insert refuses it until a `REINDEX`. There is no `ALTER EXTENSION UPDATE` from pg_pinecone: drop it and
   build the indexes again ([runbook](docs/runbook.md#moving-from-pg_pinecone)). In-place upgrades start at

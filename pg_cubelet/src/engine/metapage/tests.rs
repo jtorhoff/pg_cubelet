@@ -21,11 +21,11 @@ fn the_format_word_is_the_low_byte() {
     }
 }
 
-/// pg_pinecone's tags 2 and 3 and a development build's 4 are
+/// pg_pinecone's tags 2 and 3 and a development build's 4 and 5 are
 /// unknown, like any tag no build of this extension lists.
 #[test]
 fn an_unknown_tag_has_no_format() {
-    for tag in [0, 2, 3, 4, 6, u32::MAX] {
+    for tag in [0, 2, 3, 4, 5, 7, u32::MAX] {
         let page = payload(tag, 2);
         assert_eq!(format_of(&page), None);
     }
@@ -54,7 +54,7 @@ fn decode_reads_fields_only_of_this_format_and_layout() {
             "{stored:?}"
         );
     }
-    for tag in [0, 2, 3, 4, 6, u32::MAX] {
+    for tag in [0, 2, 3, 4, 5, 7, u32::MAX] {
         let mut page = written;
         page[..4].copy_from_slice(&tag.to_ne_bytes());
         assert!(
@@ -354,7 +354,6 @@ pub(super) fn meta(dim: u32) -> MetaPage {
     MetaPage {
         format: Format::CURRENT,
         metric: Metric::L2,
-        is_flat: false,
         heap_attnum: 1,
         dim,
         n_lists: 10,
@@ -620,38 +619,87 @@ fn the_report_is_empty_for_a_flat_index() {
         fallback: None,
     };
     let flat = MetaPage {
-        is_flat: true,
         n_lists: 1,
+        built_lists: 0,
+        calib_nprobe: 0,
+        calib_pool: 0,
+        calib_samples: 0,
+        calib_reached: false,
         ..calibrated
     };
+    assert!(flat.is_flat());
+    let split = MetaPage { n_lists: 7, ..flat };
 
     assert_eq!(flat.calibration_report(), empty);
+    // Split: the uncalibrated defaults.
+    assert_eq!(
+        split.calibration_report(),
+        CalibrationReport {
+            nprobe: Some(7),
+            pool: Some(1000),
+            target_recall: Some(0.95),
+            ..empty
+        }
+    );
 }
 
-/// Every index has a list, a flat one no more than one.
+/// Every index has a list, an empty one too.
 #[test]
-fn a_list_count_no_build_writes_is_corrupt() {
-    for (is_flat, n_lists, ok) in [
-        (true, 0, false),
-        (true, 1, true),
-        (true, 2, false),
-        (false, 0, false),
-    ] {
+fn an_index_without_a_list_is_corrupt() {
+    let page = MetaPage {
+        n_lists: 0,
+        ..meta(128)
+    };
+    assert_eq!(
+        untrusted_field_problem(&page).as_deref(),
+        Some("n_lists is 0")
+    );
+}
+
+/// The stats page is where a build puts it, or there is none: VACUUM
+/// writes over it, and must not over another page.
+#[test]
+fn a_stats_page_out_of_its_place_is_corrupt() {
+    let plain = meta(128);
+    let keyed = MetaPage {
+        filter_kind: FilterKind::Int4,
+        filter_heap_attnum: 2,
+        stats_start: STATS_BLOCK,
+        ..plain
+    };
+    for good in [plain, keyed] {
+        assert_eq!(stats_place_problem(&good), None);
+        for stats_start in [0, 1, 2, 7, INVALID_BLOCK] {
+            let page = MetaPage {
+                stats_start,
+                ..good
+            };
+            assert_eq!(
+                stats_place_problem(&page).is_some(),
+                stats_start != good.stats_start,
+                "{stats_start}"
+            );
+        }
+    }
+}
+
+/// Flat: one list no build trained. A split leaves it built flat; a
+/// trained single list (`n_lists = 1`) is neither.
+#[test]
+fn an_index_is_flat_until_its_one_list_is_split() {
+    let of = |built_lists, n_lists| {
         let page = MetaPage {
-            is_flat,
+            built_lists,
             n_lists,
-            calib_nprobe: 0,
-            calib_pool: 0,
-            calib_samples: 0,
-            calib_reached: false,
             ..meta(128)
         };
-        assert_eq!(
-            untrusted_field_problem(&page).is_none(),
-            ok,
-            "flat {is_flat}, {n_lists} lists"
-        );
-    }
+
+        (page.built_flat(), page.is_flat())
+    };
+    assert_eq!(of(0, 1), (true, true));
+    assert_eq!(of(0, 2), (true, false));
+    assert_eq!(of(1, 1), (false, false));
+    assert_eq!(of(18, 18), (false, false));
 }
 
 /// Each fallback survives the payload beside the widest values of
@@ -694,11 +742,6 @@ fn a_fallback_is_stored_and_reported() {
         );
         assert_eq!(untrusted_field_problem(&page), None);
         assert_eq!(page.calibration_report().fallback, name);
-        let flat = MetaPage {
-            is_flat: true,
-            ..page
-        };
-        assert_eq!(flat.calibration_report().fallback, None);
     }
     let bad = MetaPage {
         calib_fallback: Fallback::TooFewLive,
@@ -709,10 +752,10 @@ fn a_fallback_is_stored_and_reported() {
     assert_eq!(Fallback::from_bits(2), Fallback::None);
 }
 
-/// The doctor's peek: only a clustered index of this format whose
-/// build did not calibrate, whatever a flat or older page's bits say.
+/// The doctor's peek: only an index of this format whose build did
+/// not calibrate, whatever an older page's bits say.
 #[test]
-fn only_a_readable_clustered_index_reads_as_uncalibrated() {
+fn only_a_readable_index_reads_as_uncalibrated() {
     let skipped = MetaPage {
         calib_nprobe: 0,
         calib_pool: 0,
@@ -723,11 +766,6 @@ fn only_a_readable_clustered_index_reads_as_uncalibrated() {
         ..meta(128)
     };
     assert!(too_few_live_in(&payload_of(&skipped)));
-    let flat = MetaPage {
-        is_flat: true,
-        ..skipped
-    };
-    assert!(!too_few_live_in(&payload_of(&flat)));
     assert!(!too_few_live_in(&payload_of(&meta(128))));
     let mut older = payload_of(&skipped);
     older[FORMAT_OFFSET..].copy_from_slice(&2u32.to_ne_bytes());
@@ -737,12 +775,17 @@ fn only_a_readable_clustered_index_reads_as_uncalibrated() {
     assert!(!too_few_live_in(&unknown));
 }
 
-/// The worker's peek: a flat index of this format, its rows the
-/// built ones and those inserted since.
+/// The worker's peek: an index of this format built flat, split
+/// since or not, its rows the built ones and those inserted since.
 #[test]
 fn only_a_readable_flat_index_reads_its_rows() {
     let flat = MetaPage {
-        is_flat: true,
+        n_lists: 1,
+        built_lists: 0,
+        calib_nprobe: 0,
+        calib_pool: 0,
+        calib_samples: 0,
+        calib_reached: false,
         small_n_threshold: 100,
         total_vectors: 40,
         inserted_since_build: 160,
@@ -756,11 +799,20 @@ fn only_a_readable_flat_index_reads_its_rows() {
             small_n_threshold: 100,
         })
     );
-    let clustered = MetaPage {
-        is_flat: false,
-        ..flat
-    };
-    assert_eq!(flat_rows_in(&payload_of(&clustered)), None);
+    let split = MetaPage { n_lists: 7, ..flat };
+    assert_eq!(
+        flat_rows_in(&payload_of(&split)),
+        flat_rows_in(&payload_of(&flat))
+    );
+    for clustered in [
+        meta(128),
+        MetaPage {
+            built_lists: 1,
+            ..flat
+        },
+    ] {
+        assert_eq!(flat_rows_in(&payload_of(&clustered)), None);
+    }
     let mut older = payload_of(&flat);
     older[FORMAT_OFFSET..].copy_from_slice(&2u32.to_ne_bytes());
     assert_eq!(flat_rows_in(&older), None);

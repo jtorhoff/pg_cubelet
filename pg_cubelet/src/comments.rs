@@ -64,8 +64,9 @@ extension_sql!(
             'Registers a native index for automatic REINDEX by the '
         'worker once its searches have read debt_threshold '
         'rebuilds'' worth of records more than a fresh index''s '
-        '(needs cubelet.auto_maintain = on; a flat index only '
-        'once it has grown to twice its small_n_threshold). '
+        '(needs cubelet.auto_maintain = on; an index built '
+        'flat only once it has grown to twice its '
+        'small_n_threshold). '
         'Example: SELECT cubelet.schedule_maintenance('
         '''items_embedding_cubelet_idx'')';
 

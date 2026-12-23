@@ -2,7 +2,7 @@
 //! fields mean is in the parent module.
 
 /// The payload's layout tag, its first word.
-pub(super) const META_TAG: u32 = 5;
+pub(super) const META_TAG: u32 = 6;
 /// Offset of the `format_version` word in the metapage payload: the
 /// last of its 112 bytes.
 pub(crate) const FORMAT_OFFSET: usize = 108;
@@ -17,11 +17,10 @@ pub(crate) const FORMAT_OFFSET: usize = 108;
 pub(super) struct MetaPageRaw {
     pub(super) tag: u32,
     pub(super) metric: u8,
-    pub(super) is_flat: u8,
     pub(super) filter_kind: u8,
     /// Padding: written as zero, ignored on read; may be nonzero in
     /// older indexes.
-    pub(super) _pad0: u8,
+    pub(super) _pad0: u16,
     /// The heap attnum of the vector column: rescoring reads the
     /// vector back from the heap.
     pub(super) heap_attnum: i32,
@@ -71,8 +70,9 @@ pub(super) struct MetaPageRaw {
     /// The chain id the next new list chain gets; a build numbers
     /// its lists `1..=n_lists`.
     pub(super) next_chain_id: u32,
-    /// `n_lists` when the index was built: the calibrated probe
-    /// count's base.
+    /// The lists the build trained, the base of the calibrated probe
+    /// count and of the splits; 0 if it had too few rows to cluster
+    /// and made one untrained list (`MetaPage::built_flat`).
     pub(super) built_lists: u32,
     /// The next full transaction id when pages last began to wait for
     /// reuse (a split's retired chain, or one never published), 0
@@ -124,7 +124,7 @@ macro_rules! int_field {
         }
     )*};
 }
-int_field!(u8, u32, i32, u64);
+int_field!(u8, u16, u32, i32, u64);
 
 /// `decode`/`encode` between the payload layout and its bytes, field
 /// by field at each field's `repr(C)` offset; every field is named,
@@ -157,7 +157,6 @@ macro_rules! payload_codec {
 payload_codec!(MetaPageRaw {
     tag,
     metric,
-    is_flat,
     filter_kind,
     _pad0,
     heap_attnum,
@@ -210,7 +209,6 @@ mod tests {
         let raw = MetaPageRaw {
             tag: META_TAG,
             metric: 1,
-            is_flat: 2,
             filter_kind: 3,
             _pad0: 4,
             heap_attnum: -5,
@@ -241,7 +239,8 @@ mod tests {
         let bytes = raw.encode();
         let word = |at: usize| word_at(&bytes, at);
         assert_eq!(word(0), META_TAG);
-        assert_eq!(bytes[4..8], [1, 2, 3, 4]);
+        assert_eq!(bytes[4..6], [1, 3]);
+        assert_eq!(bytes[6..8], 4u16.to_ne_bytes());
         assert_eq!(word(8) as i32, -5);
         let words = [12, 16, 20, 24, 28, 32, 36];
         for (at, want) in words.into_iter().zip(6..) {

@@ -146,7 +146,7 @@ fn am_costestimate_prices_a_grown_flat_index_for_every_row() {
     );
     run_fmt("ANALYZE %I", &[&table]);
     let meta = index_meta(&index);
-    assert!(meta.is_flat);
+    assert!(meta.is_flat());
     for pushed_key in [false, true] {
         let plan = crate::engine::cost::plan(
             &meta, n as f64, pushed_key, None,
@@ -203,7 +203,7 @@ fn am_costestimate_picks_the_lists_when_vectors_are_out_of_line() {
         &[&format!("{table}_idx"), &table],
     );
     run_fmt("ANALYZE %I", &[&table]);
-    assert!(!index_meta(&format!("{table}_idx")).is_flat);
+    assert!(!index_meta(&format!("{table}_idx")).is_flat());
     let sizes = r#"
         SELECT
             pg_relation_size(oid) / 8192,
@@ -404,7 +404,7 @@ fn am_costestimate_prices_the_batch_an_unset_session_scans() {
         &[&format!("{table}_idx"), &table],
     );
     let meta = index_meta(&format!("{table}_idx"));
-    assert!(!meta.is_flat, "premise: a clustered index");
+    assert!(!meta.is_flat(), "premise: a clustered index");
     let scan = For::Scan {
         n_lists: meta.n_lists as usize,
         iterative: false,

@@ -2285,30 +2285,387 @@ fn a_directory_a_split_moved_is_read_again() {
     assert_eq!(entries, new.n_lists as usize);
 }
 
-/// A flat index's one list is never split, however long: a rebuild
-/// makes its lists.
+/// A flat index's one list stays whole while a rebuild would make one
+/// list too: under `small_n_threshold` rows, by the option's value
+/// now.
 #[pg_test]
-fn a_flat_index_is_not_split() {
+fn a_flat_index_that_a_rebuild_keeps_flat_is_not_split() {
     install_am_opclasses();
     let vectors = gaussian_mixture(167, 2_000, 8, 10, 2.0);
+    for (table, options, altered) in [
+        ("split_flat", "small_n_threshold = 10000, seed = 7", None),
+        (
+            "split_raised",
+            "seed = 7",
+            Some("small_n_threshold = 10000"),
+        ),
+    ] {
+        let case = SplitCase {
+            built: 200,
+            options,
+            ..SplitCase::new(table)
+        };
+        let oid = case.build(&vectors);
+        if let Some(altered) = altered {
+            // `altered` is a literal.
+            run_fmt(
+                "ALTER INDEX %I SET (%s)",
+                &[&case.index(), &altered],
+            );
+        }
+        let old = index_meta(&case.index());
+        assert!(old.is_flat(), "{table}");
+
+        let done = crate::am::test_vacuum_cleanup(oid, true);
+
+        assert!(done.is_empty(), "{table}: {done:?}");
+        let new = index_meta(&case.index());
+        assert_eq!(
+            (new.n_lists, new.generation),
+            (1, old.generation),
+            "{table}"
+        );
+        assert_eq!(split_rows(oid), vectors.len(), "{table}");
+    }
+}
+
+/// VACUUM splits a flat index's list to about a rebuild's list size
+/// once it holds `small_n_threshold` rows, and goes on as it grows.
+/// The centroids are the data's from then on, so searches probe the
+/// lists, here of rows far from the origin. The worker still finds
+/// an index to rebuild.
+#[pg_test]
+fn a_grown_flat_index_is_split_into_lists() {
+    install_am_opclasses();
+    let vectors: Vec<Vec<f32>> =
+        gaussian_mixture(179, 4_000, 16, 10, 2.0)
+            .into_iter()
+            .map(|v| v.into_iter().map(|x| 100.0 + x).collect())
+            .collect();
     let case = SplitCase {
-        built: 200,
-        options: "small_n_threshold = 10000, seed = 7",
-        ..SplitCase::new("split_flat")
+        built: 10,
+        options: "seed = 7",
+        ..SplitCase::new("split_grown_flat")
     };
-    let oid = case.build(&vectors);
-    let old = index_meta(&case.index());
-    assert!(old.is_flat && old.n_lists == 1);
+    let index = case.index();
+    let oid = case.build(&vectors[..2_000]);
+    assert!(index_meta(&index).is_flat());
+    let mut lists = 1;
+    for rows in [2_000, 4_000] {
+        if rows > 2_000 {
+            case.insert(&vectors, 2_000, rows);
+        }
+        let done = crate::am::test_vacuum_cleanup(oid, false);
 
-    let done = crate::am::test_vacuum_cleanup(oid, true);
+        assert!(done.failed.is_empty(), "{done:?}");
+        let meta = index_meta(&index);
+        assert!(meta.n_lists > lists, "{rows} rows: {done:?}");
+        lists = meta.n_lists;
+        assert!(meta.built_flat() && !meta.is_flat());
+        let bound = crate::engine::split::flat_split_bound(
+            rows as u64,
+            10,
+            1_000,
+            0,
+        )
+        .unwrap();
+        let longest = split_longest(oid);
+        // A half that hardly shrank waits, a little over the bound.
+        assert!(
+            longest as f64 <= 2.0 * bound,
+            "{longest} over {bound}: {done:?}"
+        );
+        assert_eq!(split_rows(oid), rows, "every row listed");
+        let recall = split_recall(
+            case.table,
+            "<->",
+            &vectors[..rows],
+            (0..rows).step_by(rows / 40),
+        );
+        assert!(recall >= 0.95, "{rows} rows: recall {recall}");
+        assert_eq!(last_scan_mode(), "h");
+    }
+    // Priced as an index with lists: some of them, a pool of rows.
+    let meta = index_meta(&index);
+    let plan = crate::engine::cost::plan(&meta, 4_000.0, false, None);
+    assert!(plan.nprobe < meta.n_lists, "{plan:?}");
+    assert!(plan.pool < 4_000, "{plan:?}");
+    // And tested as one.
+    let codes = Spi::get_one_with_args::<f64>(
+        "SELECT codes FROM cubelet.index_overread($1::REGCLASS)",
+        &[index.as_str().into()],
+    )
+    .expect("index_overread");
+    assert!(codes.is_some_and(|codes| codes > 0.0), "{codes:?}");
+    let open = open_index_oid(oid);
+    assert!(crate::maintain::flat_growth(open.index()).is_some());
+}
 
-    assert!(done.is_empty(), "{done:?}");
-    let new = index_meta(&case.index());
-    assert_eq!(
-        (new.n_lists, new.generation),
-        (old.n_lists, old.generation)
+/// Before it splits a flat index, VACUUM counts the filter values
+/// anew: the build's few rows say nothing of the ones there are, and
+/// every key would run mode L, priced as if it matched no row. Rows
+/// that came since the count are in the estimate once, not twice.
+#[pg_test]
+fn a_split_flat_index_estimates_its_keys() {
+    install_am_opclasses();
+    let vectors = gaussian_mixture(181, 4_000, 16, 10, 2.0);
+    let case = SplitCase {
+        built: 10,
+        // Ten rows without a tenant, then half in 1, 3 in 7, a tenth
+        // NULL.
+        tenant: Some(|i| match i {
+            0..10 => None,
+            500..503 => Some(7),
+            _ if i % 10 == 0 => None,
+            _ if i % 2 == 0 => Some(1),
+            _ => Some(2),
+        }),
+        options: "seed = 7",
+        ..SplitCase::new("split_flat_keys")
+    };
+    let index = case.index();
+    let oid = case.build(&vectors[..2_000]);
+    let planned = |tenant: i64| {
+        let open = open_index_oid(oid);
+        let index = open.index();
+        let meta = crate::engine::metapage::read(index);
+        let planned = crate::engine::scan::plan::filtered_mode(
+            index,
+            &meta,
+            Some(tenant),
+        );
+
+        (format!("{:?}", planned.mode), planned.fraction)
+    };
+    for rows in [2_000, 4_000] {
+        if rows > 2_000 {
+            case.insert(&vectors, 2_000, rows);
+            // Counted among all rows, not in its tenant's.
+            let (_, fraction) = planned(1);
+            assert!((fraction - 0.2).abs() < 0.02, "{fraction}");
+        }
+        let done = crate::am::test_vacuum_cleanup(oid, false);
+        assert!(done.splits > 0, "{done:?}");
+        assert!(!index_meta(&index).is_flat());
+
+        let (mode, fraction) = planned(1);
+        assert!((fraction - 0.4).abs() < 0.02, "{rows}: {fraction}");
+        assert_eq!(mode, "H", "{rows} rows");
+        let (mode, fraction) = planned(7);
+        assert!((fraction - 3.0 / rows as f64).abs() < 1e-4);
+        assert_eq!(mode, "L", "{rows} rows");
+        // The planner sees the difference too.
+        split_path(false);
+        let cost = |tenant: i64| {
+            index_scan_cost(&explain_lines(&format_sql(
+                r#"
+                    SELECT id
+                    FROM %I
+                    WHERE
+                        tenant = %L
+                    ORDER BY embedding <-> %L::VECTOR
+                    LIMIT 3
+                "#,
+                &[
+                    &case.table,
+                    &tenant,
+                    &vector_literal(&vectors[501]),
+                ],
+            )))
+            .0
+        };
+        let (common, rare) = (cost(1), cost(7));
+        assert!(common > rare, "{common} for half, {rare} for three");
+        for (where_sql, mode) in
+            [("tenant = 1", "h"), ("tenant = 7", "l")]
+        {
+            let exact = filtered_nearest_ids(
+                case.table,
+                where_sql,
+                &vectors[501],
+                3,
+                true,
+            );
+            let found = filtered_nearest_ids(
+                case.table,
+                where_sql,
+                &vectors[501],
+                3,
+                false,
+            );
+            assert_eq!(found, exact, "{rows}, {where_sql}");
+            assert_eq!(last_scan_mode(), mode, "{rows}, {where_sql}");
+        }
+    }
+}
+
+/// Three tenants in turn.
+fn split_tenant(i: usize) -> Option<i64> {
+    Some(i as i64 % 3)
+}
+
+/// A count of the filter values that stops leaves a flat index its
+/// one exact list, for the next VACUUM. One split before is split on:
+/// searches go by the older count.
+#[pg_test]
+fn a_count_that_stops_holds_up_only_the_first_split() {
+    install_am_opclasses();
+    let vectors = gaussian_mixture(191, 9_000, 8, 10, 2.0);
+    let case = SplitCase {
+        built: 10,
+        tenant: Some(split_tenant),
+        options: "seed = 7",
+        ..SplitCase::new("split_count_stops")
+    };
+    let index = case.index();
+    let oid = case.build(&vectors[..5_000]);
+    // Room for fewer values than there are, and none on disk.
+    run_sql("SET maintenance_work_mem = '64kB'");
+    let stopped = |lists: u32| {
+        run_sql("SET temp_file_limit = 0");
+        let (done, reports) = capture_reports(|| {
+            crate::am::test_vacuum_cleanup(oid, false)
+        });
+        run_sql("RESET temp_file_limit");
+        let warning = reports
+            .iter()
+            .find(|r| {
+                r.message
+                    .contains("counting the filter values stopped")
+            })
+            .unwrap_or_else(|| panic!("no WARNING: {reports:?}"));
+        assert!(
+            warning.message.contains("temp_file_limit"),
+            "{warning:?}"
+        );
+        assert!(
+            warning.hint.contains("maintenance_work_mem"),
+            "{warning:?}"
+        );
+        assert_eq!(done.splits > 0, lists > 1, "{done:?}");
+        // The sort's memory went with its subtransaction.
+        assert_eq!(
+            Spi::get_one::<i64>(
+                "SELECT count(*) FROM pg_backend_memory_contexts \
+                 WHERE name LIKE 'TupleSort%'"
+            ),
+            Ok(Some(0))
+        );
+
+        warning.detail.clone()
+    };
+
+    let detail = stopped(1);
+    assert!(detail.contains("keeps its one list"), "{detail}");
+    assert!(index_meta(&index).is_flat());
+
+    let done = crate::am::test_vacuum_cleanup(oid, false);
+    assert!(done.splits > 0, "{done:?}");
+    let lists = index_meta(&index).n_lists;
+
+    case.insert(&vectors, 5_000, 9_000);
+    let detail = stopped(lists);
+    assert!(detail.contains("split all the same"), "{detail}");
+    assert!(index_meta(&index).n_lists > lists);
+    assert_eq!(split_rows(oid), 9_000);
+}
+
+/// Rows that come while VACUUM counts the filter values are ones the
+/// count missed: they shrink a key's share, never raise it.
+#[pg_test]
+fn rows_inserted_during_a_count_are_missed_not_lost() {
+    install_am_opclasses();
+    let vectors = gaussian_mixture(197, 4_500, 8, 10, 2.0);
+    let case = SplitCase {
+        built: 10,
+        tenant: Some(|_| Some(1)),
+        options: "seed = 7",
+        ..SplitCase::new("split_count_races")
+    };
+    let oid = case.build(&vectors[..2_000]);
+    // Leaves a stamp, which the next VACUUM asks about after it has
+    // surveyed the lists and before it counts.
+    let done = crate::am::test_vacuum_cleanup(oid, false);
+    assert!(done.splits > 0, "{done:?}");
+    case.insert(&vectors, 2_000, 4_000);
+
+    let mut done = crate::engine::split::Outcome::default();
+    let asked = std::cell::Cell::new(0);
+    crate::am::test_with_heap(oid, |index, heap| {
+        crate::engine::split::maintain_with(
+            index,
+            heap,
+            |_| {
+                asked.set(asked.get() + 1);
+                case.insert(&vectors, 4_000, 4_500);
+
+                false
+            },
+            &mut done,
+        )
+    });
+    assert_eq!(asked.get(), 1, "premise: rows came once");
+    assert!(done.splits > 0, "{done:?}");
+
+    let planned = split_with(oid, |index, meta| {
+        crate::engine::scan::plan::filtered_mode(index, meta, Some(1))
+    });
+    // 4,000 counted, 500 missed.
+    assert!(
+        (planned.fraction - 4_000.0 / 4_500.0).abs() < 1e-6,
+        "{planned:?}"
     );
-    assert_eq!(split_rows(oid), vectors.len());
+}
+
+/// VACUUM writes its counts over a stats page only: not over a
+/// damaged one, which stops the count, nor over another page.
+#[pg_test]
+fn a_count_is_written_over_a_stats_page_only() {
+    use crate::engine::{metapage::STATS_BLOCK, stats};
+
+    install_am_opclasses();
+    let vectors = gaussian_mixture(193, 2_000, 8, 10, 2.0);
+    let case = SplitCase {
+        built: 10,
+        tenant: Some(split_tenant),
+        options: "seed = 7",
+        ..SplitCase::new("split_bad_stats")
+    };
+    let index = case.index();
+    let oid = case.build(&vectors);
+    // The metapage, the directory and a list.
+    for block in [0, 2, 3] {
+        let error = error_of(|| {
+            split_with(oid, |index, _| {
+                let counts = stats::read(index, STATS_BLOCK);
+                stats::rewrite(index, block, &counts);
+            })
+        });
+        assert_sql_error(
+            &error,
+            "XX002",
+            &[&format!("corrupt stats page at block {block}")],
+        );
+    }
+
+    split_with(oid, |index, _| {
+        stats::test_corrupt_n_entries(index, STATS_BLOCK, 999)
+    });
+    let (done, warnings) = capture_level(pg_sys::WARNING, || {
+        crate::am::test_vacuum_cleanup(oid, false)
+    });
+    assert!(
+        warnings.iter().any(|w| w.contains("corrupt stats page")),
+        "{warnings:?}"
+    );
+    assert_eq!(done.splits, 0, "{done:?}");
+    assert!(index_meta(&index).is_flat());
+    let error = error_of(|| {
+        split_with(oid, |index, _| {
+            stats::read(index, STATS_BLOCK);
+        })
+    });
+    assert_sql_error(&error, "XX002", &["n_entries 999"]);
 }
 
 /// An error out of the maintenance itself is a WARNING of the VACUUM,
@@ -2625,13 +2982,13 @@ fn every_filter_type_builds_and_reads_back() {
 
         // Flat so far; with lists, the build stores the values.
         let index = format!("{table}_idx");
-        assert!(index_meta(&index).is_flat, "{table}");
+        assert!(index_meta(&index).is_flat(), "{table}");
         run_sql(&format_sql(
             "ALTER INDEX %I SET (small_n_threshold = 100)",
             &[&index],
         ));
         run_sql(&format_sql("REINDEX INDEX %I", &[&index]));
-        assert!(!index_meta(&index).is_flat, "{table}");
+        assert!(!index_meta(&index).is_flat(), "{table}");
         split_filter_finds(table, value, &vectors[0], 9_999);
         run_sql(&format_sql(
             "DELETE FROM %I WHERE id = 9999",

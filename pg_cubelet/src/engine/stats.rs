@@ -1,9 +1,10 @@
 //! Per-index filter-value statistics: the cardinality estimate behind
 //! the filtered scan's mode choice. Built at `ambuild` (which counts
-//! exactly), stored on one page (`MetaPage::stats_start`), and read
-//! per filtered scan to estimate the fraction of records an equality
-//! value matches; that against `cubelet.mode_l_threshold` picks mode
-//! L or H.
+//! exactly), counted anew before VACUUM splits an index built flat
+//! (`engine::split`: its build saw too few rows), stored on one page
+//! (`MetaPage::stats_start`), and read per filtered scan to estimate
+//! the fraction of records an equality value matches; that against
+//! `cubelet.mode_l_threshold` picks mode L or H.
 //!
 //! ## Shape
 //! The [`MAX_ENTRIES`] most frequent values keep exact counts; the
@@ -14,11 +15,10 @@
 //! Every misestimate below errs toward mode L (exact, slower) or is
 //! harmless to recall:
 //! - **Inserts** aren't counted, so
-//!   [`FilterStats::estimate_fraction`] divides by `total +
-//!   inserted_since_build`: a lower bound of the true fraction (off
-//!   by at most `(total + inserted) / total`). The counter can
-//!   overcount aborted inserts (`engine::insert`); a REINDEX resets
-//!   it.
+//!   [`FilterStats::estimate_fraction`] divides by `total` plus the
+//!   inserts since the count: a lower bound of the true fraction
+//!   (off by at most `(total + those) / total`). The counter can
+//!   overcount aborted inserts (`engine::insert`).
 //! - **Deletes** can move a value's true fraction either way. Mode L
 //!   is exact regardless; the case that costs recall (a rare value
 //!   routed to H) is bounded by the residual bound, not by deletes.
@@ -35,9 +35,9 @@
 //!
 //! ## Page layout
 //! `n_entries: u32 | null_count: u32 | residual_distinct: u32 |
-//! total: u32 | residual_count: u64 | entries: [value: i64, count:
-//! u32] * n_entries`: 24 + 12 bytes per entry, 3096 bytes at 256, one
-//! page.
+//! total: u32 | residual_count: u64 | inserted: u32 | entries:
+//! [value: i64, count: u32] * n_entries`: 28 + 12 bytes per entry,
+//! 3100 bytes at 256, one page.
 
 #![forbid(unsafe_code)]
 
@@ -48,17 +48,15 @@ use std::collections::HashMap;
 
 use pgrx::prelude::*;
 
-#[cfg(feature = "pg_test")]
-use super::buffer::{self, Image};
 use super::{
-    buffer::{Index, Lock},
+    buffer::{self, Image, Index, Lock},
     pages,
 };
 
 /// Top-N cutoff: 256 bounds the residual skew (module docs).
 pub(crate) const MAX_ENTRIES: usize = 256;
 
-const HEADER_SIZE: usize = 24;
+const HEADER_SIZE: usize = 28;
 
 const ENTRY_SIZE: usize = 12;
 
@@ -75,9 +73,12 @@ pub(crate) struct FilterStats {
     pub(crate) residual_count: u64,
     /// Distinct non-null values outside `entries`.
     pub(crate) residual_distinct: u32,
-    /// Every indexed record (matches the metapage's
-    /// `total_vectors`).
+    /// Every record counted: the metapage's `total_vectors`, or what
+    /// the lists held when VACUUM counted.
     pub(crate) total: u32,
+    /// The metapage's `inserted_since_build` when the count began: 0
+    /// for a build's.
+    pub(crate) inserted: u32,
 }
 
 impl FilterStats {
@@ -116,6 +117,7 @@ impl FilterStats {
                 .sum(),
             residual_distinct: residual.len() as u32,
             total,
+            inserted: 0,
         }
     }
 
@@ -168,19 +170,20 @@ impl FilterStats {
             residual_count,
             residual_distinct,
             total,
+            inserted: 0,
         }
     }
 
-    /// Estimated fraction of records matching `value` (module docs).
-    /// `uncounted_inserts` is `inserted_since_build`, folded into the
-    /// denominator to bias toward mode L.
+    /// The share of records whose filter value is `value`, a lower
+    /// bound: `inserted` is the metapage's `inserted_since_build`
+    /// now, and what came since the count is not in it.
     pub(crate) fn estimate_fraction(
         &self,
         value: i64,
-        uncounted_inserts: u32,
+        inserted: u32,
     ) -> f64 {
-        let denominator =
-            self.total as f64 + uncounted_inserts as f64;
+        let missed = inserted.saturating_sub(self.inserted);
+        let denominator = f64::from(self.total) + f64::from(missed);
         if denominator == 0.0 {
             return 0.0;
         }
@@ -214,6 +217,7 @@ impl FilterStats {
         body.extend_from_slice(&self.residual_distinct.to_le_bytes());
         body.extend_from_slice(&self.total.to_le_bytes());
         body.extend_from_slice(&self.residual_count.to_le_bytes());
+        body.extend_from_slice(&self.inserted.to_le_bytes());
         for &(value, count) in &self.entries {
             body.extend_from_slice(&value.to_le_bytes());
             body.extend_from_slice(&count.to_le_bytes());
@@ -249,6 +253,7 @@ impl FilterStats {
         let residual_distinct = pages::read_u32(buf, 8);
         let total = pages::read_u32(buf, 12);
         let residual_count = pages::read_u64(buf, 16);
+        let inserted = pages::read_u32(buf, 24);
         let mut entries = Vec::with_capacity(n_entries);
         for i in 0..n_entries {
             let off = HEADER_SIZE + i * ENTRY_SIZE;
@@ -264,8 +269,37 @@ impl FilterStats {
             residual_count,
             residual_distinct,
             total,
+            inserted,
         })
     }
+}
+
+/// Writes `stats` over the stats page at `block`. A page that does
+/// not end where its stats do is none, and corrupt: it is not
+/// overwritten.
+pub(crate) fn rewrite(
+    index: Index,
+    block: pg_sys::BlockNumber,
+    stats: &FilterStats,
+) {
+    let body = stats.page_body();
+    let mut page = index.read(block, Lock::Exclusive);
+    let problem =
+        FilterStats::parse(page.contents()).and_then(|old| {
+            let end = pages::CONTENTS_OFFSET + old.page_body().len();
+            let lower = page.lower();
+
+            (lower == end).then_some(()).ok_or_else(|| {
+                format!("pd_lower {lower}, its counts end at {end}")
+            })
+        });
+    if let Err(problem) = problem {
+        drop(page);
+        corrupt_page(index, block, &problem)
+    }
+    buffer::write(index, [(&mut page, Image::Full)], |[image]| {
+        image.write_body(&body)
+    });
 }
 
 /// Reads the stats page: one buffered read per filtered scan.
@@ -279,13 +313,21 @@ pub(crate) fn read(
         Ok(stats) => stats,
         Err(problem) => {
             drop(page);
-            crate::engine::buffer::corrupt!(
-                index,
-                "pg_cubelet: corrupt stats page at block {block} — \
-                 {problem}"
-            )
+            corrupt_page(index, block, &problem)
         }
     }
+}
+
+fn corrupt_page(
+    index: Index,
+    block: pg_sys::BlockNumber,
+    problem: &str,
+) -> ! {
+    crate::engine::buffer::corrupt!(
+        index,
+        "pg_cubelet: corrupt stats page at block {block} — \
+         {problem}"
+    )
 }
 
 /// Test-only: overwrites the stats page's `n_entries`, the corruption
@@ -309,6 +351,24 @@ mod tests {
     use crate::engine::metapage;
     use crate::engine::testkit::Rng;
     use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    /// A count by VACUUM misses only the inserts after it: neither
+    /// those before, which it counted, nor rows deleted by then
+    /// shrink the estimate.
+    #[test]
+    fn a_count_misses_only_what_came_after_it() {
+        let stats = FilterStats {
+            inserted: 1_000_000,
+            ..FilterStats::from_sorted(
+                (0..2_000).map(|i| i / 1_000),
+                0,
+            )
+        };
+        assert_eq!(stats.estimate_fraction(1, 1_000_000), 0.5);
+        assert_eq!(stats.estimate_fraction(1, 1_002_000), 0.25);
+        // A counter behind the page's: none missed.
+        assert_eq!(stats.estimate_fraction(1, 5), 0.5);
+    }
 
     /// Counting sorted runs keeps what exact counts do, with ties
     /// across the cap and nulls.
@@ -480,6 +540,7 @@ mod tests {
             residual_count: rng.u64(),
             residual_distinct: rng.u64() as u32,
             total: rng.u64() as u32,
+            inserted: rng.u64() as u32,
         }
     }
 
