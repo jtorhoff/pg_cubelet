@@ -45,7 +45,7 @@ pub(super) fn encode<'q>(
     let least = test_grouped_lists().unwrap_or(groups::MIN_LISTS);
     let groups = (n_lists >= least).then(|| {
         let groups = Groups::new(
-            km,
+            &km.centroids,
             groups::default_groups(n_lists),
             metric,
             ctx.seed,

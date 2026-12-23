@@ -6,6 +6,9 @@
 //! batches of as many, held one at a time: the iterations run on
 //! the first, and each further batch is one step of mini-batch
 //! k-means (Sculley, "Web-Scale K-Means Clustering", WWW 2010).
+//! An iteration skips the comparisons that cannot change it
+//! ([`super::bounds`]); a step over many lists assigns by groups of
+//! them ([`super::groups`]).
 //! Centroids start as a random subset of the first batch. For
 //! cosine, centroids are renormalized after every update (spherical
 //! k-means, Dhillon & Modha 2001): plain means shrink towards the
@@ -18,7 +21,9 @@
 use std::thread;
 
 use super::{
+    bounds::Bounds,
     distance::{self, TILE_COLS, TILE_ROWS, TileRows},
+    groups::{self, Groups},
     metric::{Metric, exact_distance},
     rng::SplitMix64,
 };
@@ -279,6 +284,8 @@ struct Training {
     dim: usize,
     metric: Metric,
     parallelism: usize,
+    /// Fewest lists a step assigns by groups ([`Self::step`]).
+    grouped_from: usize,
 }
 
 impl Training {
@@ -315,12 +322,16 @@ impl Training {
             dim,
             metric,
             parallelism,
+            grouped_from: groups::MIN_LISTS,
         }
     }
 
     /// Up to `iterations` of Lloyd's over `sample`: each assigns
     /// its rows and leaves every centroid the mean of its own.
-    /// `stop_early` stops at a fixed point.
+    /// `stop_early` stops at a fixed point. After the first, an
+    /// iteration compares a row only with the centroids that can
+    /// have become its nearest ([`Bounds`]): its assignment is what
+    /// comparing every one gives.
     fn iterate<S: Sample + ?Sized>(
         &mut self,
         sample: &S,
@@ -329,19 +340,28 @@ impl Training {
     ) {
         let sample_idx: Vec<usize> = (0..sample.len()).collect();
         let mut assignment = vec![0usize; sample.len()];
-        // The last update's assignment, and whether it restarted an
-        // empty cluster: an assignment equal to it, with none
-        // restarted, would update to the centroids it was made
-        // with, and every later iteration repeat it. Stopping there
-        // gives the centroids all `iterations` would.
-        let mut last: Option<Vec<usize>> = None;
+        let mut bounds = Bounds::new(
+            self.metric,
+            self.dim,
+            sample.len(),
+            self.centroids.len(),
+        );
+        // Whether an update has run, and whether it restarted an
+        // empty cluster: an assignment equal to the one it was made
+        // of, with none restarted, would update to the centroids it
+        // was made with, and every later iteration repeat it.
+        // Stopping there gives the centroids all `iterations` would.
+        let mut updated = false;
         let mut restarted = false;
         for _ in iterations {
-            self.assign(&mut assignment, &sample_idx, sample);
-            if stop_early
-                && !restarted
-                && last.as_ref() == Some(&assignment)
-            {
+            let moved = bounds.assign(
+                &mut assignment,
+                sample,
+                &self.centroids,
+                self.dim,
+                self.parallelism,
+            );
+            if stop_early && updated && !restarted && !moved {
                 break;
             }
             // Each iteration's means are of its own assignment.
@@ -349,8 +369,13 @@ impl Training {
                 sum.fill(0.0);
             }
             self.counts.fill(0);
-            restarted = self.update(&assignment, &sample_idx, sample);
-            last = Some(assignment.clone());
+            restarted = self.update(
+                &assignment,
+                &sample_idx,
+                sample,
+                |list, old, new| bounds.moved(list, old, new),
+            );
+            updated = true;
         }
     }
 
@@ -360,6 +385,10 @@ impl Training {
     /// far, these and the earlier batches'. That is the paper's
     /// update at its per-centre rate, one over those rows' number,
     /// summed a batch at a time.
+    ///
+    /// From `grouped_from` lists on, a row goes to the nearest list
+    /// of its nearest groups ([`Groups`]), made anew of the
+    /// centroids each step.
     fn step<S: Sample + ?Sized>(
         &mut self,
         batch: &S,
@@ -370,34 +399,64 @@ impl Training {
         let batch_idx: Vec<usize> = (0..batch.len()).collect();
         let mut assignment = vec![0usize; batch.len()];
         self.assign(&mut assignment, &batch_idx, batch);
-        self.update(&assignment, &batch_idx, batch);
+        self.update(&assignment, &batch_idx, batch, |_, _, _| ());
     }
 
     fn assign<S: Sample + ?Sized>(
-        &self,
+        &mut self,
         assignment: &mut [usize],
         sample_idx: &[usize],
         sample: &S,
     ) {
+        let (dim, parallelism) = (self.dim, self.parallelism);
+        let n_lists = self.centroids.len();
+        if n_lists < self.grouped_from {
+            let centroids = Keyed::new(
+                self.centroids.iter().map(Vec::as_slice).collect(),
+                self.metric,
+            );
+            assign_step(
+                assignment,
+                sample_idx,
+                sample,
+                dim,
+                parallelism,
+                BLOCK_ROWS,
+                |rows, out| centroids.nearest_rows(rows, out),
+            );
+
+            return;
+        }
+        let groups = Groups::new(
+            &self.centroids,
+            groups::default_groups(n_lists),
+            self.metric,
+            self.rng.next_u64(),
+            parallelism,
+        );
         assign_step(
             assignment,
             sample_idx,
             sample,
-            &self.centroids,
-            self.metric.partition(),
-            self.dim,
-            self.parallelism,
+            dim,
+            parallelism,
+            GROUPED_ROWS,
+            |rows, out| {
+                groups.assign_rows(rows, groups::SEARCHED, out)
+            },
         );
     }
 
     /// Adds `sample`'s rows to their clusters' sums and counts (the
     /// order-sensitive reduction, [`update_step`]), and leaves each
-    /// centroid its mean. Whether a cluster restarted.
+    /// centroid its mean. Each list's centroid before and after
+    /// goes to `moved`. Whether a cluster restarted.
     fn update<S: Sample + ?Sized>(
         &mut self,
         assignment: &[usize],
         sample_idx: &[usize],
         sample: &S,
+        mut moved: impl FnMut(usize, &[f32], &[f32]),
     ) -> bool {
         let added = update_step(
             assignment,
@@ -412,11 +471,14 @@ impl Training {
         }
         let restarted = self.counts.contains(&0);
         let mut buf = vec![0f32; self.dim];
-        for (c, (sum, &count)) in self
+        let mut old = vec![0f32; self.dim];
+        for (list, (c, (sum, &count))) in self
             .centroids
             .iter_mut()
             .zip(self.sums.iter().zip(&self.counts))
+            .enumerate()
         {
+            old.copy_from_slice(c);
             if count == 0 {
                 // An empty cluster restarts at a random sample
                 // point instead of staying a dead centroid.
@@ -432,6 +494,7 @@ impl Training {
             if self.metric == Metric::Cosine {
                 distance::normalize(c);
             }
+            moved(list, &old, c);
         }
 
         restarted
@@ -456,7 +519,7 @@ fn nearest_centroid(
 /// A large finite vector can overflow a distance to NaN (`inf -
 /// inf`), which must neither win nor panic the build: as `+inf`, it
 /// ranks last under `total_cmp` whatever its sign bit.
-fn nan_last(d: f32) -> f32 {
+pub(super) fn nan_last(d: f32) -> f32 {
     if d.is_nan() {
         f32::INFINITY
     } else {
@@ -529,9 +592,12 @@ pub(crate) fn scratch_bytes(
 }
 
 /// Bytes k-means holds per sample row: the row's `vector_bytes`,
-/// and three indices and a member slot.
+/// and two indices, a bound ([`Bounds`]) and a member slot.
 pub(crate) fn bytes_per_row(vector_bytes: usize) -> u64 {
-    (vector_bytes + 3 * size_of::<usize>() + size_of::<u32>()) as u64
+    (vector_bytes
+        + 2 * size_of::<usize>()
+        + size_of::<f64>()
+        + size_of::<u32>()) as u64
 }
 
 /// Bytes k-means holds for a batch of `rows` rows of the sample
@@ -641,9 +707,9 @@ impl<C: AsRef<[f32]>> Keyed<C> {
         ))
     }
 
-    /// Every row's keys of all centroids, in the rows' order, to
-    /// `each` with the row's place. Keys come [`TILE_ROWS`] rows
-    /// against [`TILE_COLS`] centroids at a time
+    /// Every row's keys of the first `k` centroids, in the rows'
+    /// order, to `each` with the row's place. Keys come
+    /// [`TILE_ROWS`] rows against [`TILE_COLS`] centroids at a time
     /// ([`distance::dot_tile`]), [`BLOCK_ROWS`] rows past each such
     /// group: `|c|^2 - 2 x.c` for L2 and `-x.c / |c|` for cosine, the
     /// distance's order for a fixed row (`|x|` terms dropped). A
@@ -653,13 +719,13 @@ impl<C: AsRef<[f32]>> Keyed<C> {
     /// the exact distance. A row's keys do not depend on its
     /// neighbours: a short last tile repeats a row, a short last
     /// group a centroid.
-    fn each_keys(
+    pub(super) fn each_keys(
         &self,
         rows: &[&[f32]],
+        k: usize,
         mut each: impl FnMut(usize, &RowKeys<'_>),
     ) {
-        let centroids = &self.centroids;
-        let k = centroids.len();
+        let centroids = &self.centroids[..k];
         let last = k - 1;
         let per_scale = distance::key_error_per_scale(
             centroids[0].as_ref().len(),
@@ -729,7 +795,7 @@ impl<C: AsRef<[f32]>> Keyed<C> {
         let k = self.centroids.len();
         let mut candidates = Vec::new();
 
-        self.each_keys(rows, |at, keys| {
+        self.each_keys(rows, k, |at, keys| {
             let bound = (0..k)
                 .map(|c| keys.most(c))
                 .fold(f32::INFINITY, f32::min);
@@ -768,7 +834,7 @@ impl<C: AsRef<[f32]>> Keyed<C> {
         let mut most = Vec::with_capacity(k);
         let mut candidates: Vec<usize> = Vec::with_capacity(k);
 
-        self.each_keys(rows, |at, keys| {
+        self.each_keys(rows, k, |at, keys| {
             most.clear();
             most.extend((0..k).map(|c| keys.most(c)));
             let (_, &mut bound, _) =
@@ -795,10 +861,10 @@ impl<C: AsRef<[f32]>> Keyed<C> {
 /// Rows [`Keyed::each_keys`] takes past each centroid group together:
 /// [`TILE_COLS`] tiles of [`TILE_ROWS`] share each [`TILE_COLS`]
 /// centroids read.
-const BLOCK_ROWS: usize = TILE_COLS * TILE_ROWS;
+pub(super) const BLOCK_ROWS: usize = TILE_COLS * TILE_ROWS;
 
 /// A row's keys ([`Keyed::each_keys`]), one a centroid.
-struct RowKeys<'a> {
+pub(super) struct RowKeys<'a> {
     row: &'a [f32],
     keys: &'a [f32],
     /// `|row|`.
@@ -835,6 +901,88 @@ impl RowKeys<'_> {
         }
     }
 
+    /// Of the first `k` centroids those that can be among the two
+    /// nearest, in order, to `each`: whose exact key can be as
+    /// little as the second least [`most`](Self::most). In lanes,
+    /// which compile to vector code: with short rows choosing takes
+    /// as long as the keys do.
+    pub(super) fn two_nearest(
+        &self,
+        k: usize,
+        mut each: impl FnMut(usize),
+    ) {
+        const LANES: usize = 8;
+        type Lanes = [f32; LANES];
+        let (keys, norms) = (&self.keys[..k], &self.norms[..k]);
+        let (keys, last_keys) = keys.as_chunks::<LANES>();
+        let (norms, last_norms) = norms.as_chunks::<LANES>();
+        // No key is found in the padding.
+        let mut last = [[f32::INFINITY; LANES], [0.0; LANES]];
+        last[0][..last_keys.len()].copy_from_slice(last_keys);
+        last[1][..last_norms.len()].copy_from_slice(last_norms);
+        let chunks = || {
+            keys.iter()
+                .zip(norms)
+                .chain(std::iter::once((&last[0], &last[1])))
+        };
+        let slack = |norms: &Lanes| -> Lanes {
+            match self.metric {
+                Metric::Cosine => {
+                    [2.0 * self.per_scale * self.norm; LANES]
+                }
+                _ => norms.map(|n| {
+                    2.0 * (self.per_scale * (self.norm + n).powi(2))
+                }),
+            }
+        };
+
+        let mut best = [f32::INFINITY; LANES];
+        let mut second = best;
+        for (keys, norms) in chunks() {
+            let slack = slack(norms);
+            for l in 0..LANES {
+                let most = keys[l] + slack[l];
+                let most = if most.is_finite() {
+                    most
+                } else {
+                    f32::INFINITY
+                };
+                let less = most < best[l];
+                let more = if less {
+                    best[l]
+                } else {
+                    most
+                };
+                best[l] = if less {
+                    most
+                } else {
+                    best[l]
+                };
+                second[l] = if more < second[l] {
+                    more
+                } else {
+                    second[l]
+                };
+            }
+        }
+        let mut least = [best, second].concat();
+        least.sort_unstable_by(f32::total_cmp);
+        let bound = least[1];
+        for (i, (keys, norms)) in chunks().enumerate() {
+            let slack = slack(norms);
+            let mut reach = [false; LANES];
+            for l in 0..LANES {
+                let least = keys[l] - slack[l];
+                reach[l] = least.is_nan() || least <= bound;
+            }
+            if reach.contains(&true) {
+                (0..LANES)
+                    .filter(|&l| reach[l] && i * LANES + l < k)
+                    .for_each(|l| each(i * LANES + l));
+            }
+        }
+    }
+
     /// Whether centroid `c`'s exact key can be `bound` or less, or
     /// the least it can be is NaN.
     fn can_reach(
@@ -848,53 +996,52 @@ impl RowKeys<'_> {
     }
 }
 
-/// [`Keyed::nearest_rows`] over `vectors`' rows `sample_idx`, read
-/// [`BLOCK_ROWS`] at a time into `bufs`.
+/// Rows of a mini-batch step read at a time to assign by groups:
+/// enough that a group's share fills tiles, and at 768 dimensions
+/// 3 MB a worker.
+const GROUPED_ROWS: usize = 1_024;
+
+/// `assign` over `vectors`' rows `sample_idx`, read `at_once` at a
+/// time.
 fn assign_chunk<S: Sample + ?Sized>(
     assignment: &mut [usize],
     sample_idx: &[usize],
     vectors: &S,
-    centroids: &Keyed<&[f32]>,
     dim: usize,
+    at_once: usize,
+    assign: impl Fn(&[&[f32]], &mut [usize]),
 ) {
-    let mut bufs: [Vec<f32>; BLOCK_ROWS] =
-        std::array::from_fn(|_| vec![0f32; dim]);
+    let mut bufs = vec![0f32; at_once.min(sample_idx.len()) * dim];
 
     for (slots, idx) in assignment
-        .chunks_mut(BLOCK_ROWS)
-        .zip(sample_idx.chunks(BLOCK_ROWS))
+        .chunks_mut(at_once)
+        .zip(sample_idx.chunks(at_once))
     {
-        let mut free = bufs.iter_mut();
         let rows: Vec<&[f32]> = idx
             .iter()
-            .map(|&vi| {
-                vectors.row(vi, free.next().expect("a buffer a row"))
-            })
+            .zip(bufs.chunks_exact_mut(dim))
+            .map(|(&vi, buf)| vectors.row(vi, buf))
             .collect();
-        centroids.nearest_rows(&rows, slots);
+        assign(&rows, slots);
     }
 }
 
-/// The assign phase: each `assignment[i]` depends on one vector and
-/// the shared centroids ([`Keyed::nearest_rows`]), so any split
-/// across threads gives the serial result. `parallelism <= 1` runs
-/// the same loop without threads.
+/// The assign phase of a step: `assign` gives each row a list that
+/// does not depend on the rows beside it, so any split across
+/// threads gives the serial result. `parallelism <= 1` runs the
+/// same loop without threads.
 fn assign_step<S: Sample + ?Sized>(
     assignment: &mut [usize],
     sample_idx: &[usize],
     vectors: &S,
-    centroids: &[Vec<f32>],
-    metric: Metric,
     dim: usize,
     parallelism: usize,
+    at_once: usize,
+    assign: impl Fn(&[&[f32]], &mut [usize]) + Sync,
 ) {
-    let centroids = Keyed::new(
-        centroids.iter().map(Vec::as_slice).collect(),
-        metric,
-    );
     if parallelism <= 1 {
         assign_chunk(
-            assignment, sample_idx, vectors, &centroids, dim,
+            assignment, sample_idx, vectors, dim, at_once, assign,
         );
 
         return;
@@ -906,10 +1053,10 @@ fn assign_step<S: Sample + ?Sized>(
             .chunks_mut(chunk_len)
             .zip(sample_idx.chunks(chunk_len))
         {
-            let centroids = &centroids;
+            let assign = &assign;
             scope.spawn(move || {
                 assign_chunk(
-                    a_chunk, i_chunk, vectors, centroids, dim,
+                    a_chunk, i_chunk, vectors, dim, at_once, assign,
                 );
             });
         }
@@ -1726,6 +1873,134 @@ mod tests {
         }
     }
 
+    /// Lloyd's iterations leave the centroids that comparing every
+    /// row with every one of them does, to the bit: on overlapping
+    /// clusters, with ones that empty and restart.
+    #[test]
+    fn iterations_train_as_comparing_every_centroid_does() {
+        let mut rows = random_rows(21, 1_500, 12);
+        // Copies: centroids that start equal leave empty clusters.
+        for i in 0..300 {
+            rows[i * 5] = rows[i % 7].clone();
+        }
+        let refs: Vec<&[f32]> =
+            rows.iter().map(Vec::as_slice).collect();
+        let sample = refs.as_slice();
+        let idx: Vec<usize> = (0..sample.len()).collect();
+
+        for metric in [Metric::L2, Metric::Cosine, Metric::Ip] {
+            for (k, parallelism) in [(150, 0), (150, 3), (7, 2)] {
+                let start = || {
+                    Training::start(
+                        sample,
+                        12,
+                        k,
+                        metric,
+                        SplitMix64::new(4),
+                        parallelism,
+                    )
+                };
+                let (mut got, mut want) = (start(), start());
+                got.iterate(sample, 0..MAX_ITERATIONS, true);
+                let mut restarts = 0;
+                for _ in 0..MAX_ITERATIONS {
+                    let lists: Vec<usize> = sample
+                        .iter()
+                        .map(|row| {
+                            nearest_centroid(
+                                row,
+                                &want.centroids,
+                                metric.partition(),
+                            )
+                        })
+                        .collect();
+                    want.sums.iter_mut().for_each(|s| s.fill(0.0));
+                    want.counts.fill(0);
+                    let restarted = want.update(
+                        &lists,
+                        &idx,
+                        sample,
+                        |_, _, _| (),
+                    );
+                    restarts += usize::from(restarted);
+                }
+                assert!(restarts > 0 || k == 7, "premise");
+                assert_eq!(
+                    got.centroids, want.centroids,
+                    "{metric:?}, {k} lists"
+                );
+            }
+        }
+    }
+
+    /// From `grouped_from` lists on, a step moves the centroids to
+    /// the means of the rows as [`Groups`] assigns them, whatever
+    /// the parallelism, and below it as their nearest centroids do.
+    #[test]
+    fn a_step_over_many_lists_assigns_by_groups() {
+        let rows = random_rows(22, 3_000, 16);
+        let refs: Vec<&[f32]> =
+            rows.iter().map(Vec::as_slice).collect();
+        let (first, second) = refs.split_at(500);
+        let k = 400;
+
+        for metric in [Metric::L2, Metric::Cosine] {
+            let trained = |grouped_from, parallelism| {
+                let mut training = Training::start(
+                    first,
+                    16,
+                    k as u32,
+                    metric,
+                    SplitMix64::new(4),
+                    parallelism,
+                );
+                training.grouped_from = grouped_from;
+                training.iterate(first, 0..2, true);
+
+                training
+            };
+            let step = |grouped_from, parallelism| {
+                let mut training = trained(grouped_from, parallelism);
+                training.step(second);
+
+                training.centroids
+            };
+            let by = |grouped: bool| {
+                let mut training = trained(k, 0);
+                let km = KMeans {
+                    centroids: training.centroids.clone(),
+                };
+                let mut lists = vec![0; second.len()];
+                if grouped {
+                    Groups::new(
+                        &km.centroids,
+                        groups::default_groups(k),
+                        metric,
+                        training.rng.next_u64(),
+                        0,
+                    )
+                    .assign_rows(
+                        second,
+                        groups::SEARCHED,
+                        &mut lists,
+                    );
+                } else {
+                    km.assign_rows(second, metric, &mut lists);
+                }
+                let idx: Vec<usize> = (0..second.len()).collect();
+                training.update(&lists, &idx, second, |_, _, _| ());
+
+                training.centroids
+            };
+            let (grouped, every) = (by(true), by(false));
+            assert_ne!(grouped, every, "premise, {metric:?}");
+            for parallelism in [0, 1, 3] {
+                assert!(step(k, parallelism) == grouped);
+                assert!(step(k + 1, parallelism) == every);
+            }
+        }
+    }
+
     /// A cluster no row was assigned to yet restarts at a row of
     /// the step's batch.
     #[test]
@@ -1741,6 +2016,7 @@ mod tests {
             dim: 2,
             metric: Metric::L2,
             parallelism: 0,
+            grouped_from: groups::MIN_LISTS,
         };
         training.step(&batch);
         assert_eq!(training.counts, [3, 0]);

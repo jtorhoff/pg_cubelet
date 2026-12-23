@@ -1351,7 +1351,8 @@ fn a_build_of_many_lists_assigns_by_groups() {
             };
             let vectors: Vec<&[f32]> =
                 rows.iter().map(|r| r.1.as_slice()).collect();
-            let groups = Groups::new(&km, n_groups, metric, seed, 1);
+            let groups =
+                Groups::new(&km.centroids, n_groups, metric, seed, 1);
             let (mut want, mut nearest) = (vec![0; n], vec![0; n]);
             groups.assign_rows(&vectors, SEARCHED, &mut want);
             km.assign_rows(&vectors, metric, &mut nearest);

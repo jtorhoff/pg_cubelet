@@ -39,6 +39,8 @@
 //! z['queries'].tofile('queries.f32')"`.
 
 // At the root, as `super::` in them expects their siblings.
+#[path = "../../../../../pg_cubelet/src/engine/bounds.rs"]
+mod bounds;
 // `distance.rs` allows its own dead code outside tests.
 #[path = "../../../../../pg_cubelet/src/engine/distance.rs"]
 mod distance;
@@ -46,6 +48,9 @@ mod distance;
 #[allow(dead_code)]
 #[path = "../../../../../pg_cubelet/src/engine/features.rs"]
 mod features;
+#[allow(dead_code)]
+#[path = "../../../../../pg_cubelet/src/engine/groups.rs"]
+mod groups;
 #[allow(dead_code)]
 #[path = "../../../../../pg_cubelet/src/engine/kmeans.rs"]
 mod kmeans;

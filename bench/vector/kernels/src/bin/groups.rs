@@ -24,6 +24,8 @@
 //! base's first `N` only.
 
 // At the root, as `super::` in them expects their siblings.
+#[path = "../../../../../pg_cubelet/src/engine/bounds.rs"]
+mod bounds;
 // `distance.rs` allows its own dead code outside tests.
 #[path = "../../../../../pg_cubelet/src/engine/distance.rs"]
 mod distance;
@@ -166,8 +168,13 @@ fn main() {
     }
     println!();
     for &n_groups in &made {
-        let groups =
-            Groups::new(&km, n_groups, metric, seed, threads);
+        let groups = Groups::new(
+            &km.centroids,
+            n_groups,
+            metric,
+            seed,
+            threads,
+        );
         for &searched in &searched {
             let (assigned, s) = timed(|| {
                 assign_by(&base, threads, |chunk, out| {
