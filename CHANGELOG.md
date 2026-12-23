@@ -50,10 +50,10 @@ pg_pinecone's history.
   its own, and what another one holds (the index, its table, its schedule) is passed over, said once in the
   server log and asked again in a later round; only a rebuild waits, 10 minutes for each transaction or as the
   database's `lock_timeout` says, and a drop of a dead copy, 5 s at most. A rebuild that gave up is tried
-  again after 10 minutes, then 20 and so on up to a day, and first drops the copy it left, so copies do not
-  pile up behind a long `pg_dump`. The worker runs without `transaction_timeout`, as autovacuum does. An index
-  that its owner rebuilt or unscheduled while the rebuilds before it ran is left out. Each failed attempt is a
-  line in the server log.
+  again after 10 minutes, then 20 and so on up to a day (`retry_after` in `cubelet.maintenance_status()`), and
+  first drops the copy it left, so copies do not pile up behind a long `pg_dump`. The worker runs without
+  `transaction_timeout`, as autovacuum does. An index that its owner rebuilt or unscheduled while the rebuilds
+  before it ran is left out. Each failed attempt is a line in the server log.
 - **No role can keep the maintenance worker from a database.** The lock that lets one worker in was an advisory
   lock, which any role may take, from any database: it stopped the maintenance of every index there. It is now
   one that SQL cannot take.

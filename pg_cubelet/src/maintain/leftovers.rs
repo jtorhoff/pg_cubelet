@@ -235,6 +235,30 @@ pub(super) fn leftovers(due: &Due) -> Vec<DbText> {
     })
 }
 
+/// Whether an index build runs on `table`, of which a client's
+/// `REINDEX CONCURRENTLY` is one: a rebuild would wait for it, and
+/// its copy is not dead.
+pub(super) fn is_building(table: pg_sys::Oid) -> bool {
+    Spi::get_one_with_args::<bool>(
+        r#"
+            SELECT EXISTS (
+                SELECT 1
+                FROM
+                    pg_catalog.pg_stat_progress_create_index AS p
+                JOIN
+                    pg_catalog.pg_class AS t
+                    ON p.relid IN (t.oid, t.reltoastrelid)
+                WHERE
+                    p.datname = pg_catalog.current_database()
+                    AND t.oid = $1
+            )
+        "#,
+        &[table.into()],
+    )
+    .expect("pg_cubelet: the running build lookup failed")
+    .expect("pg_cubelet: EXISTS is NULL")
+}
+
 /// A dead copy of a scheduled index, which [`dead_copies`] found.
 pub(super) struct DeadCopy {
     /// Its `DROP INDEX CONCURRENTLY IF EXISTS` (`IF EXISTS`: a
@@ -265,8 +289,7 @@ impl DeadCopy {
 /// leaves one, as does anyone's failed `REINDEX CONCURRENTLY`;
 /// Postgres's docs say to drop it. Skips a table with an index
 /// build running, which may be the copy's own. Only those `of` one
-/// index, if given, and then also beside a build: they are in the
-/// way of its rebuild. Empty while `cubelet.auto_maintain` is off.
+/// index, if given. Empty while `cubelet.auto_maintain` is off.
 pub(super) fn dead_copies(of: Option<pg_sys::Oid>) -> Vec<DeadCopy> {
     if !crate::gucs::AUTO_MAINTAIN.get() {
         return Vec::new();
@@ -342,7 +365,7 @@ pub(super) fn dead_copies(of: Option<pg_sys::Oid>) -> Vec<DeadCopy> {
                         -- A build in progress may be the copy's: a
                         -- REINDEX TABLE reports the TOAST table once
                         -- past its indexes.
-                        AND ($1 IS NOT NULL OR NOT EXISTS (
+                        AND NOT EXISTS (
                             SELECT 1
                             FROM
                                 pg_catalog
@@ -355,7 +378,7 @@ pub(super) fn dead_copies(of: Option<pg_sys::Oid>) -> Vec<DeadCopy> {
                                     = pg_catalog.current_database()
                                 AND p.relid IN (n.indrelid,
                                     t.reltoastrelid)
-                        ))
+                        )
                     ORDER BY ln.nspname, lc.relname
                 "#,
                 None,

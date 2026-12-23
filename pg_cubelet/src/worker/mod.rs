@@ -738,6 +738,7 @@ fn round(version_guard: &mut VersionGuard) -> Option<u32> {
         guarded_transaction(version_guard, None, begin_round)??;
     let mut due = Vec::new();
     let mut reindexed = 0;
+    let mut give_ups = 0;
     for index in scheduled {
         let checked =
             guarded_transaction(version_guard, Some(index), || {
@@ -750,6 +751,12 @@ fn round(version_guard: &mut VersionGuard) -> Option<u32> {
         match checked? {
             Checked::Nothing => {}
             Checked::Rebuilt => reindexed += 1,
+            Checked::GaveUp => {
+                give_ups += 1;
+                if give_ups >= maintain::GIVE_UPS_PER_ROUND {
+                    break;
+                }
+            }
             Checked::Due(due_index) => due.push(due_index),
         }
     }

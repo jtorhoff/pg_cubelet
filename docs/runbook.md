@@ -26,7 +26,8 @@ rebuilt, or whose `debt` stands still though it is searched and its `overread` i
 where the tests ran on table rows), or whose `overread` stays NULL (it cannot be tested: the server log
 says why), or `cubelet.doctor()` warns on `worker` or `maintenance` (`track_counts` off: no search is counted). (A scheduled flat index that has
 not grown to twice its threshold is no symptom: the worker rebuilds it only into lists, see
-[Index maintenance](#index-maintenance).)
+[Index maintenance](#index-maintenance). Nor is an index with a `retry_after`: it waits until then, as another
+transaction was in the way of a rebuild on its table, see [How long a rebuild waits](#how-long-a-rebuild-waits).)
 Checklist, in order:
 
 1. **Preloaded?** `SHOW shared_preload_libraries;` must include `pg_cubelet`. Not there → add it and
@@ -331,9 +332,11 @@ long report, a session idle in a `REPEATABLE READ` transaction), and at the end 
 It waits 10 minutes for each such transaction, or as long as the database's `lock_timeout` says if that is set.
 Then it gives up, which is a failed attempt (below), and its work is lost, so the next attempt waits: 10 minutes
 after the first failure in a row, then 20, 40 and so on up to a day (`retry_after` in
-`cubelet.index_maintenance`). The table's other indexes wait with it, those of other tables do not. With the
-default `cubelet.maintenance_max_attempts` a schedule parks once a rebuild has been in someone's way for about
-three days. To try at once, call `cubelet.schedule_maintenance` again, with the threshold it had.
+`cubelet.maintenance_status()`). The table's other indexes wait with it, those of other tables do not, but a round
+ends after three rebuilds that gave up. With the default `cubelet.maintenance_max_attempts` a schedule parks once
+its rebuilds have failed like this for about three days. To try at once, call `cubelet.schedule_maintenance` again
+for each index of the table that should, with the threshold it had. While an index build runs on the table, the
+worker starts none.
 
 A rebuild that gave up may leave its copy, if the same transaction reads the table: the next attempt drops that
 first, and fails without building another if it cannot, as `last_error` in `cubelet.maintenance_status()` says.

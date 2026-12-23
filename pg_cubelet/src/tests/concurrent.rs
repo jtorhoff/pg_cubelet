@@ -3240,8 +3240,8 @@ fn a_rebuild_that_gave_up_is_put_off() {
         scheduled_where(
             &conninfo,
             &format_sql(
-                "attempts = %L AND retry_after - last_checked_at = \
-                 %L::INT * INTERVAL '1 minute'",
+                "attempts = %L AND DATE_TRUNC('minute', retry_after \
+                 - last_checked_at) = %L::INT * INTERVAL '1 minute'",
                 &[&attempts, &minutes],
             ),
         )
@@ -3329,11 +3329,201 @@ fn a_locked_table_is_waited_for_once_a_round() {
             )
         };
         let counts = (put_off(2), put_off(1));
+        // From when it gave up: a plain REINDEX waits half a second
+        // in the transaction that records it.
+        let from_the_end = scheduled_where(
+            &conninfo,
+            "attempts = 2 AND retry_after - last_checked_at > \
+             INTERVAL '20 minutes 400 milliseconds'",
+        );
+        let shown = dblink_i64(
+            &conninfo,
+            r#"
+                SELECT COUNT(retry_after)
+                FROM cubelet.maintenance_status()
+            "#,
+        );
         let other = rebuilt_index(&conninfo, "zzz_idx");
         release();
         assert_eq!(counts, (1, 1), "{concurrently}");
+        assert_eq!(shown, 2, "{concurrently}: both show it");
+        if concurrently == "off" {
+            assert_eq!(from_the_end, 1, "a pause cut short");
+        }
         assert_eq!(other, 1, "{concurrently}: the other table's");
     }
+    drop_scratch(db);
+}
+
+/// A round ends after three rebuilds that gave up, but first come the
+/// indexes that did not fail before; the fourth has its turn next.
+#[pg_test]
+fn a_round_gives_up_three_times() {
+    let db = "cubelet_worker_give_ups";
+    let conninfo = two_schedules(db);
+    let blocked = ["ric", "b_one", "b_two", "b_three"];
+    for table in &blocked[1..] {
+        concurrent_table(&conninfo, table, 200);
+        let index = format!("{table}_idx");
+        dblink_exec(
+            &conninfo,
+            &format_sql(
+                r#"
+                    CREATE INDEX %I ON %I
+                        USING cubelet (embedding vector_l2_ops) WITH
+                        (small_n_threshold = 100);
+
+                    DO $d$ BEGIN
+                        PERFORM cubelet.schedule_maintenance(%L);
+                    END $d$
+                "#,
+                &[&index, &table, &index],
+            ),
+        );
+    }
+    for concurrently in ["on", "off"] {
+        dblink_exec(
+            &conninfo,
+            &format_sql(
+                r#"
+                    ALTER DATABASE %I
+                        SET cubelet.maintain_concurrently = %L;
+
+                    ALTER DATABASE %I SET lock_timeout = '500ms';
+
+                    UPDATE cubelet.index_maintenance
+                    SET
+                        attempts = CASE
+                            WHEN index_relid = 'zzz_idx'::REGCLASS
+                                THEN 0
+                            ELSE 1
+                        END,
+                        last_maintained_at = NULL,
+                        retry_after = NULL
+                "#,
+                &[&db, &concurrently, &db],
+            ),
+        );
+        dblink_exec(&conninfo, &owe_sql("zzz_idx"));
+        for table in blocked {
+            dblink_exec(&conninfo, &owe_sql(&format!("{table}_idx")));
+        }
+        hold(
+            &conninfo,
+            &[
+                "BEGIN",
+                "LOCK TABLE ric, b_one, b_two, b_three IN SHARE \
+                 UPDATE EXCLUSIVE MODE",
+            ],
+        );
+        let failed = || scheduled_where(&conninfo, "attempts = 2");
+        a_round(db);
+        let first = failed();
+        let healthy = rebuilt_index(&conninfo, "zzz_idx");
+        a_round(db);
+        let second = failed();
+        release();
+        assert_eq!((first, second), (3, 4), "{concurrently}");
+        if concurrently == "on" {
+            assert_eq!(healthy, 1, "the one that never failed");
+        }
+    }
+    drop_scratch(db);
+}
+
+/// Which failure puts off whose rebuild, in both modes: a deadlock
+/// the whole table's, another error nobody's.
+#[pg_test]
+fn a_deadlocked_rebuild_is_put_off() {
+    let db = "cubelet_worker_deadlock";
+    let (conninfo, _) = drifted_schedule(db);
+    for (code, put_off) in [("40P01", 1), ("P0001", 0)] {
+        for concurrently in ["on", "off"] {
+            dblink_exec(
+                &conninfo,
+                &format_sql(
+                    r#"
+                        CREATE OR REPLACE FUNCTION refuse()
+                            RETURNS EVENT_TRIGGER
+                            LANGUAGE plpgsql
+                            AS $f$
+                        BEGIN
+                            RAISE EXCEPTION 'mine'
+                                USING ERRCODE = %L;
+                        END
+                        $f$;
+
+                        DROP EVENT TRIGGER IF EXISTS refuse_reindex;
+
+                        CREATE EVENT TRIGGER refuse_reindex
+                            ON ddl_command_start
+                            WHEN TAG IN ('REINDEX')
+                            EXECUTE FUNCTION refuse();
+
+                        ALTER DATABASE %I
+                            SET cubelet.maintain_concurrently = %L;
+
+                        UPDATE cubelet.index_maintenance
+                        SET
+                            attempts = 0,
+                            retry_after = NULL
+                    "#,
+                    &[&code, &db, &concurrently],
+                ),
+            );
+            a_round(db);
+            let state = (
+                scheduled_where(&conninfo, "attempts = 1"),
+                scheduled_where(&conninfo, "retry_after > NOW()"),
+            );
+            assert_eq!(state, (1, put_off), "{code} {concurrently}");
+        }
+    }
+    drop_scratch(db);
+}
+
+/// A copy whose drop fails for a reason of its own puts off its own
+/// index, not the table's others.
+#[pg_test]
+fn a_copy_that_cannot_be_dropped_puts_off_its_index_only() {
+    let db = "cubelet_worker_undroppable";
+    let (conninfo, _) = drifted_schedule(db);
+    invalid_index(&conninfo, "ric_idx_ccnew", RIC_IDX);
+    dblink_exec(
+        &conninfo,
+        r#"
+            CREATE INDEX ric_two ON ric
+                USING cubelet (embedding vector_l2_ops) WITH
+                (small_n_threshold = 200);
+
+            DO $d$ BEGIN
+                PERFORM cubelet.schedule_maintenance('ric_two');
+            END $d$;
+
+            CREATE FUNCTION refuse() RETURNS EVENT_TRIGGER
+                LANGUAGE plpgsql
+                AS $f$
+            BEGIN
+                RAISE EXCEPTION 'no drop';
+            END
+            $f$;
+
+            CREATE EVENT TRIGGER refuse_drop ON ddl_command_start
+                WHEN TAG IN ('DROP INDEX')
+                EXECUTE FUNCTION refuse()
+        "#,
+    );
+    dblink_exec(&conninfo, &owe_sql("ric_two"));
+    a_round(db);
+    assert_eq!(
+        scheduled_where(
+            &conninfo,
+            "index_relid = 'ric_idx'::REGCLASS AND attempts = 1 AND \
+             retry_after > NOW() AND last_error LIKE '%no drop'",
+        ),
+        1
+    );
+    assert_eq!(rebuilt_index(&conninfo, "ric_two"), 1);
     drop_scratch(db);
 }
 
@@ -4290,7 +4480,9 @@ fn sigterm_ends_a_drop_of_a_dead_copy() {
 #[pg_test]
 fn a_round_spares_a_copy_while_its_table_builds() {
     let db = "cubelet_worker_busy";
-    let conninfo = idle_schedule(db);
+    let conninfo = new_schedule(db);
+    // Due: its rebuild leaves the copy, and waits for no build.
+    dblink_exec(&conninfo, &owe_sql("ric_idx"));
     invalid_index(&conninfo, "ric_idx_ccnew", RIC_IDX);
     hold(&conninfo, &OLD_SNAPSHOT);
     Spi::run_with_args(
@@ -4331,6 +4523,8 @@ fn a_round_spares_a_copy_while_its_table_builds() {
         Spi::run("SELECT pg_sleep(0.01)").expect("sleep");
     }
     let kept = existing(&conninfo, &["ric_idx_ccnew"]);
+    let passed_over =
+        scheduled_where(&conninfo, "attempts = 0 AND debt > 0");
     release();
     worker.wait_for_shutdown().expect("the round ended");
     wait_for_build(&conninfo, "false");
@@ -4345,6 +4539,7 @@ fn a_round_spares_a_copy_while_its_table_builds() {
     .expect("the build ended");
     assert!(!waited, "the round tried to drop the copy");
     assert_eq!(kept, "ric_idx_ccnew", "kept during the build");
+    assert_eq!(passed_over, 1, "no failure counted");
 
     let (worker, _) = start_round(db);
     worker.wait_for_shutdown().expect("the next round ended");

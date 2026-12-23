@@ -241,16 +241,17 @@ AS $$MODULE_PATHNAME$$, $$last_scan_stats_wrapper$$;
 -- pg_cubelet::cubelet::maintenance_status
 CREATE FUNCTION cubelet.maintenance_status()
 RETURNS TABLE (
-    index_name text,                            /* String */
-    debt_threshold double precision,            /* f64 */
-    inserted_since_build bigint,                /* Option < i64 > */
-    total bigint,                               /* Option < i64 > */
-    drift_fraction double precision,            /* Option < f64 > */
-    debt double precision,                      /* Option < f64 > */
-    overread double precision,                  /* Option < f64 > */
-    queue_parked bool,                          /* bool */
-    last_error text,                            /* Option < String > */
-    last_maintained_at timestamp with time zone /* Option < TimestampWithTimeZone > */
+    index_name text,                             /* String */
+    debt_threshold double precision,             /* f64 */
+    inserted_since_build bigint,                 /* Option < i64 > */
+    total bigint,                                /* Option < i64 > */
+    drift_fraction double precision,             /* Option < f64 > */
+    debt double precision,                       /* Option < f64 > */
+    overread double precision,                   /* Option < f64 > */
+    queue_parked bool,                           /* bool */
+    last_error text,                             /* Option < String > */
+    last_maintained_at timestamp with time zone, /* Option < TimestampWithTimeZone > */
+    retry_after timestamp with time zone         /* Option < TimestampWithTimeZone > */
 )
 RETURNS NULL ON NULL INPUT
 LANGUAGE c /* Rust */
@@ -315,7 +316,8 @@ AS $$MODULE_PATHNAME$$, $$install_opclasses_wrapper$$;
 -- the schedule could not be moved at its end.
 -- `inserted_since_build` and the records in the lists at
 -- the last test, NULL before one.
--- No rebuild before: the last one gave up on a lock.
+-- No rebuild before: one on this table, or this index's
+-- drop of an earlier copy, failed on what may pass.
 CREATE TABLE cubelet.index_maintenance (
     index_relid regclass PRIMARY KEY,
     debt_threshold double precision NOT NULL DEFAULT 1
@@ -452,7 +454,7 @@ CREATE FUNCTION cubelet._maintenance_attempt(
     OUT gone boolean,
     OUT error text,
     -- Whether the REINDEX gave up on a lock.
-    OUT timed_out boolean
+    OUT gave_up boolean
 )
 LANGUAGE plpgsql SET search_path TO pg_catalog, pg_temp
 AS $$
@@ -467,7 +469,7 @@ AS $$
             reindexed := FALSE;
             gone := FALSE;
             error := NULL;
-            timed_out := FALSE;
+            gave_up := FALSE;
             -- Resolves the CURRENT schema-qualified name AND the
             -- underlying table's CURRENT owner straight from the
             -- catalogs rather than `p_index_relid::regclass::text`
@@ -522,7 +524,7 @@ AS $$
         EXCEPTION
             WHEN lock_not_available OR deadlock_detected THEN
                 error := SQLERRM;
-                timed_out := v_rebuilding AND SQLSTATE = '55P03';
+                gave_up := v_rebuilding;
                 -- Outside the rebuild: passed over.
                 IF NOT v_rebuilding THEN
                     due := NULL;

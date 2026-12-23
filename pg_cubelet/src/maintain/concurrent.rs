@@ -19,10 +19,10 @@ use std::panic::AssertUnwindSafe;
 use pgrx::{bgworkers::BackgroundWorker, prelude::*, spi::Spi};
 
 use super::{
-    carry,
-    leftovers::{self, DeadCopy, dead_copies},
+    GIVE_UPS_PER_ROUND, carry,
+    leftovers::{self, DeadCopy, dead_copies, is_building},
     round::{self, Due, is_contention, note_held, unless_held},
-    table::{self, Failure},
+    table::{self, Failure, Pause},
 };
 use crate::{
     guard::{self, Caught},
@@ -30,10 +30,33 @@ use crate::{
     worker::{limit_lock_waits, top_level::run_top_level},
 };
 
-/// Rebuilds each index of `due`; returns how many succeeded. Call
-/// it outside a transaction.
-pub(crate) fn rebuild_all(due: Vec<Due>) -> u32 {
-    due.into_iter().map(|d| u32::from(rebuild(d))).sum()
+/// Rebuilds the indexes of `due`, those that failed before last, up
+/// to [`GIVE_UPS_PER_ROUND`]; returns how many succeeded. Call it
+/// outside a transaction.
+pub(crate) fn rebuild_all(mut due: Vec<Due>) -> u32 {
+    due.sort_by_key(|due| due.attempts);
+    let (mut rebuilt, mut give_ups) = (0, 0);
+    for due in due {
+        match rebuild(due) {
+            Ended::Rebuilt => rebuilt += 1,
+            Ended::GaveUp => give_ups += 1,
+            Ended::Otherwise => {}
+        }
+        if give_ups >= GIVE_UPS_PER_ROUND {
+            break;
+        }
+    }
+
+    rebuilt
+}
+
+/// How one [`rebuild`] ended.
+enum Ended {
+    Rebuilt,
+    /// Another transaction was in its way.
+    GaveUp,
+    /// Left out, or failed for another reason.
+    Otherwise,
 }
 
 /// Runs `body` with the `lock_timeout` the database is set to, or
@@ -123,7 +146,7 @@ fn drop_each(dead: Vec<DeadCopy>) {
 }
 
 /// How to run `drop`: with a name that is not UTF-8 it would show
-/// another, and its `IF EXISTS` pass over that.
+/// another.
 fn by_hand(drop: &DbText) -> String {
     if drop.is_shown_whole() {
         return format!("run {drop} as the table's owner");
@@ -135,10 +158,18 @@ fn by_hand(drop: &DbText) -> String {
         .to_string()
 }
 
-fn rebuild(due: Due) -> bool {
+fn rebuild(due: Due) -> Ended {
     // `bookkeeping` reports an error: the next round asks.
     let copies = bookkeeping(&due, || {
         if !round::still_due(&due) {
+            return None;
+        }
+        if is_building(due.table_relid) {
+            note_held(
+                Some(due.index_relid),
+                "an index build runs on its table",
+            );
+
             return None;
         }
         table::note_rebuild(
@@ -149,12 +180,20 @@ fn rebuild(due: Due) -> bool {
         Some(dead_copies(Some(due.index_relid)))
     });
     let Ok(Some(copies)) = copies else {
-        return false;
+        return Ended::Otherwise;
     };
     let failure =
         drop_first(&copies).and_then(|()| reindex(&due)).err();
+    let gave_up =
+        failure.as_ref().is_some_and(|f| f.pause == Pause::Table);
 
-    settle(due, failure)
+    if settle(due, failure) {
+        Ended::Rebuilt
+    } else if gave_up {
+        Ended::GaveUp
+    } else {
+        Ended::Otherwise
+    }
 }
 
 /// Drops the `copies` an earlier rebuild of an index left before the
@@ -177,8 +216,27 @@ fn drop_first(copies: &[DeadCopy]) -> Result<(), Failure> {
              cannot be dropped: {}",
             caught.message
         ),
-        put_off: true,
+        // A drop that fails for a reason of its own keeps no other
+        // index from its rebuild.
+        pause: match in_the_way(&caught) {
+            Pause::None => Pause::Index,
+            pause => pause,
+        },
     })
+}
+
+/// [`Pause::Table`] where `caught` says that another transaction was
+/// in the way: a wait that ran out, or a deadlock.
+fn in_the_way(caught: &Caught) -> Pause {
+    if matches!(
+        caught.code,
+        PgSqlErrorCode::ERRCODE_LOCK_NOT_AVAILABLE
+            | PgSqlErrorCode::ERRCODE_T_R_DEADLOCK_DETECTED
+    ) {
+        Pause::Table
+    } else {
+        Pause::None
+    }
 }
 
 fn reindex(due: &Due) -> Result<(), Failure> {
@@ -186,16 +244,13 @@ fn reindex(due: &Due) -> Result<(), Failure> {
         run_top_level(due.statement(), due.owner())
     })
     .map_err(|caught| {
+        let pause = in_the_way(&caught);
         let mut message = caught.message;
         with_lock_timeout(DROP_LOCK_WAIT_MS, true, || {
             drop_leftovers(due, &mut message)
         });
 
-        Failure {
-            message,
-            put_off: caught.code
-                == PgSqlErrorCode::ERRCODE_LOCK_NOT_AVAILABLE,
-        }
+        Failure { message, pause }
     })
 }
 
@@ -268,7 +323,7 @@ fn settle(
     };
     let failure = Failure {
         message,
-        put_off: failure.is_some_and(|f| f.put_off),
+        pause: failure.map_or(Pause::None, |f| f.pause),
     };
     if settled(Some(&failure)).is_err() {
         let message = failure.message;

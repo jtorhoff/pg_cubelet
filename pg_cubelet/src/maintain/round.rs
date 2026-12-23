@@ -21,7 +21,7 @@ use super::{
         verdict,
     },
     table::{
-        Attempt, Failure, Outcome, attempt, candidates,
+        Attempt, Failure, Outcome, Pause, attempt, candidates,
         count_failure, held_by_another, is_put_off, log_failure,
         move_to_copy, note_rebuild, purge_gone, record_failure,
         record_success,
@@ -195,6 +195,9 @@ pub(crate) enum Checked {
     Nothing,
     /// Rebuilt by the check.
     Rebuilt,
+    /// The check's rebuild gave up on a lock
+    /// ([`super::GIVE_UPS_PER_ROUND`]).
+    GaveUp,
     /// Due, for [`super::rebuild_all`] once the check's transaction
     /// has committed.
     Due(Due),
@@ -256,6 +259,9 @@ pub(crate) fn check(
         Attempt::Failed(failure) => {
             log_failure(index_relid, &failure.message);
             count_failure(index_relid, &failure);
+            if failure.pause == Pause::Table {
+                return Checked::GaveUp;
+            }
         }
         Attempt::PassedOver(why) => {
             note_held(Some(index_relid), &why);
@@ -304,7 +310,9 @@ pub(crate) fn due_round() -> Vec<Due> {
         .into_iter()
         .filter_map(|index| match check(index, false) {
             Checked::Due(due) => Some(due),
-            Checked::Nothing | Checked::Rebuilt => None,
+            Checked::Nothing | Checked::Rebuilt | Checked::GaveUp => {
+                None
+            }
         })
         .collect()
 }
@@ -334,6 +342,8 @@ pub(crate) struct Due {
     /// The table's owner, as whom the rebuild runs.
     owner: pg_sys::Oid,
     pub(super) table_relid: pg_sys::Oid,
+    /// Its failures in a row.
+    pub(super) attempts: i32,
     /// Its file when it was found due, and whether by its debt (else
     /// a flat index's growth): [`still_due`].
     file: pg_sys::Oid,
@@ -376,6 +386,7 @@ fn due(
                         c.relname::TEXT AS name,
                         t.relowner AS owner,
                         x.indrelid AS table_relid,
+                        m.attempts,
                         c.relfilenode,
                         ARRAY (
                         SELECT i.indexrelid
@@ -395,6 +406,9 @@ fn due(
                     JOIN
                         pg_catalog.pg_class AS t
                         ON t.oid = x.indrelid
+                    JOIN
+                        cubelet.index_maintenance AS m
+                        ON m.index_relid::OID = c.oid
                     WHERE
                         c.oid = $1
                 "#,
@@ -410,6 +424,7 @@ fn due(
             index_relid,
             owner: get("owner"),
             table_relid: get("table_relid"),
+            attempts: crate::spi::col(&row, "attempts"),
             file: get("relfilenode"),
             by_debt: flat == FlatVerdict::Lists,
             qualified: crate::spi::col(&row, "qualified"),

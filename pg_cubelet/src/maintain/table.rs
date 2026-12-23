@@ -73,7 +73,8 @@ extension_sql!(
             -- the last test, NULL before one.
             tested_inserted BIGINT,
             tested_records BIGINT,
-            -- No rebuild before: the last one gave up on a lock.
+            -- No rebuild before: one on this table, or this index's
+            -- drop of an earlier copy, failed on what may pass.
             retry_after TIMESTAMP WITH TIME ZONE
         );
 
@@ -120,7 +121,7 @@ extension_sql!(
             OUT gone boolean,
             OUT error text,
             -- Whether the REINDEX gave up on a lock.
-            OUT timed_out boolean)
+            OUT gave_up boolean)
             LANGUAGE plpgsql
             SET search_path = pg_catalog, pg_temp
             AS $$
@@ -135,7 +136,7 @@ extension_sql!(
             reindexed := FALSE;
             gone := FALSE;
             error := NULL;
-            timed_out := FALSE;
+            gave_up := FALSE;
             -- Resolves the CURRENT schema-qualified name AND the
             -- underlying table's CURRENT owner straight from the
             -- catalogs rather than `p_index_relid::regclass::text`
@@ -190,7 +191,7 @@ extension_sql!(
         EXCEPTION
             WHEN lock_not_available OR deadlock_detected THEN
                 error := SQLERRM;
-                timed_out := v_rebuilding AND SQLSTATE = '55P03';
+                gave_up := v_rebuilding;
                 -- Outside the rebuild: passed over.
                 IF NOT v_rebuilding THEN
                     due := NULL;
@@ -261,9 +262,18 @@ pub(super) enum Outcome {
 /// Why a rebuild failed.
 pub(super) struct Failure {
     pub(super) message: String,
-    /// Another transaction was in the way: the next attempt waits
-    /// ([`put_off`]).
-    pub(super) put_off: bool,
+    pub(super) pause: Pause,
+}
+
+/// Whose next rebuild waits after a [`Failure`] ([`put_off`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Pause {
+    None,
+    /// The index's: what failed is its own.
+    Index,
+    /// Those of all the table's indexes: another transaction was in
+    /// the way, and likely is in theirs.
+    Table,
 }
 
 /// How one `_maintenance_attempt` call ended.
@@ -320,7 +330,11 @@ pub(super) fn attempt(
         if let Some(message) = error {
             return Attempt::Failed(Failure {
                 message,
-                put_off: crate::spi::col(&row, "timed_out"),
+                pause: if crate::spi::col(&row, "gave_up") {
+                    Pause::Table
+                } else {
+                    Pause::None
+                },
             });
         }
         let reindexed = crate::spi::col::<bool>(&row, "reindexed");
@@ -437,20 +451,27 @@ fn pause_minutes(attempts: i32) -> i32 {
     (10 << doublings).min(24 * 60)
 }
 
-/// Has the rebuilds of `index_relid` and of its table's other indexes
-/// wait, as another transaction was in this one's way: it likely
-/// still is, for them too, and every other table's rebuilds wait
-/// meanwhile. A schedule held by another transaction is left out.
+/// Has the next rebuild of `index_relid` wait, or those of all its
+/// table's indexes, after `attempts` failures: every other table's
+/// wait while it tries. A schedule another transaction holds is left
+/// out. By the clock: a plain REINDEX waited in this transaction.
 fn put_off(
     index_relid: pg_sys::Oid,
+    pause: Pause,
     attempts: i32,
 ) {
+    if pause == Pause::None {
+        return;
+    }
+    let whole_table = pause == Pause::Table;
+    let minutes = pause_minutes(attempts);
     Spi::run_with_args(
         r#"
             UPDATE cubelet.index_maintenance AS m
             SET
-                retry_after = GREATEST(m.retry_after, NOW() + $2
-                    * INTERVAL '1 minute')
+                retry_after = GREATEST(m.retry_after,
+                    pg_catalog.clock_timestamp()
+                    + $2 * INTERVAL '1 minute')
             WHERE
                 m.index_relid IN (
                     SELECT o.index_relid
@@ -460,18 +481,29 @@ fn put_off(
                         pg_catalog.pg_index AS x
                         ON x.indexrelid = o.index_relid::OID
                     WHERE
-                        x.indrelid = (
+                        x.indexrelid = $1
+                        OR ($3 AND x.indrelid = (
                                 SELECT i.indrelid
                                 FROM pg_catalog.pg_index AS i
                                 WHERE
                                     i.indexrelid = $1
-                            )
+                            ))
                     FOR UPDATE OF o SKIP LOCKED
                 )
         "#,
-        &[index_relid.into(), pause_minutes(attempts).into()],
+        &[index_relid.into(), minutes.into(), whole_table.into()],
     )
     .expect("pg_cubelet: putting a rebuild off failed");
+    let others = if whole_table {
+        " and of its table's other indexes"
+    } else {
+        ""
+    };
+    log!(
+        "pg_cubelet: the next rebuild of index {}{others} waits \
+         {minutes} minutes",
+        shown_name(index_relid)
+    );
 }
 
 /// Notes on the schedule of `index_relid` that the worker rebuilds
@@ -628,7 +660,7 @@ pub(crate) fn record_failure(
         index_relid,
         &Failure {
             message: message.to_string(),
-            put_off: false,
+            pause: Pause::None,
         },
     );
 }
@@ -639,13 +671,17 @@ pub(super) fn log_failure(
 ) {
     log!(
         "pg_cubelet: maintenance of index {} failed: {message}",
-        pg::relation_name(index_relid).map_or_else(
-            || format!("oid {index_relid}"),
-            |(schema, name)| {
-                crate::errors::qualified(Some(&schema), &name)
-            }
-        )
+        shown_name(index_relid)
     );
+}
+
+fn shown_name(index_relid: pg_sys::Oid) -> String {
+    pg::relation_name(index_relid).map_or_else(
+        || format!("oid {index_relid}"),
+        |(schema, name)| {
+            crate::errors::qualified(Some(&schema), &name)
+        },
+    )
 }
 
 /// [`record_failure`] without its line in the log.
@@ -681,9 +717,7 @@ pub(super) fn count_failure(
     let Some(attempts) = attempts else {
         return;
     };
-    if failure.put_off {
-        put_off(index_relid, attempts);
-    }
+    put_off(index_relid, failure.pause, attempts);
 
     if attempts >= crate::gucs::MAINTENANCE_MAX_ATTEMPTS.get() {
         Spi::run_with_args(

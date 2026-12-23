@@ -92,6 +92,8 @@ pub(crate) struct MaintenanceStatusRow {
     pub(crate) queue_parked: bool,
     pub(crate) last_error: Option<String>,
     pub(crate) last_maintained_at: Option<TimestampWithTimeZone>,
+    /// While it lies ahead.
+    pub(crate) retry_after: Option<TimestampWithTimeZone>,
 }
 
 struct ScheduleRow {
@@ -102,6 +104,7 @@ struct ScheduleRow {
     queue_parked: bool,
     last_error: Option<String>,
     last_maintained_at: Option<TimestampWithTimeZone>,
+    retry_after: Option<TimestampWithTimeZone>,
 }
 
 /// Implements `cubelet.maintenance_status`: one row per schedule with
@@ -132,7 +135,10 @@ pub(crate) fn maintenance_status() -> Vec<MaintenanceStatusRow> {
                         END AS overread,
                         queue_parked,
                         last_error,
-                        last_maintained_at
+                        last_maintained_at,
+                        CASE
+                            WHEN retry_after > NOW() THEN retry_after
+                        END AS retry_after
                     FROM cubelet.index_maintenance
                     ORDER BY index_relid::OID
                 "#,
@@ -154,6 +160,7 @@ pub(crate) fn maintenance_status() -> Vec<MaintenanceStatusRow> {
                     &row,
                     "last_maintained_at",
                 ),
+                retry_after: crate::spi::opt(&row, "retry_after"),
             })
             .collect()
     });
@@ -172,6 +179,7 @@ pub(crate) fn maintenance_status() -> Vec<MaintenanceStatusRow> {
                 queue_parked: r.queue_parked,
                 last_error: r.last_error,
                 last_maintained_at: r.last_maintained_at,
+                retry_after: r.retry_after,
             }
         })
         .collect()

@@ -121,6 +121,11 @@ fn not_am_index(message: String) -> ! {
     .raise()
 }
 
+/// Rebuilds that give up on a lock after which a round starts no
+/// more: each may have kept every other table's waiting for minutes.
+/// Those not reached come in the next round, before any that failed.
+pub(crate) const GIVE_UPS_PER_ROUND: u32 = 3;
+
 pub(super) const ACCESS_SHARE: pg_sys::LOCKMODE =
     pg_sys::AccessShareLock as pg_sys::LOCKMODE;
 
