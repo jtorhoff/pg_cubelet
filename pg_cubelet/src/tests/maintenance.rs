@@ -3335,3 +3335,29 @@ fn a_ccold_schedule_moves_only_to_its_own_replacement() {
         );
     }
 }
+
+/// The worker cannot read a temporary table, so an index on one gets
+/// no schedule.
+#[pg_test]
+fn a_temporary_index_is_not_scheduled() {
+    install_am_opclasses();
+    run_sql(
+        r#"
+            CREATE TEMPORARY TABLE sched_temp (
+                embedding VECTOR(3)
+            );
+
+            CREATE INDEX sched_temp_idx ON sched_temp
+                USING cubelet (embedding vector_l2_ops)
+        "#,
+    );
+    let error = sql_error(
+        "SELECT cubelet.schedule_maintenance('sched_temp_idx')",
+    );
+    assert_sql_error(
+        &error,
+        "0A000",
+        &["sched_temp_idx", "temporary table"],
+    );
+    assert_sql_hint(&error, "REINDEX INDEX pg_temp");
+}

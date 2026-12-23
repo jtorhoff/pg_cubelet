@@ -338,6 +338,7 @@ mod cubelet {
     /// or not, which is rebuilt once grown to twice its
     /// `small_n_threshold`. Re-running it
     /// updates the threshold and clears any park (see `maintain`).
+    /// 0A000 for an index on a temporary table.
     #[pg_extern]
     fn schedule_maintenance(
         idx: PgRelation,

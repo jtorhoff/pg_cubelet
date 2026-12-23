@@ -5508,6 +5508,50 @@ fn doctor_passes_over_another_sessions_temporary_index() {
     );
 }
 
+/// `cubelet.maintenance_status()` lists a schedule of another
+/// session's temporary index, whose pages only that session reads,
+/// without its drift. `schedule_maintenance` makes no such schedule.
+#[pg_test]
+fn maintenance_status_lists_another_sessions_temporary_index() {
+    let db = "cubelet_status_temp";
+    let conninfo = concurrent_db(db);
+    hold(
+        &conninfo,
+        &[
+            r#"
+                CREATE TEMPORARY TABLE st_temp (
+                    embedding VECTOR(3)
+                )
+            "#,
+            "CREATE INDEX st_temp_idx ON st_temp USING cubelet \
+             (embedding vector_l2_ops)",
+            r#"
+                INSERT INTO cubelet.index_maintenance (index_relid,
+                    debt_threshold, scheduled_by)
+                VALUES
+                    ('st_temp_idx'::REGCLASS, 1,
+                        CURRENT_USER::REGROLE)
+            "#,
+        ],
+    );
+    let listed = dblink_i64(
+        &conninfo,
+        r#"
+            SELECT COUNT(*)
+            FROM cubelet.maintenance_status()
+            WHERE
+                index_name = 'st_temp_idx'
+                AND total IS NULL
+        "#,
+    );
+    release();
+    assert_eq!(listed, 1);
+    dblink_exec(
+        &dblink_conninfo(),
+        &format_sql("DROP DATABASE %I WITH (FORCE)", &[&db]),
+    );
+}
+
 /// An index locked against a read (a `REINDEX` in an open
 /// transaction here) is a warning that names it: `cubelet.doctor()`
 /// neither waits for it nor passes it as read.
