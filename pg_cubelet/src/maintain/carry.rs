@@ -138,8 +138,8 @@ fn copied_indexes(copy: pg_sys::Oid) -> Vec<pg_sys::Oid> {
 }
 
 /// Notes the index `copy`, built by `REINDEX CONCURRENTLY`, as the
-/// copy of its table's valid index of the same definition, or as
-/// an ambiguous copy of each of several.
+/// copy of the index [`copied_indexes`] finds, or as an ambiguous
+/// copy of each of several.
 pub(crate) fn note_concurrent_copy(copy: pg_sys::Oid) {
     // Best effort: the REINDEX goes on without it, but for a
     // cancel or a termination, which are the REINDEX's to obey.

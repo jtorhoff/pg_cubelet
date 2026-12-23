@@ -461,13 +461,14 @@ pub(super) fn settle(
     if let Some(message) = failure {
         log_failure(due.index_relid, message);
     }
-    let copy = kept_copy(due.index_relid)
-        .and_then(|_| move_to_copy(due.index_relid));
+    let copy = move_to_copy(due.index_relid, false);
     let keyed = copy.unwrap_or(due.index_relid);
     if crate::pg::relation_name(keyed).is_none() {
-        // Dropped meanwhile, for `purge_gone`: an index that has its
-        // name now is another.
-        note_rebuild(keyed, None);
+        // For `purge_gone`. Dropped without a copy, its note goes: an
+        // index that has its name now is another.
+        if kept_copy(keyed).is_none() {
+            note_rebuild(keyed, None);
+        }
 
         return;
     }

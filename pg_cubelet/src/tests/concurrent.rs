@@ -2891,6 +2891,80 @@ fn a_failed_rebuild_drops_the_copy_of_a_renamed_index() {
     drop_scratch(db);
 }
 
+/// A failed rebuild of an index that lost its name as the rebuild
+/// gave up its lock is that index's failure, not one of the index
+/// that has the name now.
+#[pg_test]
+fn a_failed_rebuild_moves_no_schedule_to_the_names_next_index() {
+    let db = "cubelet_worker_name_next";
+    let conninfo = new_schedule(db);
+    dblink_exec(
+        &conninfo,
+        r#"
+            CREATE INDEX ric_new ON ric
+                USING cubelet (embedding vector_l2_ops) WITH
+                (small_n_threshold = 100)
+        "#,
+    );
+    dblink_exec(&conninfo, &owe_sql("ric_idx"));
+    let next =
+        dblink_i64(&conninfo, "SELECT 'ric_new'::REGCLASS::OID");
+    // The table's lock holds up the drop of the copy, so the names
+    // are swapped before the failure is recorded.
+    let mut open = OLD_SNAPSHOT.to_vec();
+    open.push("LOCK TABLE ric IN ACCESS SHARE MODE");
+    hold(&conninfo, &open);
+    let (worker, pid) = start_round(db);
+    wait_until(&conninfo, WAITING_FOR_SNAPSHOTS, &[&pid]);
+    Spi::run_with_args(
+        "SELECT dblink_connect('ric_rename', $1)",
+        &[conninfo.as_str().into()],
+    )
+    .expect("connect the owner");
+    Spi::run(
+        "SELECT dblink_send_query('ric_rename', 'ALTER INDEX ric_idx \
+         RENAME TO ric_old; ALTER INDEX ric_new RENAME TO ric_idx')",
+    )
+    .expect("queue the renames");
+    wait_until(
+        &conninfo,
+        r#"
+            SELECT COUNT(*)
+            FROM pg_locks
+            WHERE
+                NOT granted
+                AND relation = %L::REGCLASS
+        "#,
+        &[&"ric_idx"],
+    );
+    Spi::run_with_args("SELECT pg_cancel_backend($1)", &[pid.into()])
+        .expect("cancel the rebuild");
+    wait_until(
+        &conninfo,
+        r#"
+            SELECT COUNT(*)
+            FROM pg_class
+            WHERE
+                oid = %L
+                AND relname = 'ric_idx'
+        "#,
+        &[&next],
+    );
+    release();
+    worker.wait_for_shutdown().expect("the round ended");
+    Spi::run("SELECT dblink_disconnect('ric_rename')")
+        .expect("disconnect the owner");
+    assert_eq!(
+        scheduled_where(
+            &conninfo,
+            "index_relid = TO_REGCLASS('ric_old') AND attempts = 1",
+        ),
+        1
+    );
+    assert_eq!(all_schedules(&conninfo), 1);
+    drop_scratch(db);
+}
+
 /// A rebuild waits for its lock past the worker's own limit, in both
 /// modes: the database sets none.
 #[pg_test]

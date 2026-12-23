@@ -407,20 +407,27 @@ pub(super) fn note_rebuild(
 
 /// Moves the schedule of `index_relid`, which is gone, to the copy
 /// the worker's rebuild left in its place, and returns that. The
-/// caller records the rebuild, which clears its note.
+/// caller records the rebuild, which clears its note. `by_name`:
+/// [`unmoved_copy`].
 pub(super) fn move_to_copy(
-    index_relid: pg_sys::Oid
+    index_relid: pg_sys::Oid,
+    by_name: bool,
 ) -> Option<pg_sys::Oid> {
-    let copy = unmoved_copy(index_relid)?;
+    let copy = unmoved_copy(index_relid, by_name)?;
     move_schedule(index_relid, copy);
 
     Some(copy)
 }
 
 /// The valid, unscheduled pg_cubelet index that this worker's rebuild
-/// built in place of `index_relid` or, if an earlier worker's did,
-/// that has the noted name and table ([`note_rebuild`]).
-fn unmoved_copy(index_relid: pg_sys::Oid) -> Option<pg_sys::Oid> {
+/// built in place of `index_relid` or, if `by_name`, that has the
+/// noted name and table ([`note_rebuild`]): an earlier worker built
+/// it. Only once `index_relid` is gone: until then another index may
+/// have the name.
+fn unmoved_copy(
+    index_relid: pg_sys::Oid,
+    by_name: bool,
+) -> Option<pg_sys::Oid> {
     Spi::get_one_with_args::<pg_sys::Oid>(
         r#"
             SELECT (
@@ -430,7 +437,7 @@ fn unmoved_copy(index_relid: pg_sys::Oid) -> Option<pg_sys::Oid> {
                 JOIN
                     pg_catalog.pg_class AS c
                     ON c.oid = $2
-                    OR c.relname = m.rebuild_name
+                    OR ($3 AND c.relname = m.rebuild_name)
                 JOIN
                     pg_catalog.pg_index AS x
                     ON x.indexrelid = c.oid
@@ -458,6 +465,7 @@ fn unmoved_copy(index_relid: pg_sys::Oid) -> Option<pg_sys::Oid> {
         &[
             index_relid.into(),
             super::carry::kept_copy(index_relid).into(),
+            by_name.into(),
         ],
     )
     .expect("pg_cubelet: the rebuilt index's lookup failed")
@@ -470,7 +478,7 @@ fn unmoved_copy(index_relid: pg_sys::Oid) -> Option<pg_sys::Oid> {
 /// trigger moves the schedule (`super::carry`), in another
 /// transaction, and a later round asks again.
 pub(super) fn purge_gone(index_relid: pg_sys::Oid) {
-    if let Some(copy) = move_to_copy(index_relid) {
+    if let Some(copy) = move_to_copy(index_relid, true) {
         record_success(copy, true, 0.0);
 
         return;
