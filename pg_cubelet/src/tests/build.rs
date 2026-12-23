@@ -116,8 +116,12 @@ fn a_build_counts_the_rows_without_a_vector_as_the_tables() {
     install_am_opclasses();
     let reltuples = |relation: &str| {
         Spi::get_one_with_args::<f32>(
-            "SELECT reltuples FROM pg_class WHERE oid = \
-             $1::REGCLASS",
+            r#"
+                SELECT reltuples
+                FROM pg_class
+                WHERE
+                    oid = $1::REGCLASS
+            "#,
             &[relation.into()],
         )
         .expect("reltuples")

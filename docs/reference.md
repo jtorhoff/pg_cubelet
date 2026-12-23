@@ -428,5 +428,6 @@ Every error carries a SQLSTATE and, where there is a next step, a HINT line with
   tag COLLATE ci)` with an ICU collation made with `deterministic = false`. A text filter is matched by a hash
   of its bytes, so a filtered search in that collation silently leaves out the rows that differ in bytes but
   compare equal (`Acme` and `ACME`). `CREATE INDEX` refuses such a collation on the table's column, but does
-  not look at one the index sets itself. For matches that ignore case, index a generated column
-  (`lower(tag)`) and filter by that.
+  not look at one the index sets itself. For matches that ignore case, add a stored generated column
+  (`ALTER TABLE items ADD COLUMN tag_lower text GENERATED ALWAYS AS (lower(tag)) STORED`), index that, and
+  filter by `tag_lower = lower('Acme')`.

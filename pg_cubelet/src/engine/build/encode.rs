@@ -19,7 +19,7 @@ use crate::engine::{
 };
 
 use super::{
-    BuildCtx, Counted, Encoded, RowCount, calibration::Calibration,
+    BuildCtx, Encoded, RowCount, calibration::Calibration,
     check_rows, hooks::test_sort_memory, phases::Phases,
 };
 
@@ -28,8 +28,7 @@ use super::{
 pub(super) fn encode<'q>(
     ctx: &BuildCtx,
     km: &KMeans,
-    counted: &Counted,
-    held: Option<HeldRows>,
+    held: Option<(HeldRows, f64)>,
     calibration: &'q Calibration<'q>,
     phases: &mut Phases,
 ) -> (Encoded, calibrate::ExactPass<'q>) {
@@ -44,7 +43,8 @@ pub(super) fn encode<'q>(
         calibration.queries(),
         parallelism,
     );
-    let held_bytes = held.as_ref().map_or(0, HeldRows::bytes);
+    let held_bytes =
+        held.as_ref().map_or(0, |(rows, _)| rows.bytes());
     let (records_memory, values_memory) = ctx.memory.sorts(
         held_bytes,
         ctx.batch_rows,
@@ -128,13 +128,12 @@ pub(super) fn encode<'q>(
         phases.sample();
     };
     let heap_rows = match &held {
-        Some(held) => {
+        Some((held, heap_rows)) => {
             for batch in held.batches() {
                 process(batch);
             }
 
-            // internal: only a count of every block holds the rows.
-            counted.heap_rows.expect("a held table's row count")
+            *heap_rows
         }
         None => {
             let batch_rows = ctx.batch_rows;

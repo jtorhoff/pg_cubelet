@@ -331,9 +331,6 @@ struct Counted {
     count: Count,
     /// The random blocks it read, or `None` for every block.
     chosen: Option<Vec<u32>>,
-    /// The table's live rows, with a vector or not, if it read every
-    /// block.
-    heap_rows: Option<f64>,
     /// The table's rows with a vector, and the live ones.
     rows: u64,
     live: u64,
@@ -446,18 +443,17 @@ pub(crate) unsafe fn build_index(
 
     let (counted, held) = count_rows(&ctx, &mut phases);
     let plan = plan_calibration(&ctx, &counted);
-    let trained =
-        train(&ctx, &counted, &plan, held.as_ref(), &mut phases);
-    let calibration =
-        decide_calibration(&ctx, &counted, &plan, &trained);
-    let (encoded, pass) = encode(
+    let trained = train(
         &ctx,
-        &trained.km,
         &counted,
-        held,
-        &calibration,
+        &plan,
+        held.as_ref().map(|(rows, _)| rows),
         &mut phases,
     );
+    let calibration =
+        decide_calibration(&ctx, &counted, &plan, &trained);
+    let (encoded, pass) =
+        encode(&ctx, &trained.km, held, &calibration, &mut phases);
     let heap_rows = encoded.heap_rows;
     let written = write_index(
         &ctx,

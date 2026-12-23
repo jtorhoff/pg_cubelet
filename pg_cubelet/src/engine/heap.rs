@@ -880,6 +880,7 @@ pub(crate) unsafe fn build_scan(
                 stats.counts.numscans -= 1;
             }
         }
+
         rows
     }
 }
