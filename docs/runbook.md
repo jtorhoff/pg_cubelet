@@ -49,7 +49,12 @@ Checklist, in order:
    itself isn't up (crash-looping, `max_worker_processes` exhausted by other extensions, etc.). Postgres
    starts a launcher that exited again after 5 s, after a `pg_terminate_backend` too. It connects to no
    database, so none has to exist for it.
-4. **Library and extension out of step?** A preloaded `.so` never swaps itself out from under an
+4. **A slot free for the worker?** Each database's worker takes one of the server's `max_worker_processes`
+   slots, as other extensions' and parallel queries' workers do. `cubelet.doctor()` does not see a shortage,
+   the server log does: `no background worker slot has been free for 30 s or more to maintain the database with
+   OID …`, at most once an hour (`SELECT datname FROM pg_database WHERE oid = …` names it). Raise
+   `max_worker_processes` and restart Postgres; the launcher tries again every `cubelet.worker_naptime_ms`.
+5. **Library and extension out of step?** A preloaded `.so` never swaps itself out from under an
    already-started postmaster, and a restart does not update the extension: the worker idles until the two
    versions match, see [After `ALTER EXTENSION pg_cubelet UPDATE`](#after-alter-extension-pg_cubelet-update).
    `SELECT * FROM cubelet.worker_version();` says so with `idle = true`.

@@ -14,6 +14,8 @@
 //! A database whose backend asked for a round (`wake`) does not
 //! wait: the tick, which the request starts, ends its worker's nap
 //! or spawns one inside the cooldown, once per nap ([`ServedAsks`]).
+//! A database that no worker slot is free for is tried again every
+//! tick, and the log says so if that lasts ([`SlotWaits`]).
 //!
 //! Per-database worker: takes the database's singleton lock
 //! (exits if held), checks `pg_cubelet` is installed, then loops
@@ -52,6 +54,7 @@ use pgrx::{
 pub(crate) use self::handle::WorkerHandle;
 use crate::{
     catalog,
+    errors::Notice,
     gucs::{WORKER_DATABASES, WORKER_ENABLED, WORKER_NAPTIME_MS},
     maintain::{self, Checked, begin_round},
 };
@@ -227,9 +230,10 @@ impl RespawnCooldown {
         self.exited_at.insert(dboid, Instant::now());
     }
 
-    /// A worker spawned for `dboid`: a later exit starts a fresh
-    /// window.
-    fn record_spawn(
+    /// A spawn for `dboid` was tried, which ends its window: if it
+    /// failed the next tick tries again, also for an ask that this
+    /// one took.
+    fn record_attempt(
         &mut self,
         dboid: pg_sys::Oid,
     ) {
@@ -284,6 +288,89 @@ impl ServedAsks {
             .retain(|_, served| now.duration_since(*served) < gap);
         self.at.extend(dboids.iter().map(|&dboid| (dboid, now)));
     }
+}
+
+/// How long a database waits for a worker slot before the log says
+/// so. On a server with more databases than slots some wait a tick or
+/// two for the others' workers to exit, which is no fault.
+const SLOT_WAIT: Duration = Duration::from_secs(30);
+
+/// The least time between two such lines in the log.
+const SLOT_WARNING_GAP: Duration = Duration::from_secs(60 * 60);
+
+/// Since when each database has waited for a worker slot
+/// (`max_worker_processes`), and when the log last said so.
+struct SlotWaits {
+    since: HashMap<pg_sys::Oid, Instant>,
+    said_at: Option<Instant>,
+}
+
+impl SlotWaits {
+    fn new() -> Self {
+        Self {
+            since: HashMap::new(),
+            said_at: None,
+        }
+    }
+
+    /// A tick at `now` found no slot for the databases `refused`, and
+    /// no other waits for one. Returns those to warn of: all that
+    /// have waited [`SLOT_WAIT`], or none within
+    /// [`SLOT_WARNING_GAP`] of the last warning.
+    fn record(
+        &mut self,
+        refused: &[pg_sys::Oid],
+        now: Instant,
+    ) -> Vec<pg_sys::Oid> {
+        self.since.retain(|dboid, _| refused.contains(dboid));
+        for &dboid in refused {
+            self.since.entry(dboid).or_insert(now);
+        }
+        if self.said_at.is_some_and(|at| {
+            now.duration_since(at) < SLOT_WARNING_GAP
+        }) {
+            return Vec::new();
+        }
+        let overdue: Vec<_> = refused
+            .iter()
+            .copied()
+            .filter(|dboid| {
+                now.duration_since(self.since[dboid]) >= SLOT_WAIT
+            })
+            .collect();
+        if !overdue.is_empty() {
+            self.said_at = Some(now);
+        }
+
+        overdue
+    }
+}
+
+/// The WARNING for the databases `overdue`, if any
+/// ([`SlotWaits::record`]). By OID, as the workers are named: the
+/// launcher has no SPI to quote a name with.
+fn warn_of_no_slot(overdue: &[pg_sys::Oid]) {
+    let Some(first) = overdue.first() else {
+        return;
+    };
+    let others = match overdue.len() - 1 {
+        0 => String::new(),
+        n => format!(" (and {n} more)"),
+    };
+    Notice::new(format!(
+        "pg_cubelet: no background worker slot has been free for \
+         {} s or more to maintain the database with OID \
+         {first}{others}",
+        SLOT_WAIT.as_secs()
+    ))
+    .hint(format!(
+        "Raise max_worker_processes, now {}, and restart Postgres. \
+         SELECT backend_type, count(*) FROM \
+         pg_catalog.pg_stat_activity GROUP BY backend_type shows \
+         what runs.",
+        crate::pg::max_worker_processes()
+    ))
+    .warning();
 }
 
 /// What a tick does about a discovered database.
@@ -511,7 +598,8 @@ pub(crate) fn register_launcher() {
         .load();
 }
 
-/// Registers a worker for `dboid`. `set_restart_time(None)`: an
+/// Registers a worker for `dboid`; `None` if no slot is free for it
+/// ([`WorkerHandle::register`]). `set_restart_time(None)`: an
 /// exited worker frees its slot and the launcher decides next tick
 /// whether to spawn another.
 fn spawn_worker(dboid: pg_sys::Oid) -> Option<WorkerHandle> {
@@ -534,6 +622,7 @@ struct Launcher {
     discovery: DiscoveryCache,
     respawn_cooldown: RespawnCooldown,
     served: ServedAsks,
+    slot_waits: SlotWaits,
 }
 
 impl Launcher {
@@ -543,6 +632,7 @@ impl Launcher {
             discovery: DiscoveryCache::new(),
             respawn_cooldown: RespawnCooldown::new(),
             served: ServedAsks::new(),
+            slot_waits: SlotWaits::new(),
         }
     }
 
@@ -568,6 +658,7 @@ impl Launcher {
             |dboid| self.workers.contains_key(&dboid),
             |dboid| self.respawn_cooldown.should_skip(dboid, naptime),
         );
+        let mut refused = Vec::new();
         for (dboid, step) in steps {
             match step {
                 Step::Leave => {}
@@ -579,15 +670,19 @@ impl Launcher {
                     }
                 }
                 Step::Spawn => {
-                    if !worker_lock_held_for(dboid)
-                        && let Some(handle) = spawn_worker(dboid)
-                    {
-                        self.respawn_cooldown.record_spawn(dboid);
+                    if worker_lock_held_for(dboid) {
+                        continue;
+                    }
+                    self.respawn_cooldown.record_attempt(dboid);
+                    if let Some(handle) = spawn_worker(dboid) {
                         self.workers.insert(dboid, handle);
+                    } else {
+                        refused.push(dboid);
                     }
                 }
             }
         }
+        warn_of_no_slot(&self.slot_waits.record(&refused, now));
     }
 
     fn reap_dead(&mut self) {
@@ -1089,8 +1184,7 @@ mod tests {
     }
 
     #[test]
-    fn respawn_cooldown_skips_then_resumes_after_ttl_or_a_fresh_spawn()
-     {
+    fn respawn_cooldown_skips_then_resumes_after_ttl_or_an_attempt() {
         let mut cooldown = RespawnCooldown::new();
         let dboid = pg_sys::Oid::from(16_384u32);
         assert!(
@@ -1109,7 +1203,7 @@ mod tests {
             !cooldown.should_skip(dboid, Duration::from_nanos(1))
         );
 
-        cooldown.record_spawn(dboid);
+        cooldown.record_attempt(dboid);
         assert!(
             !cooldown.should_skip(dboid, Duration::from_secs(3600))
         );
@@ -1134,6 +1228,42 @@ mod tests {
         assert_eq!(step(false, true, true), Step::Spawn);
         assert_eq!(step(false, false, false), Step::Spawn);
         assert_eq!(step(false, false, true), Step::Leave);
+    }
+
+    /// A database that waits long for a slot is said, with the others
+    /// that do, once an hour; one that gets a slot in time is not.
+    #[test]
+    fn a_long_wait_for_a_slot_is_said_once_an_hour() {
+        let db = |oid: u32| pg_sys::Oid::from(oid);
+        let start = Instant::now();
+        let mut waits = SlotWaits::new();
+        assert!(waits.record(&[db(1), db(2)], start).is_empty());
+        let almost = start + SLOT_WAIT - Duration::from_millis(1);
+        assert!(
+            waits.record(&[db(1), db(2), db(3)], almost).is_empty()
+        );
+
+        // 2 got its slot, 3 has only begun to wait.
+        let due = start + SLOT_WAIT;
+        assert_eq!(waits.record(&[db(1), db(3)], due), [db(1)]);
+        let later = due + SLOT_WAIT;
+        assert!(
+            waits.record(&[db(1), db(3)], later).is_empty(),
+            "said"
+        );
+
+        // 1's wait ends, and another begins.
+        assert!(waits.record(&[db(3)], later).is_empty());
+        let again = due + SLOT_WARNING_GAP;
+        assert_eq!(waits.record(&[db(1), db(3)], again), [db(3)]);
+        let next = again + SLOT_WARNING_GAP;
+        assert_eq!(
+            waits.record(&[db(1), db(3)], next),
+            [db(1), db(3)]
+        );
+        assert!(
+            waits.record(&[], next + SLOT_WARNING_GAP).is_empty()
+        );
     }
 
     /// What keeps SQL from setting the worker's pace: a database's
