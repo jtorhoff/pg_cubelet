@@ -97,9 +97,9 @@ pub(crate) use self::write::empty_index;
 #[cfg(feature = "pg_test")]
 pub(crate) use self::hooks::{
     TEST_BATCH_ROWS, TEST_CANCEL_BATCHES, TEST_COUNT_BLOCKS,
-    TEST_FIRST_DRAW, TEST_HOLD_LIMIT, TEST_KEEP_ROWS,
-    TEST_NEVER_HOLD, TEST_NO_HOLD_MEMORY, TEST_OWN_SAMPLE,
-    TEST_PAGE_ENTRIES, TEST_SORT_MEMORY,
+    TEST_FIRST_DRAW, TEST_GROUPED_LISTS, TEST_HOLD_LIMIT,
+    TEST_KEEP_ROWS, TEST_NEVER_HOLD, TEST_NO_HOLD_MEMORY,
+    TEST_OWN_SAMPLE, TEST_PAGE_ENTRIES, TEST_SORT_MEMORY,
 };
 #[cfg(feature = "pg_test")]
 pub(crate) use self::write::test_overwrite_directory_entry;

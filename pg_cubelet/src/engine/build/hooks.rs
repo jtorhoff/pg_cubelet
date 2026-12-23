@@ -49,6 +49,12 @@ thread_local! {
     /// concurrent build's table lost the others after the count.
     pub(crate) static TEST_KEEP_ROWS: Cell<Option<usize>> =
         const { Cell::new(None) };
+    /// TEST-ONLY: the fewest lists whose rows are assigned by
+    /// groups, in place of [`groups::MIN_LISTS`].
+    ///
+    /// [`groups::MIN_LISTS`]: crate::engine::groups::MIN_LISTS
+    pub(crate) static TEST_GROUPED_LISTS: Cell<Option<usize>> =
+        const { Cell::new(None) };
     /// TEST-ONLY: `(block, n)`: calibration reads `n` as that list
     /// page's entry count, as if the disk had changed it.
     pub(crate) static TEST_PAGE_ENTRIES: Cell<Option<(u32, u32)>> =
@@ -115,6 +121,13 @@ pub(super) fn test_own_sample() -> bool {
 pub(super) fn test_batch_rows() -> Option<usize> {
     #[cfg(feature = "pg_test")]
     return TEST_BATCH_ROWS.with(Cell::get);
+    #[cfg(not(feature = "pg_test"))]
+    None
+}
+
+pub(super) fn test_grouped_lists() -> Option<usize> {
+    #[cfg(feature = "pg_test")]
+    return TEST_GROUPED_LISTS.with(Cell::get);
     #[cfg(not(feature = "pg_test"))]
     None
 }

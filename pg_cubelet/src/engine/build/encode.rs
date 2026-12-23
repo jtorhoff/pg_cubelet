@@ -8,6 +8,7 @@ use pgrx::prelude::*;
 
 use crate::engine::{
     calibrate,
+    groups::{self, Groups},
     heap::ScanRange,
     kmeans::KMeans,
     metric::{Metric, normalise_into},
@@ -19,8 +20,11 @@ use crate::engine::{
 };
 
 use super::{
-    BuildCtx, Encoded, RowCount, calibration::Calibration,
-    check_rows, hooks::test_sort_memory, phases::Phases,
+    BuildCtx, Encoded, RowCount,
+    calibration::Calibration,
+    check_rows,
+    hooks::{test_grouped_lists, test_sort_memory},
+    phases::Phases,
 };
 
 /// The `scan` phase: assigns and encodes every row, live rows into
@@ -38,6 +42,24 @@ pub(super) fn encode<'q>(
     let n_lists = km.centroids.len();
     let calibrating = matches!(calibration, Calibration::Run(_));
     let rotation = Rotation::new(ctx.seed, dim_n);
+    let least = test_grouped_lists().unwrap_or(groups::MIN_LISTS);
+    let groups = (n_lists >= least).then(|| {
+        Groups::new(
+            km,
+            groups::default_groups(n_lists),
+            metric,
+            ctx.seed,
+            parallelism,
+        )
+    });
+    if let Some(groups) = &groups {
+        debug1!(
+            "pg_cubelet: rows are assigned by their {} nearest of \
+             {} groups of lists",
+            groups::SEARCHED.min(groups.len()),
+            groups.len()
+        );
+    }
     let mut pass = calibrate::ExactPass::new(
         metric,
         calibration.queries(),
@@ -77,6 +99,7 @@ pub(super) fn encode<'q>(
         let a = assign_rows_parallel(
             &vectors,
             km,
+            groups.as_ref(),
             &rotation,
             metric,
             parallelism,
@@ -210,13 +233,16 @@ impl Assigned {
 }
 
 /// One worker's share: `rows` assigned to their nearest centroid
-/// ([`KMeans::assign_rows`]) and encoded against it, with one
-/// [`EncodeScratch`] and one [`Code`] for the whole chunk. A cosine
-/// index encodes the unit vector (`x / |x|`); the assignment itself
-/// uses the stored vector, by [`Metric::partition`].
+/// ([`KMeans::assign_rows`]), or with `groups` to the nearest of
+/// those searched ([`Groups::assign_rows`]), and encoded against
+/// it, with one [`EncodeScratch`] and one [`Code`] for the whole
+/// chunk. A cosine index encodes the unit vector (`x / |x|`); the
+/// assignment itself uses the stored vector, by
+/// [`Metric::partition`].
 fn assign_chunk(
     rows: &[&[f32]],
     km: &KMeans,
+    groups: Option<&Groups<'_>>,
     rotation: &Rotation,
     metric: Metric,
 ) -> Assigned {
@@ -233,7 +259,12 @@ fn assign_chunk(
     };
     let mut unit = Vec::new();
     let mut clusters = vec![0usize; rows.len()];
-    km.assign_rows(rows, metric, &mut clusters);
+    match groups {
+        Some(groups) => {
+            groups.assign_rows(rows, groups::SEARCHED, &mut clusters)
+        }
+        None => km.assign_rows(rows, metric, &mut clusters),
+    }
     for (&row, &cluster) in rows.iter().zip(&clusters) {
         let x: &[f32] = if metric == Metric::Cosine {
             normalise_into(row, &mut unit);
@@ -267,12 +298,13 @@ fn assign_chunk(
 fn assign_rows_parallel(
     vectors: &[&[f32]],
     km: &KMeans,
+    groups: Option<&Groups<'_>>,
     rotation: &Rotation,
     metric: Metric,
     parallelism: usize,
 ) -> Assigned {
     if parallelism <= 1 || vectors.is_empty() {
-        return assign_chunk(vectors, km, rotation, metric);
+        return assign_chunk(vectors, km, groups, rotation, metric);
     }
 
     let workers = parallelism.min(vectors.len());
@@ -283,7 +315,7 @@ fn assign_rows_parallel(
             .chunks(chunk_len)
             .map(|chunk| {
                 scope.spawn(move || {
-                    assign_chunk(chunk, km, rotation, metric)
+                    assign_chunk(chunk, km, groups, rotation, metric)
                 })
             })
             .collect();
