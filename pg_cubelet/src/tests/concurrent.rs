@@ -9,6 +9,23 @@
 /// run in this database, through `dblink`, the build would wait on
 /// the test that waits on it.
 fn concurrent_db(db: &str) -> String {
+    concurrent_db_by(db, "CREATE DATABASE %I")
+}
+
+/// [`concurrent_db`] in LATIN1, whose text beyond ASCII is not
+/// UTF-8.
+fn latin1_db(db: &str) -> String {
+    concurrent_db_by(
+        db,
+        "CREATE DATABASE %I ENCODING 'LATIN1' LOCALE 'C' TEMPLATE \
+         template0",
+    )
+}
+
+fn concurrent_db_by(
+    db: &str,
+    create: &'static str,
+) -> String {
     let here = dblink_conninfo();
     dblink_exec(
         &here,
@@ -17,7 +34,7 @@ fn concurrent_db(db: &str) -> String {
             &[&db],
         ),
     );
-    dblink_exec(&here, &format_sql("CREATE DATABASE %I", &[&db]));
+    dblink_exec(&here, &format_sql(create, &[&db]));
     let there = here.replace(
         &format!(
             "dbname={}",
@@ -1245,7 +1262,14 @@ fn an_index_without_lists_is_refused() {
 /// the index oid. The table's owner, `<db>_owner`, is
 /// no superuser: the worker rebuilds as that role.
 fn drifted_schedule(db: &str) -> (String, i64) {
-    let conninfo = concurrent_db(db);
+    drifted_schedule_in(concurrent_db(db), db)
+}
+
+/// [`drifted_schedule`] in the new database `db`, by its conninfo.
+fn drifted_schedule_in(
+    conninfo: String,
+    db: &str,
+) -> (String, i64) {
     concurrent_table(&conninfo, "ric", 1_000);
     dblink_exec(
         &conninfo,
@@ -1393,6 +1417,89 @@ fn the_worker_rebuilds_concurrently_and_keeps_the_schedule() {
         1,
         "the worker moved the schedule to the copy"
     );
+    drop_scratch(db);
+}
+
+/// In a database that is not UTF-8, an index whose name is not ASCII
+/// is rebuilt, its dead copy dropped, and an outgrown flat one
+/// scheduled.
+#[pg_test]
+fn the_worker_takes_a_name_that_is_not_utf_8() {
+    let db = "cubelet_worker_latin1";
+    let (conninfo, before) = drifted_schedule_in(latin1_db(db), db);
+    invalid_index(&conninfo, "ric_é_ccnew", RIC_IDX);
+    concurrent_table(&conninfo, "grown", 50);
+    dblink_exec(
+        &conninfo,
+        "ALTER INDEX ric_idx RENAME TO ric_é; CREATE INDEX \
+         grown_é ON grown USING cubelet (embedding \
+         vector_l2_ops) WITH (small_n_threshold = 100)",
+    );
+    for batch in 0..3 {
+        dblink_exec(&conninfo, &insert_batch_sql("grown", 50, batch));
+    }
+    dblink_exec(&conninfo, "ANALYZE grown");
+    a_round(db);
+
+    let rebuilt = |index: &str| rebuilt_index(&conninfo, index);
+    assert_ne!(
+        dblink_i64(&conninfo, "SELECT 'ric_é'::REGCLASS::OID"),
+        before,
+        "rebuilt as a copy"
+    );
+    assert_eq!(rebuilt("ric_é"), 1, "and recorded");
+    assert_eq!(invalid_indexes(&conninfo), 0, "the dead copy");
+    assert_eq!(rebuilt("grown_é"), 1, "the flat one");
+    drop_scratch(db);
+}
+
+/// Nor does an error message that is not ASCII end the worker there:
+/// it is recorded, and `maintenance_status` shows it.
+#[pg_test]
+fn the_worker_records_an_error_that_is_not_utf_8() {
+    let db = "cubelet_worker_latin1_error";
+    let (conninfo, _) = drifted_schedule_in(latin1_db(db), db);
+    dblink_exec(
+        &conninfo,
+        r#"
+            CREATE FUNCTION refuse() RETURNS EVENT_TRIGGER
+                LANGUAGE plpgsql
+                AS $f$
+            BEGIN
+                RAISE EXCEPTION 'refusé';
+            END
+            $f$;
+
+            CREATE EVENT TRIGGER refuse_reindex ON ddl_command_start
+                WHEN TAG IN ('REINDEX')
+                EXECUTE FUNCTION refuse()
+        "#,
+    );
+    for (n, concurrently) in [(1, "on"), (2, "off")] {
+        dblink_exec(
+            &conninfo,
+            &format_sql(
+                "ALTER DATABASE %I SET cubelet.maintain_concurrently \
+                 = %L",
+                &[&db, &concurrently],
+            ),
+        );
+        a_round(db);
+        let shown = dblink_i64(
+            &conninfo,
+            "SELECT count(*) FROM cubelet.maintenance_status() WHERE \
+             last_error LIKE 'refus%'",
+        );
+        assert_eq!(shown, 1, "{concurrently}");
+        assert_eq!(
+            scheduled_where(
+                &conninfo,
+                &format_sql("attempts = %L", &[&n]),
+            ),
+            1,
+            "{concurrently}"
+        );
+    }
     drop_scratch(db);
 }
 
@@ -2976,6 +3083,124 @@ fn a_plain_rebuild_that_times_out_is_a_failed_attempt() {
     drop_scratch(db);
 }
 
+/// Has each `REINDEX` in the database of `conninfo` note the
+/// `lock_timeout` it runs under in table `waited`.
+fn note_lock_timeouts(conninfo: &str) {
+    dblink_exec(
+        conninfo,
+        r#"
+            CREATE TABLE waited (
+                lock_timeout TEXT
+            );
+
+            CREATE FUNCTION note() RETURNS EVENT_TRIGGER
+                LANGUAGE plpgsql
+                SECURITY DEFINER
+                AS $f$
+            BEGIN
+                INSERT INTO public.waited
+                VALUES
+                    (CURRENT_SETTING('lock_timeout'));
+            END
+            $f$;
+
+            CREATE EVENT TRIGGER note_reindex ON ddl_command_end
+                WHEN TAG IN ('REINDEX')
+                EXECUTE FUNCTION note()
+        "#,
+    );
+}
+
+/// Every other rebuild waits behind one: it gives up on a lock after
+/// ten minutes, in both modes, or as the database says, if longer.
+#[pg_test]
+fn a_rebuild_waits_ten_minutes_for_a_lock() {
+    let db = "cubelet_worker_limit";
+    let conninfo = new_schedule(db);
+    note_lock_timeouts(&conninfo);
+    let waited = |limit: &str| {
+        dblink_i64(
+            &conninfo,
+            &format_sql(
+                r#"
+                    SELECT COUNT(*)
+                    FROM waited
+                    WHERE
+                        lock_timeout = %L
+                "#,
+                &[&limit],
+            ),
+        )
+    };
+    for (concurrently, set, limit) in [
+        ("on", "0", "10min"),
+        ("off", "0", "10min"),
+        ("on", "1h", "1h"),
+        ("off", "1h", "1h"),
+    ] {
+        dblink_exec(
+            &conninfo,
+            &format_sql(
+                r#"
+                    ALTER DATABASE %I
+                        SET cubelet.maintain_concurrently = %L;
+
+                    ALTER DATABASE %I SET lock_timeout = %L;
+
+                    TRUNCATE waited
+                "#,
+                &[&db, &concurrently, &db, &set],
+            ),
+        );
+        dblink_exec(&conninfo, &owe_sql("ric_idx"));
+        a_round(db);
+        assert_eq!(waited(limit), 1, "{concurrently}, {set}");
+    }
+    drop_scratch(db);
+}
+
+/// A rebuild that gave up on a reader leaves its copy, whose drop
+/// waits for that reader too: the next rounds build no further copy
+/// and count no failure, until it is dropped.
+#[pg_test]
+fn a_rebuild_waits_for_the_copy_the_last_one_left() {
+    let db = "cubelet_worker_one_copy";
+    let conninfo = new_schedule(db);
+    dblink_exec(&conninfo, &owe_sql("ric_idx"));
+    dblink_exec(
+        &conninfo,
+        &format_sql(
+            "ALTER DATABASE %I SET lock_timeout = '500ms'",
+            &[&db],
+        ),
+    );
+    // As `pg_dump`: an old snapshot, and the table read.
+    let [begin, snapshot] = OLD_SNAPSHOT;
+    let read = "LOCK TABLE ric IN ACCESS SHARE MODE";
+    hold(&conninfo, &[begin, snapshot, read]);
+    let state = || {
+        (
+            invalid_indexes(&conninfo),
+            scheduled_where(&conninfo, "attempts = 1"),
+        )
+    };
+    a_round(db);
+    let failed = state();
+    a_round(db);
+    a_round(db);
+    let later = state();
+    release();
+    assert_eq!(failed, (1, 1), "one copy, one failure");
+    assert_eq!(later, (1, 1), "no more of either");
+
+    // Drops the copy, then rebuilds.
+    a_round(db);
+    a_round(db);
+    assert_eq!(invalid_indexes(&conninfo), 0);
+    assert_eq!(rebuilt_schedule(&conninfo), 1);
+    drop_scratch(db);
+}
+
 /// The note of a rebuild goes with its record: an index created later
 /// by the name of a dropped one does not get its schedule.
 #[pg_test]
@@ -3281,28 +3506,49 @@ fn held_flat_indexes_starve_no_other() {
     drop_scratch(db);
 }
 
-/// One worker a database: a second does nothing.
+/// One worker a database: a second does nothing while the first
+/// waits in its round.
 #[pg_test]
 fn a_second_worker_does_no_round() {
     let db = "cubelet_worker_second";
-    let conninfo = new_schedule(db);
-    let lock = format_sql(
-        "DO $d$ BEGIN PERFORM pg_advisory_lock(%s, (SELECT \
-         oid::INTEGER FROM pg_database WHERE datname = \
-         current_database())); END $d$",
-        &[&crate::worker::WORKER_LOCK_MAGIC],
-    );
-    hold(&conninfo, &["BEGIN", &lock]);
-    let checked =
-        || scheduled_where(&conninfo, "last_checked_at IS NOT NULL");
-    let (worker, _) = start_round(db);
-    worker.wait_for_shutdown().expect("the second ended");
+    let (conninfo, first, _) = hold_a_rebuild(db, "ric");
+    let (second, _) = start_round(db);
+    let ended = ends_within_30s(&second);
+    let rebuilt = rebuilt_index(&conninfo, "zzz_idx");
     release();
-    assert_eq!(checked(), 0);
+    assert!(ended, "the second waits too");
+    assert_eq!(rebuilt, 0, "the second ran a round");
 
-    let (worker, _) = start_round(db);
-    worker.wait_for_shutdown().expect("the next ended");
-    assert_eq!(checked(), 1, "once the lock is free");
+    first.wait_for_shutdown().expect("the first ended");
+    assert_eq!(rebuilt_index(&conninfo, "zzz_idx"), 1, "the first's");
+    drop_scratch(db);
+}
+
+/// Any role may take any advisory lock: one with the worker's keys
+/// keeps no worker from its rounds.
+#[pg_test]
+fn an_advisory_lock_stops_no_worker() {
+    let db = "cubelet_worker_sql_lock";
+    let conninfo = new_schedule(db);
+    let owner = format!("{db}_owner");
+    hold(
+        &conninfo,
+        &[
+            &format_sql("SET ROLE %I", &[&owner]),
+            "BEGIN",
+            &format_sql(
+                "DO $d$ BEGIN PERFORM pg_advisory_lock(%s, (SELECT \
+                 oid::INTEGER FROM pg_database WHERE datname = \
+                 current_database())); END $d$",
+                &[&crate::worker::WORKER_LOCK_MAGIC],
+            ),
+        ],
+    );
+    a_round(db);
+    let checked =
+        scheduled_where(&conninfo, "last_checked_at IS NOT NULL");
+    release();
+    assert_eq!(checked, 1);
     drop_scratch(db);
 }
 

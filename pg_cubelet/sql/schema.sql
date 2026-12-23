@@ -440,6 +440,9 @@ CREATE FUNCTION cubelet._maintenance_attempt(
     -- A flat index's verdict (`maintain`, "Flat indexes"),
     -- NULL for one its search debt decides.
     p_flat_due boolean,
+    -- How long the REINDEX waits for a lock where the
+    -- database sets no lock_timeout, in ms.
+    p_lock_wait int,
     -- NULL: passed over, a lock it needs is held; `error`
     -- says which, if a wait for it ran out.
     OUT due boolean,
@@ -493,12 +496,13 @@ AS $$
                 (p_index_relid, p_rebuild));
             IF due AND p_rebuild THEN
                 v_rebuilding := TRUE;
-                -- The rebuild waits as the database is set to, not as
-                -- the worker is for the rest (`worker::join`).
+                -- The rebuild waits longer than the worker does for
+                -- the rest (`worker::join`).
                 v_lock_timeout := pg_catalog.current_setting(
                     'lock_timeout');
                 PERFORM pg_catalog.set_config('lock_timeout',
-                    s.reset_val, TRUE)
+                    COALESCE(NULLIF(s.reset_val, '0'),
+                    p_lock_wait::text), TRUE)
                 FROM pg_catalog.pg_settings AS s
                 WHERE
                     s.name = 'lock_timeout';
@@ -526,7 +530,7 @@ AS $$
         $$;
 
 REVOKE execute ON FUNCTION cubelet._maintenance_attempt(
-    oid, boolean, boolean
+    oid, boolean, boolean, int
 ) FROM public;
 
 -- requires:

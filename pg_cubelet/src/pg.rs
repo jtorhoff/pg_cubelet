@@ -637,6 +637,73 @@ unsafe fn take_cstring(
     }
 }
 
+/// Text in the database's encoding, whose name or statement goes
+/// back to Postgres as it came: pgrx raises where it reads what is
+/// not UTF-8 into a `String`. Shows such bytes as U+FFFD.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DbText(CString);
+
+impl DbText {
+    pub(crate) fn as_c_str(&self) -> &std::ffi::CStr {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for DbText {
+    fn fmt(
+        &self,
+        f: &mut std::fmt::Formatter<'_>,
+    ) -> std::fmt::Result {
+        f.write_str(&self.0.to_string_lossy())
+    }
+}
+
+impl pgrx::FromDatum for DbText {
+    unsafe fn from_polymorphic_datum(
+        datum: pg_sys::Datum,
+        is_null: bool,
+        typoid: pg_sys::Oid,
+    ) -> Option<Self> {
+        // SAFETY: the caller's; `text` is laid out as `bytea`, and
+        // the bytes are copied.
+        let bytes = unsafe {
+            <&[u8]>::from_polymorphic_datum(datum, is_null, typoid)
+        }?;
+
+        Some(Self(
+            CString::new(bytes).expect("pg_cubelet: NUL in a text"),
+        ))
+    }
+}
+
+impl pgrx::IntoDatum for DbText {
+    fn into_datum(self) -> Option<pg_sys::Datum> {
+        // Laid out as `text`.
+        self.0.as_bytes().into_datum()
+    }
+
+    fn type_oid() -> pg_sys::Oid {
+        pg_sys::TEXTOID
+    }
+}
+
+/// `text` as the database can hold it: UTF-8 bytes in another
+/// encoding are other characters or none, and pgrx raises on reading
+/// them back, so there each that is not ASCII is a `?`.
+pub(crate) fn storable(text: &str) -> std::borrow::Cow<'_, str> {
+    use pg_sys::pg_enc::{PG_SQL_ASCII, PG_UTF8};
+
+    // SAFETY: reads a backend global.
+    let encoding = unsafe { pg_sys::GetDatabaseEncoding() };
+    if text.is_ascii()
+        || [PG_UTF8, PG_SQL_ASCII].contains(&(encoding as _))
+    {
+        return text.into();
+    }
+
+    text.replace(|c: char| !c.is_ascii(), "?").into()
+}
+
 /// The name of schema `namespace`, `None` if none.
 pub(crate) fn schema_name(namespace: pg_sys::Oid) -> Option<String> {
     // SAFETY: a syscache lookup by OID returning a palloc'd copy or
@@ -708,6 +775,39 @@ pub(crate) fn try_lock_relation(
 ) -> bool {
     // SAFETY: a lock-manager call by OID.
     unsafe { pg_sys::ConditionalLockRelationOid(relid, lock) }
+}
+
+/// The last field of the tag of a lock only this library takes: SQL's
+/// advisory locks have 1 or 2 there. `pg_locks.objsubid` shows it.
+pub(crate) const PRIVATE_LOCK: i16 = 3;
+
+/// Takes the private lock `key` of this database for the session, if
+/// it is free: `false` if a backend has it, this one too.
+pub(crate) fn try_private_lock(key: i32) -> bool {
+    use pg_sys::LockAcquireResult::{
+        LOCKACQUIRE_ALREADY_HELD, LOCKACQUIRE_OK,
+    };
+
+    let tag = pg_sys::LOCKTAG {
+        locktag_field1: current_database().to_u32(),
+        locktag_field2: key.cast_unsigned(),
+        locktag_field3: 0,
+        locktag_field4: PRIVATE_LOCK.cast_unsigned(),
+        locktag_type: pg_sys::LockTagType::LOCKTAG_ADVISORY as u8,
+        locktag_lockmethodid: pg_sys::USER_LOCKMETHOD as u8,
+    };
+    let mode = pg_sys::ExclusiveLock as pg_sys::LOCKMODE;
+    // SAFETY: a lock-manager call with a whole tag, without waiting.
+    match unsafe { pg_sys::LockAcquire(&tag, mode, true, true) } {
+        LOCKACQUIRE_OK => true,
+        LOCKACQUIRE_ALREADY_HELD => {
+            // SAFETY: gives back what the call just added.
+            unsafe { pg_sys::LockRelease(&tag, mode, true) };
+
+            false
+        }
+        _ => false,
+    }
 }
 
 /// Rereads the configuration files, as on SIGHUP.

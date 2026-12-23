@@ -35,38 +35,43 @@ pub(crate) fn rebuild_all(due: Vec<Due>) -> u32 {
     due.into_iter().map(|d| u32::from(rebuild(d))).sum()
 }
 
-/// Runs `body` with the `lock_timeout` the database is set to, capped
-/// at `cap_ms` if given, and then the worker's own again. Call it
-/// outside a transaction; an ERROR in `body` ends the worker.
+/// Runs `body` with the `lock_timeout` the database is set to, or
+/// `limit_ms` if it sets none or, with `capped`, a longer one, and
+/// then the worker's own again. Call it outside a transaction; an
+/// ERROR in `body` ends the worker.
 fn with_lock_timeout<T>(
-    cap_ms: Option<i32>,
+    limit_ms: i32,
+    capped: bool,
     body: impl FnOnce() -> T,
 ) -> T {
     BackgroundWorker::transaction(|| {
         Spi::run("RESET lock_timeout")
             .expect("pg_cubelet: resetting lock_timeout failed");
-        let Some(cap_ms) = cap_ms else {
-            return;
-        };
         Spi::run_with_args(
             r#"
                 SELECT pg_catalog.set_config('lock_timeout',
                     (CASE WHEN s.setting::INTEGER = 0
-                    OR s.setting::INTEGER > $1 THEN $1
+                    OR ($2 AND s.setting::INTEGER > $1) THEN $1
                     ELSE s.setting::INTEGER END)::TEXT, FALSE)
                 FROM pg_catalog.pg_settings AS s
                 WHERE
                     s.name = 'lock_timeout'
             "#,
-            &[cap_ms.into()],
+            &[limit_ms.into(), capped.into()],
         )
-        .expect("pg_cubelet: capping lock_timeout failed")
+        .expect("pg_cubelet: limiting lock_timeout failed")
     });
     let out = body();
     BackgroundWorker::transaction(limit_lock_waits);
 
     out
 }
+
+/// How long a rebuild waits for a lock, in ms, where the database
+/// sets no `lock_timeout`: every other rebuild waits behind it, and
+/// a transaction left open would stop them all. Long, as giving up
+/// throws its work away.
+pub(super) const REBUILD_LOCK_WAIT_MS: i32 = 10 * 60 * 1_000;
 
 /// The longest a drop waits for a lock, in ms: it waits out every
 /// transaction on the table, and one left open must not hold up
@@ -91,7 +96,7 @@ pub(crate) fn drop_dead_copies() {
     if dead.is_empty() {
         return;
     }
-    with_lock_timeout(Some(DROP_LOCK_WAIT_MS), || drop_each(dead));
+    with_lock_timeout(DROP_LOCK_WAIT_MS, true, || drop_each(dead));
 }
 
 fn drop_each(dead: Vec<DeadCopy>) {
@@ -119,7 +124,7 @@ fn drop_each(dead: Vec<DeadCopy>) {
 fn rebuild(due: Due) -> bool {
     // `bookkeeping` reports an error: the next round asks.
     let goes_on = bookkeeping(&due, || {
-        let still_due = round::still_due(&due);
+        let still_due = round::still_due(&due) && !left_a_copy(&due);
         if still_due {
             table::note_rebuild(
                 due.index_relid,
@@ -132,20 +137,40 @@ fn rebuild(due: Due) -> bool {
     if !goes_on.unwrap_or(false) {
         return false;
     }
-    let failure = with_lock_timeout(None, || {
-        run_top_level(due.statement(), due.owner())
-    })
-    .err()
-    .map(|caught| {
-        let mut message = caught.message;
-        with_lock_timeout(Some(DROP_LOCK_WAIT_MS), || {
-            drop_leftovers(&due, &mut message)
+    let failure =
+        with_lock_timeout(REBUILD_LOCK_WAIT_MS, false, || {
+            run_top_level(due.statement(), due.owner())
+        })
+        .err()
+        .map(|caught| {
+            let mut message = caught.message;
+            with_lock_timeout(DROP_LOCK_WAIT_MS, true, || {
+                drop_leftovers(&due, &mut message)
+            });
+
+            message
         });
 
-        message
-    });
-
     settle(due, failure)
+}
+
+/// Whether the last rebuild of `due` failed and its copy is not
+/// dropped yet: what that waits for is likely in this one's way too,
+/// and each would leave another copy, as large as the index.
+fn left_a_copy(due: &Due) -> bool {
+    let left = table::has_failed(due.index_relid)
+        && dead_copies()
+            .iter()
+            .any(|copy| copy.index() == due.index_relid);
+    if left {
+        note_held(
+            Some(due.index_relid),
+            "the copy that its failed rebuild left cannot be \
+             dropped yet",
+        );
+    }
+
+    left
 }
 
 /// Drops the copies the failed rebuild of `due` left, and adds to its

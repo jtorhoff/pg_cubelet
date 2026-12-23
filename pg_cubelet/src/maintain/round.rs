@@ -26,7 +26,7 @@ use super::{
         purge_gone, record_failure, record_success,
     },
 };
-use crate::{guard, spi::format_sql, worker::wake};
+use crate::{guard, pg::DbText, spi::format_sql, worker::wake};
 
 thread_local! {
     /// The indexes (`None`: the round itself) passed over because
@@ -322,11 +322,11 @@ pub(crate) fn run_round() -> u32 {
 pub(crate) struct Due {
     pub(super) index_relid: pg_sys::Oid,
     /// `schema.index`, quoted.
-    pub(super) qualified: String,
+    pub(super) qualified: DbText,
     /// Its `REINDEX INDEX CONCURRENTLY`.
-    statement: String,
+    statement: DbText,
     /// The index's own name, which its leftover copies extend.
-    pub(super) name: String,
+    pub(super) name: DbText,
     /// The table's owner, as whom the rebuild runs.
     owner: pg_sys::Oid,
     pub(super) table_relid: pg_sys::Oid,
@@ -344,7 +344,7 @@ impl Due {
         self.owner
     }
 
-    pub(crate) fn statement(&self) -> &str {
+    pub(crate) fn statement(&self) -> &DbText {
         &self.statement
     }
 }

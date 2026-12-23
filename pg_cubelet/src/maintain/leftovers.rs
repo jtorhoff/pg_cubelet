@@ -8,6 +8,7 @@
 use pgrx::{prelude::*, spi::Spi};
 
 use super::round::Due;
+use crate::pg::DbText;
 
 /// Each schedule left on an invalid `<index>_ccold`, with the index
 /// that took its name: a `REINDEX CONCURRENTLY` that failed after its
@@ -155,7 +156,7 @@ pub(super) fn move_schedule(
 /// `due` left behind: an invalid `<index>_ccnew` (unfinished) or
 /// `_ccold` (swapped out) of its exact definition that was not
 /// there before. A user's own concurrent build is never one.
-pub(super) fn leftovers(due: &Due) -> Vec<String> {
+pub(super) fn leftovers(due: &Due) -> Vec<DbText> {
     Spi::connect(|client| {
         client
             .select(
@@ -217,17 +218,17 @@ pub(super) fn leftovers(due: &Due) -> Vec<String> {
                 "#,
                 None,
                 &[
-                    due.qualified.as_str().into(),
+                    due.qualified.clone().into(),
                     due.table_relid.into(),
                     due.invalid_before.clone().into(),
-                    due.name.as_str().into(),
+                    due.name.clone().into(),
                     due.index_relid.into(),
                     super::carry::kept_copy(due.index_relid).into(),
                 ],
             )
             .expect("pg_cubelet: rebuild leftover lookup failed")
             .filter_map(|row| {
-                row.get::<String>(1)
+                row.get::<DbText>(1)
                     .expect("pg_cubelet: rebuild leftover drop")
             })
             .collect()
@@ -238,13 +239,19 @@ pub(super) fn leftovers(due: &Due) -> Vec<String> {
 pub(super) struct DeadCopy {
     /// Its `DROP INDEX CONCURRENTLY IF EXISTS` (`IF EXISTS`: a
     /// client may drop it first).
-    statement: String,
+    statement: DbText,
+    /// The scheduled index.
+    index: pg_sys::Oid,
     /// The table's owner, as whom the drop runs.
     owner: pg_sys::Oid,
     table: pg_sys::Oid,
 }
 
 impl DeadCopy {
+    pub(super) fn index(&self) -> pg_sys::Oid {
+        self.index
+    }
+
     pub(super) fn owner(&self) -> pg_sys::Oid {
         self.owner
     }
@@ -253,7 +260,7 @@ impl DeadCopy {
         self.table
     }
 
-    pub(super) fn statement(&self) -> &str {
+    pub(super) fn statement(&self) -> &DbText {
         &self.statement
     }
 }
@@ -280,6 +287,7 @@ pub(super) fn dead_copies() -> Vec<DeadCopy> {
                             ln.nspname,
                             lc.relname
                         ) AS statement,
+                        n.indexrelid AS index_relid,
                         t.relowner AS owner,
                         n.indrelid AS table_relid
                     FROM
@@ -361,6 +369,7 @@ pub(super) fn dead_copies() -> Vec<DeadCopy> {
             .expect("pg_cubelet: dead copy lookup failed")
             .map(|row| DeadCopy {
                 statement: crate::spi::col(&row, "statement"),
+                index: crate::spi::col(&row, "index_relid"),
                 owner: crate::spi::col(&row, "owner"),
                 table: crate::spi::col(&row, "table_relid"),
             })
