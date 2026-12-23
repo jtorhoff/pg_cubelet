@@ -25,17 +25,28 @@
 //! with the generation unmoved is what a split that stopped left: the
 //! row is appended.
 //!
+//! **Finding the tail.** A walk from the head for every row would
+//! make a load into one list quadratic, so the walk starts at the
+//! page this backend's last insert into the list ended on
+//! ([`Directory::tail_hint`]). Pages are only added to a chain, at
+//! its end, so that page leads to the tail while it carries the
+//! chain's id; once it does not (the chain was split, its page freed
+//! or reused), the walk starts over at the head. No chain id is ever
+//! used again.
+//!
 //! ## Concurrency
-//! The chain walk locks one page at a time, exclusively, and re-reads
-//! `next_block` under the lock before treating a page as the tail:
-//! `next_block` only goes `INVALID -> valid`, so a page that grew a
-//! `next` forwards the walk. Racing extenders of one tail serialize
-//! on its lock; extenders of different tails get different
-//! pages (`buffer::Index::allocate`: a freed page's conditional lock,
-//! or the relation extension lock). The counter bump locks
-//! block 0 alone and releases it before the walk, so no path holds
-//! two page locks but tail + fresh page, which no other backend can
-//! reach yet, and a sealed tail + block 0, in a split's order.
+//! The chain walk locks one page at a time, shared, so it holds up no
+//! scan. The page without a `next_block` is locked again,
+//! exclusively, and `next_block` read again under that lock before
+//! the page is taken for the tail: it only goes `INVALID -> valid`,
+//! so a page that grew a `next` forwards the walk. Racing extenders
+//! of one tail serialize on its lock; extenders of different tails
+//! get different pages (`buffer::Index::allocate`: a freed page's
+//! conditional lock, or the relation extension lock). The counter
+//! bump locks block 0 alone and releases it before the walk, so no
+//! path holds two page locks but tail + fresh page, which no other
+//! backend can reach yet, and a sealed tail + block 0, in a split's
+//! order.
 //!
 //! ## The drift counter
 //! Every insert bumps `inserted_since_build` in its own record, after
@@ -174,16 +185,19 @@ pub(crate) fn insert_row(
         if let Some(split) = TEST_BEFORE_APPEND.take() {
             split();
         }
-        let Err(Retired) = append_to_chain(
+        if let Ok(tail) = append_to_chain(
             idx,
             directory.chain(entry),
+            directory.tail_hint(entry),
             meta.format,
             meta.code_bytes(),
             meta.has_filter(),
             &record,
-        ) else {
+        ) {
+            directory.set_tail_hint(entry, tail);
+
             return;
-        };
+        }
         let now = metapage::read(idx);
         if now.generation == meta.generation {
             // No split published, yet the chain is another's.
@@ -205,6 +219,27 @@ thread_local! {
     pub(crate) static TEST_BEFORE_APPEND:
         std::cell::Cell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::Cell::new(None) };
+}
+
+#[cfg(feature = "pg_test")]
+thread_local! {
+    /// TEST-ONLY: the list pages inserts read while it is `Some`,
+    /// and whether each was locked exclusively.
+    pub(crate) static TEST_READS:
+        std::cell::RefCell<Option<Vec<(pg_sys::BlockNumber, bool)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(feature = "pg_test")]
+fn test_note_read(
+    block: pg_sys::BlockNumber,
+    exclusive: bool,
+) {
+    TEST_READS.with_borrow_mut(|reads| {
+        if let Some(reads) = reads {
+            reads.push((block, exclusive));
+        }
+    });
 }
 
 /// Refuses `vector` if a component is not finite: no build can
@@ -311,33 +346,52 @@ fn should_warn_flat_growth(
         && (effective_total / threshold).is_power_of_two()
 }
 
-/// Walks `chain` to its tail and appends one record: in place (one
-/// page) or by extending the chain (two pages, one record). See the
-/// module docs on locking. Refuses a chain a split has retired, and
-/// a page of another chain.
+/// Walks `chain` to its tail, from `hint` if that is still a page of
+/// it, and appends one record: in place (one page) or by extending
+/// the chain (two pages, one record). Returns the page it is on, the
+/// tail. See the module docs on locking. Refuses a chain a split has
+/// retired, and a page of another chain.
 pub(crate) fn append_to_chain(
     index: Index,
     chain: ChainRef,
+    mut hint: Option<pg_sys::BlockNumber>,
     format: Format,
     code_bytes: usize,
     has_filter: bool,
     record: &ListRecord<'_>,
-) -> Result<(), Retired> {
+) -> Result<pg_sys::BlockNumber, Retired> {
     let geometry =
         pages::Geometry::new(format, code_bytes, has_filter);
     let capacity = geometry.capacity;
-    let mut hops = Walker::new(index).hops(Chain::List);
-    let mut block = chain.head;
     let chain_id = chain.id;
+    // The hint is most likely the tail; the head of an unknown list
+    // is not.
+    let (mut block, mut lock) = match hint {
+        Some(block) => (block, Lock::Exclusive),
+        None => (chain.head, Lock::Share),
+    };
+    // A corrupt, cyclic chain must raise, not spin. A page read again
+    // under the other lock is no step: the count allows for one a
+    // page.
+    let mut hops = Walker::new(index).hops(Chain::List);
+    hops.step();
 
     loop {
-        // A corrupt, cyclic chain must raise, not spin holding page
-        // locks.
-        hops.step();
-        let mut tail = index.read(block, Lock::Exclusive);
+        let mut tail = index.read(block, lock);
+        #[cfg(feature = "pg_test")]
+        test_note_read(block, lock == Lock::Exclusive);
         // Before the parse: a reused page may be of another kind.
         if pages::chain_id_of(tail.contents()) != Some(chain_id) {
-            return Err(Retired);
+            let hinted = hint.take() == Some(block);
+            if !hinted || block == chain.head {
+                return Err(Retired);
+            }
+            // The hint is of a chain that was: is this one still?
+            (block, lock) = (chain.head, Lock::Share);
+            // Takes a cancel, which a page's lock holds off.
+            drop(tail);
+            hops.step();
+            continue;
         }
         let list_page = match ListPage::parse(
             tail.contents(),
@@ -355,11 +409,17 @@ pub(crate) fn append_to_chain(
                 )
             }
         };
-        // Under the lock: a concurrent extender may have linked a new
-        // tail.
         let next_block = list_page.next_block;
         if next_block != INVALID_BLOCK {
-            block = next_block;
+            (block, lock) = (next_block, Lock::Share);
+            drop(tail);
+            hops.step();
+            continue;
+        }
+        if lock == Lock::Share {
+            // The tail, until the lock is given up: a concurrent
+            // extender may link a new one before it is taken again.
+            lock = Lock::Exclusive;
             continue;
         }
         // Under the tail's lock, which a split holds from its seal to
@@ -408,7 +468,7 @@ pub(crate) fn append_to_chain(
                 );
             }
 
-            return Ok(());
+            return Ok(block);
         }
 
         if n < capacity {
@@ -423,7 +483,7 @@ pub(crate) fn append_to_chain(
             let body = appended.finish_rewrite(&list_page);
             write_whole(index, &mut tail, &body);
 
-            return Ok(());
+            return Ok(block);
         }
 
         // Tail full: extend. The fresh page is allocated under the
@@ -463,7 +523,7 @@ pub(crate) fn append_to_chain(
             },
         );
 
-        return Ok(());
+        return Ok(fresh_block);
     }
 }
 

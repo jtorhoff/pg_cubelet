@@ -15,13 +15,14 @@
 //! rebuild, which swaps the relfilenode, and a split
 //! (`engine::split`), which bumps the metapage's generation in the
 //! record that changes the directory: `metapage::read` checks that
-//! word on every call and replaces the entry, directory and all,
-//! when it moved. VACUUM rewrites list records in place, and
-//! `aminsert` appends to list chains and never touches the
-//! directory. The rotation is a function of the metapage's seed and
-//! dimension, so a new generation keeps it. The one metapage field
-//! inserts do change, `inserted_since_build`, is advisory through
-//! this cache ([`MetaPage::inserted_since_build`]).
+//! word on every call and replaces the entry, directory and all, when
+//! it moved. VACUUM rewrites list records in place, and `aminsert`
+//! appends to list chains and never touches the directory on disk; in
+//! the cached one it keeps where each list ended, a hint it checks
+//! ([`Directory::tail_hint`]). The rotation is a function of the
+//! metapage's seed and dimension, so a new generation keeps it. The
+//! one metapage field inserts do change, `inserted_since_build`, is
+//! advisory through this cache ([`MetaPage::inserted_since_build`]).
 
 use std::{
     cell::{Cell, RefCell},
@@ -53,6 +54,10 @@ pub(crate) struct Directory {
     heads: Vec<u32>,
     chains: Vec<u32>,
     rotated: Vec<f32>,
+    /// Each list's last page as this backend's last insert into it
+    /// left it, `INVALID_BLOCK` before one: where the next starts
+    /// (`engine::insert`). Others may have extended the list since.
+    tails: Vec<Cell<pg_sys::BlockNumber>>,
     /// The metapage generation it was read at, which its
     /// [`ChainRef`]s carry.
     generation: u32,
@@ -76,6 +81,7 @@ impl Directory {
             heads: Vec::new(),
             chains: Vec::new(),
             rotated: Vec::new(),
+            tails: Vec::new(),
             generation,
         };
         directory.centroids.try_reserve_exact(n * dim)?;
@@ -83,6 +89,7 @@ impl Directory {
         directory.heads.try_reserve_exact(n)?;
         directory.chains.try_reserve_exact(n)?;
         directory.rotated.try_reserve_exact(n * padded)?;
+        directory.tails.try_reserve_exact(n)?;
 
         Ok(directory)
     }
@@ -104,6 +111,7 @@ impl Directory {
         self.norms.push(l2_norm(&self.centroids[at..]));
         self.heads.push(head);
         self.chains.push(chain_id);
+        self.tails.push(Cell::new(INVALID_BLOCK));
         let to = self.rotated.len();
         self.rotated.resize(to + self.padded, 0.0);
         rotate(&self.centroids[at..], &mut self.rotated[to..]);
@@ -142,6 +150,25 @@ impl Directory {
         i: usize,
     ) -> u32 {
         self.chains[i]
+    }
+
+    /// The last page of entry `i`'s list when this backend last
+    /// inserted there.
+    pub(crate) fn tail_hint(
+        &self,
+        i: usize,
+    ) -> Option<pg_sys::BlockNumber> {
+        let block = self.tails[i].get();
+
+        (block != INVALID_BLOCK).then_some(block)
+    }
+
+    pub(crate) fn set_tail_hint(
+        &self,
+        i: usize,
+        block: pg_sys::BlockNumber,
+    ) {
+        self.tails[i].set(block);
     }
 
     /// Entry `i`'s chain.

@@ -632,15 +632,19 @@ fn a_retired_chain_takes_no_insert() {
         fval: 0,
         fnull: false,
     };
-    let refused = crate::engine::insert::append_to_chain(
-        index,
-        old,
-        meta.format,
-        meta.code_bytes(),
-        meta.has_filter(),
-        &record,
-    );
-    assert!(refused.is_err());
+    // Found from its head, or from the page an insert last ended on.
+    for hint in [None, Some(old.head)] {
+        let refused = crate::engine::insert::append_to_chain(
+            index,
+            old,
+            hint,
+            meta.format,
+            meta.code_bytes(),
+            meta.has_filter(),
+            &record,
+        );
+        assert!(refused.is_err(), "{hint:?}");
+    }
     assert_eq!(split_rows(oid), vectors.len());
 }
 
