@@ -79,7 +79,7 @@ extension_sql!(
 
         COMMENT ON FUNCTION cubelet.last_scan_mode () IS
             'Which scan path the last pg_cubelet index scan of this '
-        'session took (flat, h or l; none before the first scan '
+        'session took (h or l; none before the first scan '
         'of the session); for tuning and tests.';
 
         COMMENT ON FUNCTION cubelet.last_scan_stats () IS

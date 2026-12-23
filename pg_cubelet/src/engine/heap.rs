@@ -1,10 +1,8 @@
 //! Safe access to the indexed table's rows: fetches by TID (the
-//! rescore), a sequential scan (a flat index's exact scan) and the
-//! build's scan ([`build_scan`]). A
-//! [`Heap`] is made `unsafe`ly where Postgres hands over the scan;
-//! [`Fetch`] and [`SeqScan`] end their scan and drop their slot on
-//! drop, but for unwinding from an error, when the transaction abort
-//! does.
+//! rescore) and the build's scan ([`build_scan`]). A [`Heap`] is
+//! made `unsafe`ly where Postgres hands over the scan; [`Fetch`]
+//! ends its fetch and drops its slot on drop, but for unwinding from
+//! an error, when the transaction abort does.
 //!
 //! The column readers take attribute numbers from the metapage, which
 //! the build checked against the table: the vector column is a
@@ -282,38 +280,6 @@ impl<'scan> Heap<'scan> {
                     std::ptr::null_mut(),
                 ),
                 _local: PhantomData,
-            }
-        }
-    }
-
-    /// A sequential scan of the table's visible rows, reading the
-    /// vector column (`vector_attnum`) and the filter column, if any.
-    pub(crate) fn seq_scan(
-        self,
-        vector_attnum: i16,
-        filter: Option<(i16, FilterKind)>,
-    ) -> SeqScan<'scan> {
-        // SAFETY: an open table and a registered or static snapshot
-        // (`from_raw`); `SeqScan` ends both.
-        unsafe {
-            let scan = pg_sys::table_beginscan(
-                self.rel,
-                self.snapshot,
-                0,
-                std::ptr::null_mut(),
-                pg_sys::ScanOptions::SO_NONE,
-            );
-            SeqScan {
-                scan,
-                table: (*self.rel).rd_id,
-                half: crate::vector::indexes_halfvec(self.index),
-                vector_attnum,
-                filter,
-                slot: pg_sys::table_slot_create(
-                    self.rel,
-                    std::ptr::null_mut(),
-                ),
-                _heap: PhantomData,
             }
         }
     }
@@ -653,84 +619,9 @@ impl Drop for Fetch<'_> {
     }
 }
 
-/// A sequential scan of a [`Heap`] and its slot.
-pub(crate) struct SeqScan<'scan> {
-    scan: pg_sys::TableScanDesc,
-    table: pg_sys::Oid,
-    half: bool,
-    vector_attnum: i16,
-    filter: Option<(i16, FilterKind)>,
-    slot: *mut pg_sys::TupleTableSlot,
-    _heap: PhantomData<Heap<'scan>>,
-}
-
-impl SeqScan<'_> {
-    /// The next visible row, valid until the next call.
-    pub(crate) fn next(&mut self) -> Option<IndexRow<'_>> {
-        // SAFETY: a live scan and slot (`Heap::seq_scan`).
-        let found = unsafe {
-            pg_sys::table_scan_getnextslot(
-                self.scan,
-                pg_sys::ScanDirection::ForwardScanDirection,
-                self.slot,
-            )
-        };
-        if !found {
-            return None;
-        }
-        let mut values = [pg_sys::Datum::null(); 2];
-        let mut isnull = [true; 2];
-        let columns = [
-            Some(self.vector_attnum),
-            self.filter.map(|(attnum, _)| attnum),
-        ];
-        for (at, attnum) in columns.into_iter().enumerate() {
-            if let Some(attnum) = attnum {
-                // SAFETY: the slot holds a row; Postgres raises for a
-                // column it does not have.
-                values[at] = unsafe {
-                    pg_sys::slot_getattr(
-                        self.slot,
-                        attnum as i32,
-                        &mut isnull[at],
-                    )
-                };
-            }
-        }
-
-        // SAFETY: the columns the index was built on (module docs),
-        // valid until the next call.
-        Some(unsafe {
-            IndexRow::from_raw(
-                self.table,
-                (*self.slot).tts_tid,
-                &values,
-                &isnull,
-                self.filter.map(|(_, kind)| kind),
-                self.half,
-            )
-        })
-    }
-}
-
-impl Drop for SeqScan<'_> {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            return;
-        }
-
-        // SAFETY: made by `Heap::seq_scan`, ended once.
-        unsafe {
-            pg_sys::ExecDropSingleTupleTableSlot(self.slot);
-            pg_sys::table_endscan(self.scan);
-        }
-    }
-}
-
 /// The index's columns of one heap row: the vector, then the
-/// filter column if the index has one. The build's scan, a
-/// [`SeqScan`] and `aminsert` hand one over; the Datums stay valid
-/// for `'a`.
+/// filter column if the index has one. The build's scan and
+/// `aminsert` hand one over; the Datums stay valid for `'a`.
 pub(crate) struct IndexRow<'a> {
     table: pg_sys::Oid,
     tid: pg_sys::ItemPointerData,
@@ -813,45 +704,6 @@ impl IndexRow<'_> {
             // SAFETY: a Datum of the type `half` says (`from_raw`).
             unsafe { crate::vector::parse(self.values[0], self.half) }
                 .unwrap_or_else(|m| malformed(m))
-        })
-    }
-
-    /// The exact key ([`key_of`]) of `query` and the vector, `None`
-    /// if NULL. A malformed vector, or one of another dimension
-    /// than `query`, is 22000 naming the row.
-    pub(crate) fn exact_key(
-        &self,
-        metric: Metric,
-        query: &[f32],
-        scratch: &mut [f32],
-    ) -> Option<f32> {
-        (!self.isnull[0]).then(|| {
-            // SAFETY: a Datum of the type `half` says (`from_raw`).
-            unsafe {
-                crate::vector::with_components(
-                    self.values[0],
-                    self.half,
-                    |components| {
-                        key_of(&components, metric, query, scratch)
-                            .unwrap_or_else(|dim| {
-                                bad_vector_at(
-                                    self.table,
-                                    self.tid,
-                                    |row| {
-                                        another_dimension(
-                                            row,
-                                            dim,
-                                            query.len(),
-                                        )
-                                    },
-                                )
-                            })
-                    },
-                )
-            }
-            .unwrap_or_else(|malformed| {
-                malformed_at(self.table, self.tid, malformed)
-            })
         })
     }
 

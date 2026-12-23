@@ -9,11 +9,10 @@
 //!   a flat index's one list).
 //!
 //! A flat index (below `small_n_threshold` rows) is one list at a
-//! zero centroid, with no k-means and no calibration. Its scan reads
-//! the heap, so the codes go unread. The list holds every row's TID
-//! for VACUUM and for `CREATE INDEX CONCURRENTLY`'s `validate_index`,
-//! which re-inserts the heap rows the index does not list. Its chain
-//! has a head page even when empty, so an insert always has one.
+//! zero centroid, with no k-means and no calibration. Its scans
+//! rescore every record (`scan`'s module docs), so the codes go
+//! unread. Its chain has a head page even when empty, so an insert
+//! always has one.
 //!
 //! `Index::extend_unshared` hands out sequential blocks to the new
 //! relation, which no other backend writes yet, so the directory's
@@ -94,6 +93,7 @@ mod report;
 mod train;
 mod write;
 
+pub(crate) use self::write::empty_index;
 #[cfg(feature = "pg_test")]
 pub(crate) use self::hooks::{
     TEST_BATCH_ROWS, TEST_CANCEL_BATCHES, TEST_COUNT_BLOCKS,

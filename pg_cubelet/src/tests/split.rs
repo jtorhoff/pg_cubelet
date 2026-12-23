@@ -2285,8 +2285,8 @@ fn a_directory_a_split_moved_is_read_again() {
     assert_eq!(entries, new.n_lists as usize);
 }
 
-/// A flat index's one list is no list of codes: it is never split,
-/// however long.
+/// A flat index's one list is never split, however long: a rebuild
+/// makes its lists.
 #[pg_test]
 fn a_flat_index_is_not_split() {
     install_am_opclasses();

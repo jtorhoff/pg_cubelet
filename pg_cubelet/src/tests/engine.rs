@@ -529,73 +529,96 @@ fn am_dir_cache_reindex_staleness_canary() {
         .expect("reset scan_fraction");
 }
 
-/// `metapage::write_init_fork_direct`: `ambuildempty` must write a
-/// real metapage into an unlogged index's `INIT_FORKNUM`, the page
-/// `ResetUnloggedRelations` copies over the main fork after a crash.
-/// This can't reproduce the crash (the kill drill does), but it
-/// checks the page lands, tagged correctly.
-#[pg_test]
-fn am_ambuildempty_writes_valid_init_fork_for_unlogged_table() {
-    install_am_opclasses();
-    let table = "am_unlogged_init_fork";
-    let dim = 8;
-    Spi::run(&format_sql(
-        r#"
-            CREATE UNLOGGED TABLE %I (
-                id BIGINT PRIMARY KEY,
-                embedding VECTOR(%L)
+/// Every page of `index`'s `fork` from `pd_lower` on: what a reader
+/// of the page sees, without its LSN and checksum.
+fn fork_pages(
+    index: &str,
+    fork: &str,
+) -> Vec<Vec<u8>> {
+    let bytes = Spi::get_one_with_args::<i64>(
+        "SELECT pg_relation_size($1::REGCLASS, $2)",
+        &[index.into(), fork.into()],
+    )
+    .expect("fork size query")
+    .expect("an existing relation");
+
+    (0..bytes / 8192)
+        .map(|block| {
+            let page = Spi::get_one_with_args::<Vec<u8>>(
+                "SELECT get_raw_page($1, $2, $3)",
+                &[index.into(), fork.into(), block.into()],
             )
-        "#,
-        &[&table, &dim],
-    ))
-    .expect("create unlogged table");
-    Spi::run(&format_sql(
-        "CREATE INDEX %I ON %I USING cubelet (embedding \
-         vector_l2_ops)",
-        &[&format!("{table}_idx"), &table],
-    ))
-    .expect("create pg_cubelet index on an unlogged table");
+            .expect("get_raw_page")
+            .expect("a page");
 
-    let init_size = Spi::get_one_with_args::<i64>(
-        "SELECT pg_relation_size($1::REGCLASS, 'init')",
-        &[format!("{table}_idx").into()],
-    )
-    .expect("init fork size query")
-    .expect(
-        "pg_relation_size is never NULL for an existing relation",
-    );
-    assert_eq!(
-        init_size, 8192,
-        "ambuildempty must write exactly one full page to \
-         INIT_FORKNUM"
-    );
+            page[12..].to_vec()
+        })
+        .collect()
+}
 
-    Spi::run("CREATE EXTENSION IF NOT EXISTS pageinspect")
-        .expect("create pageinspect");
-    // The metapage tag is the first `u32` after `PageHeaderData` (24
-    // bytes): decoded by hand to check the bytes on disk, not a
-    // parse.
-    let version_tag = Spi::get_one_with_args::<i64>(
-        r#"
-            SELECT get_byte(p, 24)::BIGINT + (get_byte(p,
-                25)::BIGINT << 8) + (get_byte(p,
-                26)::BIGINT << 16) + (get_byte(p, 27)::BIGINT << 24)
-            FROM get_raw_page($1, 'init', 0) AS p
-        "#,
-        &[format!("{table}_idx").into()],
-    )
-    .expect("version tag query")
-    .expect("not null");
-    assert_eq!(
-        version_tag, 5,
-        "init fork must hold a metapage, not a zero/garbage page"
-    );
+/// `ambuildempty` writes a whole empty index into an unlogged
+/// index's `INIT_FORKNUM`, which `ResetUnloggedRelations` copies over
+/// the main fork after a crash: page for page what a build on an
+/// empty table writes, whatever the table held. (The kill drill does
+/// the crash.)
+#[pg_test]
+fn an_init_fork_is_what_an_empty_table_builds() {
+    install_am_opclasses();
+    run_sql("CREATE EXTENSION IF NOT EXISTS pageinspect");
+    for (name, rows, columns) in [
+        ("plain", 0, "embedding vector_l2_ops"),
+        ("plain", 700, "embedding vector_l2_ops"),
+        ("keyed", 0, "embedding vector_cosine_ops, tenant"),
+        ("keyed", 700, "embedding vector_cosine_ops, tenant"),
+    ] {
+        let mut forks = Vec::new();
+        for (kind, fork, held) in
+            [("empty", "main", 0), ("full", "init", rows)]
+        {
+            let table = format!("init_{name}_{rows}_{kind}");
+            let index = format!("{table}_idx");
+            run_fmt(
+                r#"
+                    CREATE UNLOGGED TABLE %I (
+                        id BIGINT PRIMARY KEY,
+                        embedding VECTOR(8),
+                        tenant TEXT
+                    )
+                "#,
+                &[&table],
+            );
+            run_fmt(
+                r#"
+                    INSERT INTO %I
+                    SELECT
+                        g,
+                        (
+                        SELECT ARRAY_AGG(sin(g * i)::REAL)
+                        FROM GENERATE_SERIES(1, 8) AS i
+                    )::VECTOR(8),
+                        g %% 3
+                    FROM GENERATE_SERIES(1, %L::BIGINT) AS g
+                "#,
+                &[&table, &held],
+            );
+            run_fmt(
+                "CREATE INDEX %I ON %I USING cubelet (%s) WITH \
+                 (small_n_threshold = 100, rescore_multiplier = 7, \
+                 seed = 9)",
+                &[&index, &table, &columns],
+            );
+            assert_eq!(index_meta(&index).is_flat, held == 0);
+            forks.push(fork_pages(&index, fork));
+        }
+        assert_eq!(forks[0].len(), forks[1].len(), "{name}, {rows}");
+        assert!(forks[0] == forks[1], "{name}, {rows} rows");
+    }
 }
 
 /// A crash resets an unlogged index to its init fork: an empty flat
-/// index without a list, which takes inserts and finds them. Here
-/// the init fork's metapage is copied over the main fork's, as the
-/// reset does.
+/// index, which takes inserts, finds them and sweeps them. Here the
+/// init fork's pages are copied over the main fork's, as the reset
+/// does.
 #[pg_test]
 fn an_unlogged_index_serves_after_a_reset() {
     install_am_opclasses();
@@ -605,54 +628,81 @@ fn an_unlogged_index_serves_after_a_reset() {
 
             CREATE UNLOGGED TABLE am_reset (
                 id BIGINT,
-                embedding VECTOR(4)
+                embedding VECTOR(4),
+                tenant INTEGER
             );
 
             INSERT INTO am_reset
             SELECT
                 g,
-                ARRAY[g, 1, 2, 3]::VECTOR
+                ARRAY[g, 1, 2, 3]::VECTOR,
+                g % 2
             FROM GENERATE_SERIES(1, 20) AS g;
 
             CREATE INDEX am_reset_idx ON am_reset
-                USING cubelet ( embedding vector_l2_ops ) WITH
+                USING cubelet (embedding vector_l2_ops, tenant) WITH
                 (small_n_threshold = 10);
         "#,
     );
     assert!(!index_meta("am_reset_idx").is_flat);
-    let init = Spi::get_one::<Vec<u8>>(
-        "SELECT get_raw_page('am_reset_idx', 'init', 0)",
-    )
-    .expect("read the init fork")
-    .expect("an init fork");
-    // `pd_lower`: the payload's end, past the 24-byte header.
-    let end = usize::from(u16::from_ne_bytes([init[12], init[13]]));
+    let init = fork_pages("am_reset_idx", "init");
+    assert_eq!(init.len(), 4, "metapage, stats, directory, list");
     {
+        use crate::engine::buffer::{self, Image, Lock};
         let open = open_index_oid(am_format_oid("am_reset_idx"));
-        for (i, word) in
-            init[24..end].as_chunks::<4>().0.iter().enumerate()
-        {
-            crate::engine::metapage::test_write_u32(
-                open.index(),
-                i * 4,
-                u32::from_ne_bytes(*word),
+        let index = open.index();
+        for (block, page) in init.iter().enumerate() {
+            // `page` starts at `pd_lower`, 12 bytes into the header.
+            let lower = u16::from_ne_bytes([page[0], page[1]]);
+            let body = &page[12..usize::from(lower) - 12];
+            let mut to = index.read(block as u32, Lock::Exclusive);
+            buffer::write(
+                index,
+                [(&mut to, Image::Full)],
+                |[image]| image.write_body(body),
             );
         }
+        index.invalidate_relcache();
     }
     run_sql("DELETE FROM am_reset");
     let meta = index_meta("am_reset_idx");
-    assert!(meta.is_flat && meta.n_lists == 0);
+    assert!(meta.is_flat && meta.n_lists == 1);
+    assert!(listed_tids("am_reset_idx").is_empty());
+    let query = [0.0, 1.0, 0.0, 0.0];
+    assert!(nearest_ids("am_reset", &query, 5, false).is_empty());
     run_sql(
         r#"
         INSERT INTO am_reset
         VALUES
-            (101, '[0, 1, 0, 0]')
+            (101, '[0, 1, 0, 0]', 1),
+            (102, '[0, 2, 0, 0]', 2),
+            (103, '[0, 3, 0, 0]', 1)
     "#,
     );
     assert_eq!(
-        nearest_ids("am_reset", &[0.0, 1.0, 0.0, 0.0], 5, false),
-        [101]
+        nearest_ids("am_reset", &query, 5, false),
+        [101, 102, 103]
     );
+    assert_eq!(
+        filtered_nearest_ids(
+            "am_reset",
+            "tenant = 1",
+            &query,
+            5,
+            false
+        ),
+        [101, 103]
+    );
+    let sweep = {
+        let open = open_index_oid(am_format_oid("am_reset_idx"));
+        let index = open.index();
+        crate::engine::vacuum::bulk_delete(
+            index,
+            &crate::engine::metapage::read(index),
+            |_| true,
+        )
+    };
+    assert_eq!((sweep.live, sweep.dead), (0, 3));
 }
 
 /// The metapage's padding byte is ignored: an index with another

@@ -1197,10 +1197,9 @@ fn exact_scans_return_a_row_at_a_nan_distance_last() {
         ("vector_cosine_ops", nan_scan!("<=>")),
         ("vector_ip_ops", nan_scan!("<#>")),
     ] {
-        for (small_n, filter, mode, rows) in [
-            (10_000, "TRUE", "flat", 401),
-            (10, "tenant = 7", "l", 5),
-        ] {
+        for (small_n, filter, mode, rows) in
+            [(10_000, "TRUE", "l", 401), (10, "tenant = 7", "l", 5)]
+        {
             Spi::run(&format_sql(
                 "CREATE INDEX %I ON %I USING cubelet (embedding %I, \
                  tenant) WITH (small_n_threshold = %L, seed = 91)",

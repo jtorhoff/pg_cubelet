@@ -26,8 +26,7 @@
 //! - [`cache`]: the backend's refcounted cache of each index's
 //!   metapage, centroid directory and rotation.
 //! - [`heap`]: safe access to the indexed table's rows — fetches by
-//!   TID for the rescore, a flat index's sequential scan and the
-//!   build's scan.
+//!   TID for the rescore and the build's scan.
 //! - [`chain`]: the walks along a list's page chain and the
 //!   centroid directory's, with their cancel and cycle guards.
 //! - [`pages`]: shared on-disk layout math for the centroid-directory
@@ -43,11 +42,9 @@
 //! - [`blockscan`]: the block scan of a list page and the error-bound
 //!   early stop of the rescore (pure functions: no Postgres).
 //! - [`scan`]: `amgettuple`'s body (mode-H IVF probe scored by RaBitQ
-//!   codes, mode-L filter-first exact scan, and the small-N exact
-//!   bootstrap).
-//! - [`insert`]: `aminsert`'s body (nearest-centroid append,
-//!   flat-mode counter + transition warning, stats-staleness
-//!   counter).
+//!   codes and mode-L filter-first exact scan).
+//! - [`insert`]: `aminsert`'s body (nearest-centroid append, a flat
+//!   index's growth warning, stats-staleness counter).
 //! - [`split`]: `amvacuumcleanup`'s list splits and the reuse of
 //!   the pages they retire.
 //! - [`shadow`]: how much more a scan reads than after a rebuild,

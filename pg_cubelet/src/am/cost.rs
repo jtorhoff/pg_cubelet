@@ -120,8 +120,7 @@ fn indexed_component_bytes(index: pg_sys::Oid) -> u32 {
 
 /// Cost from `engine::cost`'s model: probed pages, scoring and the
 /// rescore's heap fetches (Mackert–Lohman), scaled where a seqscan's
-/// detoasts go unpriced. A flat index is priced above a seqscan so
-/// tiny tables seqscan (`engine::cost`).
+/// detoasts go unpriced (`engine::cost`).
 ///
 /// Disabled for `cubelet.am_enabled = off`, a zero-block index and a
 /// path without an order-by operator; `ambeginscan` refuses such a
@@ -148,7 +147,7 @@ fn price(path: &PlannedPath<'_>) -> Priced {
     )
     .unwrap_or(0.0);
     // An unseen key is priced as matching every row, in the mode
-    // the scan runs.
+    // the scan runs. A flat index needs no estimate (`cost::plan`).
     let planned = (path.pushed_key
         && meta.has_filter()
         && !meta.is_flat)

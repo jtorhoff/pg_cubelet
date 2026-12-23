@@ -256,7 +256,7 @@ pub(crate) fn refused(
     index: Index,
     meta: &MetaPage,
 ) -> Option<Untestable> {
-    if meta.is_flat || meta.n_lists == 0 {
+    if meta.is_flat {
         return Some(Untestable::Flat);
     }
     let most = most_records(index, meta);

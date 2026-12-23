@@ -7,11 +7,6 @@
 //! are rewritten (one `GenericXLog` record each), keeping writes and
 //! WAL proportional to churn, not index size.
 //!
-//! A flat index's one list holds its TIDs too, swept like any
-//! other. Only an unlogged index's reset image has no list
-//! (`am::ambuildempty`): its inserts store no TIDs, so
-//! [`bulk_delete`] has nothing to sweep.
-//!
 //! ## `CREATE INDEX CONCURRENTLY`
 //!
 //! `validate_index` enumerates the index's TIDs through
@@ -57,14 +52,6 @@ pub(crate) fn bulk_delete(
     meta: &MetaPage,
     mut is_dead: impl FnMut(pg_sys::ItemPointerData) -> bool,
 ) -> SweepStats {
-    if meta.n_lists == 0 {
-        // A listless reset image: nothing can go stale.
-        return SweepStats {
-            live: meta.total_vectors as u64,
-            dead: 0,
-        };
-    }
-
     let walker = Walker::new(index);
     let geometry = walker.geometry(meta);
 
@@ -169,16 +156,12 @@ pub(crate) fn dead_set_predicate(
 pub(crate) type DebugListPage = (i32, i64, i64, i32, Vec<String>);
 
 /// Walks every list chain read-only and reports each page, for
-/// `cubelet._debug_list_pages`'s chain-integrity checks. A listless
-/// reset image (`am::ambuildempty`) reports no rows.
+/// `cubelet._debug_list_pages`'s chain-integrity checks.
 pub(crate) fn debug_list_pages(
     index: Index,
     meta: &MetaPage,
 ) -> Vec<DebugListPage> {
     let mut out = Vec::new();
-    if meta.n_lists == 0 {
-        return out;
-    }
     let walker = Walker::new(index);
     let geometry = walker.geometry(meta);
     // Through the cache, whose read retries past a split's publish.

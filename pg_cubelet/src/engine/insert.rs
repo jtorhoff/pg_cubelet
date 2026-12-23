@@ -54,17 +54,13 @@
 //! for the whole append, serializing every inserter.
 //!
 //! ## Flat index
-//! A flat index's scan reads the heap, but its one list holds every
-//! row's TID (`build`'s module docs), so an insert appends as a
-//! clustered one does. The reset image of an unlogged index
-//! (`am::ambuildempty`) has no list: there an insert is only the
-//! counter bump. At 2x `small_n_threshold` and each further doubling
-//! either kind WARNs ([`should_warn_flat_growth`]) instead of
-//! building inside the user's `INSERT` (seconds of k-means,
-//! unasked-for locks): from 2x ([`flat_outgrown`]) the maintenance
-//! worker schedules the index and rebuilds it, if the table's
-//! statistics say that makes lists (`maintain::FlatGrowth`), and
-//! the warning says to REINDEX one that stays flat. The insert
+//! An insert appends to its one list. At 2x `small_n_threshold` and
+//! each further doubling it WARNs ([`should_warn_flat_growth`])
+//! instead of building inside the user's `INSERT` (seconds of
+//! k-means, unasked-for locks): from 2x ([`flat_outgrown`]) the
+//! maintenance worker schedules the index and rebuilds it, if the
+//! table's statistics say that makes lists (`maintain::FlatGrowth`),
+//! and the warning says to REINDEX one that stays flat. The insert
 //! that warns hands the index's [`FlatRows`] to `am::aminsert`'s
 //! callback, which asks the worker for that round, so it does not
 //! wait for the worker's nap (`maintain::wake_for_outgrown`). A
@@ -91,31 +87,22 @@ use super::{
 #[derive(Debug)]
 pub(crate) struct Retired;
 
-/// `aminsert` (module docs). `decode` reads the row's vector and
-/// filter value; the listless reset image never calls it, so there
-/// an insert never detoasts. `am::aminsert` has skipped NULL
-/// vectors. `outgrown` gets the index's [`FlatRows`] where this
-/// insert warns that it outgrew `small_n_threshold`.
+/// `aminsert` (module docs) of a row's vector and filter value.
+/// `am::aminsert` has skipped NULL vectors. `outgrown` gets the
+/// index's [`FlatRows`] where this insert warns that it outgrew
+/// `small_n_threshold`.
 pub(crate) fn insert_row(
     idx: Index,
-    decode: impl FnOnce() -> (Vec<f32>, Option<i64>),
+    vector: Vec<f32>,
+    filter: Option<i64>,
     heap_tid: (pg_sys::BlockNumber, pg_sys::OffsetNumber),
     meta: &MetaPage,
     outgrown: impl FnOnce(FlatRows),
 ) {
     super::cpu_paths::report_rejected_paths();
-    if meta.is_flat && meta.n_lists == 0 {
-        // A listless flat insert is the counter bump alone.
-        let inserted = bump_inserted_count(idx);
-        warn_flat_growth(idx, meta, inserted, outgrown);
-
-        // The heap scan sees the row without an index write.
-        return;
-    }
 
     // Anything that can fail runs before the bump: the bump is not
     // transactional, so a later error would leave a permanent +1.
-    let (vector, filter) = decode();
     // The typmod enforces the dimension, but the page math would
     // mis-size silently on a mismatch.
     if vector.len() != meta.dim as usize {
@@ -277,12 +264,11 @@ fn warn_flat_growth(
             "pg_cubelet: index \"{}\" bootstrapped as a flat \
              (exact) index below small_n_threshold = {} rows and has \
              now grown to ~{} rows via inserts — scans remain exact \
-             but pay a full heap scan per query; the maintenance \
-             worker (cubelet.auto_maintain) rebuilds it into lists \
-             once the table's statistics show small_n_threshold \
-             vectors: if it stays flat, ANALYZE the table, see \
-             cubelet.doctor() and cubelet.maintenance_status(), or \
-             REINDEX it",
+             but score every row; the maintenance worker \
+             (cubelet.auto_maintain) rebuilds it into lists once the \
+             table's statistics show small_n_threshold vectors: if \
+             it stays flat, ANALYZE the table, see cubelet.doctor() \
+             and cubelet.maintenance_status(), or REINDEX it",
             idx.name(),
             meta.small_n_threshold,
             effective_total,

@@ -1152,7 +1152,8 @@ fn an_insert_whose_metapage_cache_is_freed_midway_still_lands() {
     );
     crate::engine::insert::insert_row(
         rel,
-        || (rows[0].clone(), None),
+        rows[0].clone(),
+        None,
         (block as u32, offset as u16),
         &meta,
         |rows| panic!("a clustered index outgrew nothing: {rows:?}"),

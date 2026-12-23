@@ -9,9 +9,8 @@ use super::buffer::Index;
 /// filtered index's second key column stores per record. The int
 /// kinds all store the raw value sign-extended to `i64` (so
 /// cross-width equality is one integer compare), but the WIDTH is
-/// still recorded — the small-N/flat scan path reads the filter
-/// column back out of live heap tuples and must know how to
-/// decode that datum. `Text` stores [`fnv1a64`] of the column's
+/// still recorded: an insert must know how to decode its datum.
+/// `Text` stores [`fnv1a64`] of the column's
 /// bytes; hash equality is a candidate test, not a proof, so
 /// text-filtered scans set `xs_recheck` (`scan` module docs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,10 +70,9 @@ impl FilterKind {
 
     /// Converts one non-NULL datum OF THIS KIND'S OWN TYPE to the
     /// stored `i64` filter value — used at build time (`build/`'s
-    /// collect callback) and by the flat scan path's live-heap filter
-    /// check; the scankey side (whose right-hand type can differ
-    /// cross-type — e.g. `int8col = 5::int4`) goes through
-    /// [`kind_for_subtype`] instead.
+    /// collect callback) and by inserts; the scankey side (whose
+    /// right-hand type can differ cross-type — e.g. `int8col =
+    /// 5::int4`) goes through [`kind_for_subtype`] instead.
     ///
     /// # Safety
     /// `d` must be a valid, non-NULL datum of the Postgres type this

@@ -5,6 +5,14 @@
 pg_cubelet's first release. Entries are relative to pg_pinecone 0.13.0; the ones below this section are
 pg_pinecone's history.
 
+- **A flat index no longer misses updated rows.** A search of a flat index (a table below `small_n_threshold` at
+  its build) read the table and left out every row whose last update was HOT (one that changed no indexed column
+  and found room on the row's page), with no error: at default settings the planner ran it for a `LIMIT` of 20
+  to 200 on 900 rows of 768 dimensions. It now rescores every row its one list holds, as a selective filter's
+  scan does (mode L): still exact at any size. No reindex.
+  - `cubelet.last_scan_mode()` returns `l` for it, no longer `flat`.
+  - After a crash, the index of an unlogged table is an empty flat index that lists what is inserted; it
+    listed nothing until a `REINDEX`.
 - **Scheduled maintenance rebuilds an index once that pays, not by what was written.** The worker counts an
   index's searches since its last build and what each reads in excess of a fresh index's, and rebuilds once
   that search debt has reached a rebuild's own work. An index nobody searches is never rebuilt, nor one that
@@ -175,15 +183,6 @@ pg_pinecone's history.
   At 768-d, ns a row for L2, inner product and cosine: 45 to 20, 44 to 20 and 56 to 29 on an EPYC 9V45 (the
   AVX-512 path); 96 to 52, 96 to 44 and 116 to 73 on an M1. The NEON, AVX-512 and AVX2 (with F16C) distance
   paths convert in the loop that sums; the distances are the same to the bit. No reindex.
-- **A flat `halfvec` index scans faster.** A flat index (a table below `small_n_threshold`) scores every row
-  for a query. It now computes a `halfvec` row's distance from its FP16s where they lie in the heap tuple, as
-  the rescore does, and no longer allocates a copy of each row, a `vector` row's included. At 9,999 rows, ms a
-  query on an M1 (Postgres in Docker, one client): 3.1 to 2.2, 3.2 to 2.1 and 3.4 to 2.4 for L2, inner product
-  and cosine on a 768-d `halfvec`; 2.5 to 2.2 for L2 on a 384-d `vector`. A 768-d `vector`, stored out of
-  line, stays at about 17: its TOAST fetches are most of the scan. The distances are the same to the bit. No
-  reindex. A heap row whose vector has another dimension than the index (the column's declared dimension
-  keeps one out) is now SQLSTATE 22000 naming its ctid, as in a rescore: the flat scan scored it on the
-  components it has.
 - **`small_n_threshold` defaults to 1,000 rows**, down from 10,000. A table of 1,000 rows or more now builds
   lists (at its next `CREATE INDEX` or `REINDEX`) where it built a flat index, which scores every row: its
   answers are calibrated to `target_recall`, no longer exact. `WITH (small_n_threshold = 10000)` keeps the
@@ -198,8 +197,8 @@ pg_pinecone's history.
   (Postgres in Docker, one client, default planner settings, a synthetic mixture): 1.6 to 0.39 at 1,000
   rows, 5.1 to 0.43 at 3,000, 18 to 0.49 at 9,999, 35 to 0.57 at 20,000 and 68 to 0.93 at 40,000. `EXPLAIN`
   shows the scaled cost (about a twentieth of the old one here). A query whose quals leave the seq scan few
-  rows to fetch is scaled less, and not at all when the index rescores as many (a mode-L key); inline
-  vectors and flat indexes are priced as before. No reindex.
+  rows to fetch is scaled less, and not at all when the index rescores as many (a mode-L key, a flat
+  index); inline vectors are priced as before. No reindex.
 - **The worker rebuilds a flat index that outgrew its threshold.** Once inserts have grown a flat index to
   twice its `small_n_threshold` (2,000 rows under the new default) and its table's statistics show the
   threshold's worth of vectors (`pg_class.reltuples` less the vector column's share of NULLs, which
@@ -235,14 +234,14 @@ pg_pinecone's history.
   (M1): k-means training 21.9 s to 7.7 s (L2) and 32.6 s to 5.1 s (cosine).
 - **`CREATE INDEX CONCURRENTLY` and `REINDEX INDEX CONCURRENTLY`** build a pg_cubelet index without blocking
   writes; both were refused before. A flat index (below `small_n_threshold`) now stores a record per row, as a
-  clustered one does, so the build's catch-up step finds the rows it already holds; its scan still reads the
-  heap. A maintenance schedule moves to the index `REINDEX CONCURRENTLY` swaps in, unless the table has
-  another index of the same definition or the new index was scheduled meanwhile; one that fails after its
-  swap leaves the schedule on `<index>_ccold`, and the worker's next round moves it to the new index (and,
-  with `auto_maintain` on, drops `<index>_ccold`). While a `REINDEX CONCURRENTLY` runs in its database, or
-  a session there has `track_activities` off (the worker reads `pg_stat_activity`), the worker purges no
-  schedule of a dropped index: the one the REINDEX is about to move stays. A cancel or a termination while
-  the copy looks up the index it copies ends the REINDEX.
+  clustered one does, so the build's catch-up step finds the rows it already holds. A maintenance schedule
+  moves to the index `REINDEX CONCURRENTLY` swaps in, unless the table has another index of the same
+  definition or the new index was scheduled meanwhile; one that fails after its swap leaves the schedule on
+  `<index>_ccold`, and the worker's next round moves it to the new index (and, with `auto_maintain` on, drops
+  `<index>_ccold`). While a `REINDEX CONCURRENTLY` runs in its database, or a session there has
+  `track_activities` off (the worker reads `pg_stat_activity`), the worker purges no schedule of a dropped
+  index: the one the REINDEX is about to move stays. A cancel or a termination while the copy looks up the
+  index it copies ends the REINDEX.
 - **`cubelet.auto_maintain` is on by default**: the worker now rebuilds an index scheduled with
   `cubelet.schedule_maintenance` once it reaches its threshold, without a separate opt-in; an
   unscheduled index is never rebuilt. To keep scheduled indexes reporting only, `ALTER SYSTEM SET

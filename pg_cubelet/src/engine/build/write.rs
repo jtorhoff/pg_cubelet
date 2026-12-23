@@ -171,6 +171,59 @@ pub(super) fn write_index(
     }
 }
 
+/// The pages, block 0 first, of a flat index without a row: what a
+/// build on an empty table writes, with the options and the seed of
+/// `built`. An unlogged index's reset image (`am::ambuildempty`).
+pub(crate) fn empty_index(built: &MetaPage) -> Vec<Vec<u8>> {
+    let (code_bytes, has_filter) =
+        (built.code_bytes(), built.has_filter());
+    let dim = built.dim as usize;
+    let dir_start = 1 + u32::from(has_filter);
+    let (heads, _) = layout_lists(
+        &[0],
+        code_bytes,
+        has_filter,
+        true,
+        dir_start + pages::dir_page_count(1, dim) as u32,
+    );
+    let meta = MetaPage {
+        format: Format::CURRENT,
+        is_flat: true,
+        n_lists: 1,
+        calib_nprobe: 0,
+        calib_pool: 0,
+        calib_samples: 0,
+        calib_reached: false,
+        calib_recall: 0.0,
+        calib_queries: QueriesSource::Rows,
+        calib_fallback: Fallback::None,
+        target_recall: 0.0,
+        total_vectors: 0,
+        centroid_dir_start: dir_start,
+        inserted_since_build: 0,
+        generation: 0,
+        built_lists: 1,
+        ..*built
+    };
+    let geometry =
+        pages::Geometry::new(Format::CURRENT, code_bytes, has_filter);
+
+    let mut out = vec![metapage::body(&meta)];
+    if has_filter {
+        let none = FilterStats::from_sorted(std::iter::empty(), 0);
+        out.push(none.page_body());
+    }
+    let entry =
+        pages::dir_entry(&vec![0.0; dim], heads[0], chain_id(0));
+    out.push(pages::dir_page_body(INVALID_BLOCK, &[entry]));
+    out.push(
+        ListBody::with_capacity(&geometry, 0)
+            .finish(INVALID_BLOCK, chain_id(0)),
+    );
+
+    out
+}
+
 /// The chain id a build gives list `list` (`pages` module docs):
 /// `1..=n_lists`, so `n_lists` lists leave `n_lists + 1` for the
 /// first split.

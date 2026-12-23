@@ -51,9 +51,16 @@ pub(crate) struct PlannedFilter {
 
 impl PlannedFilter {
     /// Logs the decision at DEBUG1, as the scan runs it.
-    pub(super) fn log(self) {
+    pub(super) fn log(
+        self,
+        meta: &MetaPage,
+    ) {
         let name = self.mode.name();
-        if forced_scan_mode().is_some() {
+        if meta.is_flat {
+            pgrx::debug1!(
+                "pg_cubelet: filtered scan mode={name} (a flat index)"
+            );
+        } else if forced_scan_mode().is_some() {
             pgrx::debug1!(
                 "pg_cubelet: filtered scan mode={name} (forced by \
                  cubelet.force_scan_mode)"
@@ -69,30 +76,32 @@ impl PlannedFilter {
     }
 }
 
-/// The mode of a filtered scan on a filtered, clustered index whose
-/// key is `point` (`None`: no single value, as a generic plan's
-/// `Param`; `scan` module docs): `cubelet.force_scan_mode` if set,
-/// else the estimated fraction against `cubelet.mode_l_threshold`.
+/// The mode of a filtered scan on a filtered index whose key is
+/// `point` (`None`: no single value, as a generic plan's `Param`;
+/// `scan` module docs): L on a flat index, else
+/// `cubelet.force_scan_mode` if set, else the estimated fraction
+/// against `cubelet.mode_l_threshold`.
 pub(crate) fn filtered_mode(
     index: Index,
     meta: &MetaPage,
     point: Option<i64>,
 ) -> PlannedFilter {
     let fraction = estimate_fraction(index, meta, point);
-    let mode = forced_scan_mode().unwrap_or(
-        if fraction <= MODE_L_THRESHOLD.get() {
-            ScanMode::L
-        } else {
-            ScanMode::H
-        },
-    );
+    let mode = if meta.is_flat {
+        ScanMode::L
+    } else if let Some(forced) = forced_scan_mode() {
+        forced
+    } else if fraction <= MODE_L_THRESHOLD.get() {
+        ScanMode::L
+    } else {
+        ScanMode::H
+    };
 
     PlannedFilter { mode, fraction }
 }
 
 /// Estimated qualifying fraction of a filtered scan whose key is
-/// `point` (`None`: no single value), on a filtered, clustered
-/// index.
+/// `point` (`None`: no single value), on a filtered index.
 fn estimate_fraction(
     index: Index,
     meta: &MetaPage,

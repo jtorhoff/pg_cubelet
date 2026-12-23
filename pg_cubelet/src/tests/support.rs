@@ -484,7 +484,7 @@ fn expect_ddl_error(
 }
 
 /// `cubelet.last_scan_mode()` — which scan path the most
-/// recent scan in this backend ran ('none'/'flat'/'h'/'l').
+/// recent scan in this backend ran ('none'/'h'/'l').
 fn last_scan_mode() -> String {
     Spi::get_one::<String>("SELECT cubelet.last_scan_mode()")
         .expect("last_scan_mode query")

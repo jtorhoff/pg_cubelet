@@ -146,6 +146,49 @@ fn insert_a_row_of_another_dimension(table: &str) {
     set_index_ready(&index, true);
 }
 
+/// Points `{table}_idx`'s record of row `from` at row `to`, one it
+/// was not built from.
+fn point_record_at(
+    table: &str,
+    from: i64,
+    to: i64,
+) {
+    let tid = |id: i64| {
+        let ctid = Spi::get_one_with_args::<String>(
+            &format_sql(
+                r#"
+                    SELECT ctid::TEXT
+                    FROM %I
+                    WHERE
+                        id = $1
+                "#,
+                &[&table],
+            ),
+            &[id.into()],
+        )
+        .expect("ctid query")
+        .expect("row exists");
+        let (block, offset) = ctid
+            .trim_matches(|c| c == '(' || c == ')')
+            .split_once(',')
+            .expect("(block,offset)");
+
+        crate::engine::heap::tid_of((
+            block.parse().unwrap(),
+            offset.parse().unwrap(),
+        ))
+    };
+    let open = open_index_oid(am_format_oid(&format!("{table}_idx")));
+    let index = open.index();
+    let meta = crate::engine::metapage::read(index);
+    assert!(crate::engine::vacuum::test_overwrite_tid(
+        index,
+        &meta,
+        tid(from),
+        tid(to)
+    ));
+}
+
 /// A heap row whose vector has another dimension than the index
 /// is 22000, and the hint's ctid selects the row even after a
 /// HOT update moved it off the index entry's TID.
@@ -265,10 +308,10 @@ fn a_heap_row_of_another_dimension_names_the_ctid_of_its_live_version()
     );
 }
 
-/// A flat index's scan reads every heap row itself: one whose
-/// vector has another dimension than the index is 22000 naming
-/// its ctid there too, not scored on the components it has. A
-/// `halfvec`'s FP16s are not read in place either.
+/// A flat index's scan too refuses a row whose vector has another
+/// dimension than the index: 22000 naming its ctid, not scored on
+/// the components it has. A `halfvec`'s FP16s are not read in place
+/// either.
 #[pg_test]
 fn a_flat_scan_refuses_a_heap_row_of_another_dimension() {
     install_am_opclasses();
@@ -305,6 +348,7 @@ fn a_flat_scan_refuses_a_heap_row_of_another_dimension() {
             ],
         );
         insert_a_row_of_another_dimension(&table);
+        point_record_at(&table, 1, 100000);
 
         let error = sql_error(&format_sql(
             r#"
@@ -315,7 +359,6 @@ fn a_flat_scan_refuses_a_heap_row_of_another_dimension() {
             "#,
             &[&table],
         ));
-        assert_eq!(last_scan_mode(), "flat", "{ty}");
         assert_sql_error(
             &error,
             "22000",

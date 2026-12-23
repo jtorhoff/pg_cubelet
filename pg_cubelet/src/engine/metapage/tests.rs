@@ -306,12 +306,6 @@ fn the_defaults_are_the_calibrated_pair_the_reloption_or_the_fallback()
         ..uncalibrated
     };
     assert_eq!(pinned_uncalibrated.default_pool(), 200);
-
-    let flat = MetaPage {
-        n_lists: 0,
-        ..uncalibrated
-    };
-    assert_eq!(flat.default_nprobe(), 0);
 }
 
 #[test]
@@ -627,11 +621,37 @@ fn the_report_is_empty_for_a_flat_index() {
     };
     let flat = MetaPage {
         is_flat: true,
-        n_lists: 0,
+        n_lists: 1,
         ..calibrated
     };
 
     assert_eq!(flat.calibration_report(), empty);
+}
+
+/// Every index has a list, a flat one no more than one.
+#[test]
+fn a_list_count_no_build_writes_is_corrupt() {
+    for (is_flat, n_lists, ok) in [
+        (true, 0, false),
+        (true, 1, true),
+        (true, 2, false),
+        (false, 0, false),
+    ] {
+        let page = MetaPage {
+            is_flat,
+            n_lists,
+            calib_nprobe: 0,
+            calib_pool: 0,
+            calib_samples: 0,
+            calib_reached: false,
+            ..meta(128)
+        };
+        assert_eq!(
+            untrusted_field_problem(&page).is_none(),
+            ok,
+            "flat {is_flat}, {n_lists} lists"
+        );
+    }
 }
 
 /// Each fallback survives the payload beside the widest values of

@@ -357,7 +357,7 @@ class System:
         per-measured-query check) instead of a silently-blended result.
 
         `is_flat` (the metapage's small-N exact bootstrap flag, set by
-        `engine/build/`; `engine/scan` reports it as the "flat" path)
+        `engine/build/`; `engine/scan` runs mode L there, key or not)
         beats every other rule. An unfiltered query against a NON-flat
         index -- filtered-built or not, since a query without this index's
         filter equality qual supplies no scankey at all -- is always mode H.
@@ -377,7 +377,7 @@ class System:
         """
         assert self.kind == "pg_cubelet_native"
         if is_flat:
-            return "flat"
+            return "l"
         if not filtered:
             return "h"
         forced = self.build_params.get("force_scan_mode")
