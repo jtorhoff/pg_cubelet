@@ -41,6 +41,18 @@ pub(crate) fn pgvector_namespace() -> Result<String, String> {
         })
 }
 
+/// The schema pg_cubelet is installed in, which holds its operator
+/// classes; `CREATE EXTENSION`'s own script sees it too. A caller's
+/// `search_path` may lack it.
+pub(crate) fn extension_namespace() -> String {
+    pg::extension_schema("pg_cubelet")
+        .and_then(pg::schema_name)
+        .unwrap_or_else(|| {
+            // internal
+            error!("pg_cubelet: the extension has no schema")
+        })
+}
+
 /// The installed version of extension `name` in this database, `None`
 /// if not installed: the worker skips such databases and detects skew
 /// against the preloaded library.
