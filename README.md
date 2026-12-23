@@ -76,6 +76,85 @@ cargo pgrx install --release                  # builds and installs into that Po
 `CREATE EXTENSION vector; CREATE EXTENSION pg_cubelet;` as above. The vector kernels pick AVX-512,
 AVX2 or NEON at runtime, so no `target-cpu` flag is needed. For running the tests, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## How the index works
+
+`cubelet` is an inverted-file (IVF) index with RaBitQ codes. Vectors are clustered into lists, and each
+list holds a small binary code per row instead of the vector. A search scores the codes in the lists
+nearest the query, then computes exact distances from the table for the best candidates. Numbers in
+brackets refer to the [papers](#papers) below; the [SQL reference](docs/reference.md) has the details and
+the settings.
+
+### What is stored
+
+- **Metapage**: the index's parameters, its random seed and the search defaults its build measured.
+- **Filter statistics**: one page, only if the index has a filter column.
+- **Centroid directory**: each list's centroid and first page.
+- **List pages**: for each row its code, a few correction terms, its location in the table and, if there is
+  one, its filter value. At 768 dimensions that is 116 bytes a row (125 with a filter column), against
+  about 3 KB for the `vector` itself.
+
+### Construction
+
+1. **Cluster.** The build makes about `sqrt(rows)` lists [1] with k-means: 10 Lloyd iterations on up to
+   100,000 sampled rows, then mini-batch steps if the sample is larger [2]. Cosine indexes use spherical
+   k-means [3]. Inner-product indexes cluster by L2, a simpler variant of [4], as the centroid with the
+   largest norm would otherwise attract most rows.
+2. **Encode.** Each row joins the list of its nearest centroid. Its offset from that centroid is randomly
+   rotated and reduced to one sign bit per dimension: its RaBitQ code [5], padded to a multiple of 64
+   bits and to at least 256. The rotation combines random signs, Walsh-Hadamard transforms and
+   permutations [6, 7, 8]; it is regenerated from the seed, not stored.
+3. **Write.** Codes are interleaved in blocks of 16, 32 or 64 rows, so that SIMD instructions score a
+   block at a time [9].
+4. **Calibrate.** The build runs up to 200 sample queries against the new lists and keeps the cheapest
+   number of lists to probe and rows to rescore that reaches the target recall@10 (0.95 by default).
+
+Below 1,000 rows (`small_n_threshold`) there is no clustering or calibration: the index is one flat list,
+and every search of it is exact.
+
+### Search
+
+1. Rank the centroids and pick the lists nearest the query.
+2. Quantize the query to 4 bits per dimension and score every code in those lists with table lookups
+   [5, 9]. The estimated distance is unbiased and comes with an error bound.
+3. Fetch the best candidates from the table and compute their exact distances. By default this stops early,
+   once the error bound shows that the remaining candidates are very unlikely to reach the top results [5].
+
+Each batch of results is sorted by exact distance: a search can miss a row, but never ranks one by its
+estimate. If the query needs more rows, the scan goes on with further batches, and by default the order
+then holds only within each batch.
+
+An equality filter on the index's filter column is applied during the search. If the index estimates that
+at most 1% of the rows match, it finds all of them in the lists and rescores every one, which is exact.
+Otherwise it probes as above and skips the rows that do not match before scoring them.
+
+### Changes over time
+
+- **Insert**: the row is encoded and appended to the list of its nearest centroid. Centroids do not move.
+- **`VACUUM`**: dead rows are removed, and a list more than 1.5 times as long as a fresh build would make it
+  is split in two, by 2-means with k-means++ seeding [10]. This is the split step of SPFresh [11],
+  without its reassignment of rows in neighboring lists.
+- **Rebuild**: the optional background worker rebuilds a scheduled index once the extra work of its searches
+  adds up to the cost of a rebuild, a rent-or-buy rule [12]. It estimates that extra work by comparing the
+  index with a small, freshly clustered sample of the table. It also rebuilds a flat index that the table
+  has outgrown.
+
+### Papers
+
+1. Jégou, Douze, Schmid. *Product Quantization for Nearest Neighbor Search.* TPAMI 2011.
+2. Sculley. *Web-Scale K-Means Clustering.* WWW 2010.
+3. Dhillon, Modha. *Concept Decompositions for Large Sparse Text Data Using Clustering.* Machine Learning 2001.
+4. Auvolat et al. *Clustering is Efficient for Approximate Maximum Inner Product Search.* arXiv:1507.05910, 2015.
+5. Gao, Long. *RaBitQ: Quantizing High-Dimensional Vectors with a Theoretical Error Bound for Approximate
+   Nearest Neighbor Search.* SIGMOD 2024.
+6. Ailon, Chazelle. *Approximate Nearest Neighbors and the Fast Johnson-Lindenstrauss Transform.* STOC 2006.
+7. Yu et al. *Orthogonal Random Features.* NeurIPS 2016.
+8. Le, Sarlós, Smola. *Fastfood: Computing Hilbert Space Expansions in Loglinear Time.* ICML 2013.
+9. André, Kermarrec, Le Scouarnec. *Cache Locality Is Not Enough: High-Performance Nearest Neighbor Search
+   with Product Quantization Fast Scan.* VLDB 2015.
+10. Arthur, Vassilvitskii. *k-means++: The Advantages of Careful Seeding.* SODA 2007.
+11. Xu et al. *SPFresh: Incremental In-Place Update for Billion-Scale Vector Search.* SOSP 2023.
+12. Karlin, Manasse, Rudolph, Sleator. *Competitive Snoopy Caching.* Algorithmica 1988.
+
 ## Documentation
 
 - [SQL reference](docs/reference.md): every function, setting, and error message
