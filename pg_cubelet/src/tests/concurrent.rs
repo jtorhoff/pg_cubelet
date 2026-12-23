@@ -228,14 +228,44 @@ fn build_under_writes(
     result.unwrap_or_else(|e| panic!("{build}: {e}"));
 }
 
-/// After VACUUM, `index` lists each live row of `table` exactly
-/// once, and no other TID.
+/// VACUUMs `table` until no dead row is left in it. One VACUUM keeps
+/// those that a snapshot in this database may see: an autovacuum's
+/// ANALYZE of any table takes one, as old as the oldest transaction
+/// in the cluster, another test's too. INDEX_CLEANUP, as a VACUUM
+/// that finds few dead rows leaves them in the index.
+fn vacuum_all_dead(
+    conninfo: &str,
+    table: &str,
+) {
+    for _ in 0..600 {
+        dblink_exec(
+            conninfo,
+            &format_sql("VACUUM (INDEX_CLEANUP ON) %I", &[&table]),
+        );
+        let dead = dblink_i64(
+            conninfo,
+            &format_sql(
+                "SELECT pg_stat_get_dead_tuples(%L::REGCLASS)",
+                &[&table],
+            ),
+        );
+        if dead == 0 {
+            return;
+        }
+        Spi::run("SELECT pg_sleep(0.1)").expect("sleep");
+    }
+    panic!("{table}: VACUUM keeps finding dead rows it must leave");
+}
+
+/// Once its dead rows are gone, `index` lists each live row of
+/// `table` exactly once, and no other TID. One that a VACUUM left
+/// listed stays so: the next looks only for the rows it finds dead.
 fn assert_lists_every_row(
     conninfo: &str,
     table: &str,
     index: &str,
 ) {
-    dblink_exec(conninfo, &format_sql("VACUUM %I", &[&table]));
+    vacuum_all_dead(conninfo, table);
     assert_eq!(
         dblink_i64(
             conninfo,

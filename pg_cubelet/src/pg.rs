@@ -48,6 +48,12 @@ pub(crate) fn my_pid() -> i32 {
     unsafe { pg_sys::MyProcPid }
 }
 
+/// `max_worker_processes`: the server's background worker slots.
+pub(crate) fn max_worker_processes() -> i32 {
+    // SAFETY: reads a setting, fixed while the server runs.
+    unsafe { pg_sys::max_worker_processes }
+}
+
 /// Ends the latch wait of backend `pid`, if there is one. A pid
 /// that another backend took over wakes that one for nothing.
 pub(crate) fn set_latch(pid: i32) {
