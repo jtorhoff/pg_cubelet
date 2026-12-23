@@ -51,7 +51,7 @@
 //! REINDEX, in a function, where CONCURRENTLY cannot run, so it
 //! blocks writes. Then it drops the dead copies of scheduled
 //! indexes a failed or cut-short `REINDEX CONCURRENTLY` left
-//! ([`drop_dead_copies`]).
+//! ([`drop_copies`]).
 //!
 //! ## Trigger
 //! A clustered index is due once its searches have read as much in
@@ -85,7 +85,7 @@ mod table;
 pub(crate) use self::{
     api::{maintenance_status, schedule_maintenance},
     carry::{note_concurrent_copy, take_concurrent_copies},
-    concurrent::{drop_dead_copies, rebuild_all},
+    concurrent::{all_dead, drop_copies, rebuild_all},
     debt::settle_debt,
     inspect::{
         index_calibration, index_drift, index_format, index_overread,

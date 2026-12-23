@@ -173,6 +173,54 @@ psql_pg -c "DROP TABLE smoke_spawned, smoke_woken"
 psql_pg -c "ALTER SYSTEM RESET cubelet.worker_naptime_ms"
 psql_pg -c "SELECT pg_reload_conf()" >/dev/null
 
+# A terminated launcher comes back and serves a database. Its worker does not keep that from being dropped, and
+# a DROP EXTENSION ends it without an ERROR. Only here does the launcher spawn workers: the pg_tests turn
+# them off.
+psql_drop() {
+    docker exec -e PGPASSWORD=smoke -e PGOPTIONS='-c client_min_messages=error' "$cid" \
+        psql -X -q -h 127.0.0.1 -U postgres -d smoke_drop -v ON_ERROR_STOP=1 "$@"
+}
+# <query> <value> <what>: waits for the query to return the value.
+await() {
+    for _ in $(seq 1 60); do
+        [ "$(scalar "$1")" = "$2" ] && return 0
+        sleep 1
+    done
+    fail "$3"
+}
+launcher_pid="SELECT coalesce(max(pid), 0) FROM pg_stat_activity WHERE backend_type = 'pg_cubelet launcher'"
+launcher_ok="SELECT detail = 'launcher running' FROM cubelet.doctor() WHERE check_name = 'worker'"
+in_drop="FROM pg_stat_activity WHERE datname = 'smoke_drop' AND backend_type LIKE 'pg_cubelet worker%'"
+napping_in_drop="SELECT count(*) $in_drop AND wait_event = 'Extension'"
+psql_pg -c "CREATE DATABASE smoke_drop ALLOW_CONNECTIONS false"
+old_launcher="$(scalar "$launcher_pid")"
+[ "$old_launcher" != 0 ] || fail "no launcher to terminate"
+await "$launcher_ok" t "doctor() does not see the launcher"
+psql_pg -c "SELECT pg_terminate_backend($old_launcher)" >/dev/null
+await "SELECT ($launcher_pid) NOT IN (0, $old_launcher)" t "the terminated launcher did not come back"
+await "$launcher_ok" t "doctor() does not see the launcher that came back"
+# Off, so that no worker comes before the extension; doctor() sees that the launcher does nothing.
+psql_pg -c "ALTER SYSTEM SET cubelet.worker_enabled = off"
+psql_pg -c "SELECT pg_reload_conf()" >/dev/null
+await "$launcher_ok" f "doctor() still sees a launcher that is off"
+psql_pg -c "ALTER DATABASE smoke_drop ALLOW_CONNECTIONS true"
+psql_drop -c "CREATE EXTENSION vector" -c "CREATE EXTENSION pg_cubelet"
+psql_pg -c "ALTER SYSTEM RESET cubelet.worker_enabled"
+psql_pg -c "SELECT pg_reload_conf()" >/dev/null
+await "$napping_in_drop" 1 "no worker serves smoke_drop"
+psql_drop -c "DROP EXTENSION pg_cubelet"
+await "SELECT count(*) $in_drop" 0 "the worker outlived its extension"
+server_log="$(docker logs "$cid" 2>&1)"
+grep -q "pg_cubelet worker: the extension was dropped" <<<"$server_log" \
+    || fail "the worker did not see that its extension was dropped"
+if grep "ERROR:.*cubelet.*does not exist" <<<"$server_log" >&2; then
+    fail "the worker looked for the dropped extension"
+fi
+psql_drop -c "CREATE EXTENSION pg_cubelet"
+await "$napping_in_drop" 1 "no worker serves smoke_drop again"
+psql_pg -c "DROP DATABASE smoke_drop" || fail "the worker kept smoke_drop from being dropped"
+echo "PASS: a terminated launcher comes back; its workers let their database and extension be dropped" >&2
+
 psql_pg -c "DROP TABLE smoke_am"
 psql_pg -c "DROP EXTENSION pg_cubelet"
 [ "$(scalar "SELECT count(*) FROM pg_extension WHERE extname = 'pg_cubelet'")" = "0" ] \

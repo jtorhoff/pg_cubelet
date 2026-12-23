@@ -40,12 +40,14 @@ Checklist, in order:
    ```sql
    SELECT EXISTS (
        SELECT 1 FROM pg_catalog.pg_locks
-       WHERE locktype = 'advisory' AND granted AND objsubid = 2
-         AND classid = 1128418371 AND objid = 0  -- 0x43424C43, "CBLC"
+       WHERE locktype = 'advisory' AND granted AND objsubid = 3
+         AND database = 0 AND classid = 1128418371  -- 0x43424C43, "CBLC"
    ) AS launcher_alive;
    ```
    `false` despite preload + `worker_enabled = on` → check the server log for why the launcher BGW
-   itself isn't up (crash-looping, `max_worker_processes` exhausted by other extensions, etc.).
+   itself isn't up (crash-looping, `max_worker_processes` exhausted by other extensions, etc.). Postgres
+   starts a launcher that exited again after 5 s, after a `pg_terminate_backend` too. It connects to no
+   database, so none has to exist for it.
 4. **Library and extension out of step?** A preloaded `.so` never swaps itself out from under an
    already-started postmaster, and a restart does not update the extension: the worker idles until the two
    versions match, see [After `ALTER EXTENSION pg_cubelet UPDATE`](#after-alter-extension-pg_cubelet-update).
@@ -55,6 +57,10 @@ Don't check the *per-database worker's* own lock as a liveness signal — it idl
 quiet rounds by design and is respawned by the launcher on demand (up to
 `cubelet.worker_naptime_ms × 10` later if it just exited; at once for an insert that outgrew a flat
 index). The launcher lock above is the authoritative check; `cubelet.doctor()` uses it.
+
+A worker does not keep its database from being dropped, renamed, moved to another tablespace or used as a
+template: Postgres ends it for these, as it does autovacuum. A rebuild it was running is lost and starts over in
+a later round.
 
 ## After `ALTER EXTENSION pg_cubelet UPDATE`
 

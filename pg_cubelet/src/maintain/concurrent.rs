@@ -8,7 +8,7 @@
 //!
 //! A failed rebuild leaves its copy behind, invalid but still
 //! written to: [`rebuild_all`] drops it, or every retry would add
-//! one. [`drop_dead_copies`] drops any other dead copy of a
+//! one. [`drop_copies`] drops any other dead copy of a
 //! scheduled index (a shutdown's, a client's) after each round's
 //! rebuilds.
 
@@ -109,16 +109,16 @@ const DROP_LOCK_WAIT_MS: i32 = 5_000;
 /// copy, delaying every other table's rebuilds.
 const DROP_FAILURES_PER_ROUND: u32 = 3;
 
-/// Drops the dead copies of the scheduled indexes
-/// ([`dead_copies`]), each waiting at most
+/// Every scheduled index's [`dead_copies`], for [`drop_copies`].
+pub(crate) fn all_dead() -> Vec<DeadCopy> {
+    dead_copies(None)
+}
+
+/// Drops the copies `dead`, each waiting at most
 /// [`DROP_LOCK_WAIT_MS`] for a lock. A failed drop is a WARNING,
 /// retried next round, and skips its table's other copies. Call it
 /// outside a transaction.
-pub(crate) fn drop_dead_copies() {
-    let dead = BackgroundWorker::transaction(|| {
-        unless_held(None, || dead_copies(None))
-    })
-    .unwrap_or_default();
+pub(crate) fn drop_copies(dead: Vec<DeadCopy>) {
     if dead.is_empty() {
         return;
     }

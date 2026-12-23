@@ -72,7 +72,20 @@ pg_pinecone's history.
   before it ran is left out. Each failed attempt is a line in the server log.
 - **No role can keep the maintenance worker from a database.** The lock that lets one worker in was an advisory
   lock, which any role may take, from any database: it stopped the maintenance of every index there. It is now
-  one that SQL cannot take.
+  one that SQL cannot take. So is the launcher's, which made `cubelet.doctor()` report a stopped launcher as
+  running if any role held it.
+- **The maintenance worker does not block `DROP DATABASE`.** Nor `ALTER DATABASE ... RENAME` or `SET TABLESPACE`,
+  nor `CREATE DATABASE ... TEMPLATE`: Postgres ends the worker for them. They failed while one was up, about 60 s
+  of every 80 s.
+- **The launcher needs no `postgres` database.** It connects to none and runs no SQL, which that database's owner
+  could redirect. Without `postgres`, or with connections to it off, it failed to start every 5 s and no
+  database got maintenance.
+- **A terminated launcher is started again.** `pg_terminate_backend` ended all maintenance until the next restart
+  of Postgres, with nothing in the server log.
+- **`DROP EXTENSION` ends the worker without an ERROR** in the server log: it no longer looks for the dropped
+  tables, and a drop waits for the check under way.
+- **The launcher frees the handles of the workers it spawned**, about 30 bytes each that it kept for as long as
+  the server ran.
 - **The maintenance worker runs in a database that is not UTF-8.** An index name or an error message that is not
   ASCII ended it in every round, the rest of which was left undone.
 - **Hints that show a query of your table say to run it as the table's owner**, not as a superuser: a view put
@@ -185,8 +198,6 @@ pg_pinecone's history.
   termination still ends the call. An index whose read raises (a failed checksum, an I/O error, low
   memory) is a `fail` there that names it and the error, the other indexes still checked, and another
   session's temporary index is passed over; either used to fail the call.
-- **The launcher pins its `search_path`** to `pg_catalog, pg_temp`, as the per-database workers do, so the
-  owner of the `postgres` database cannot redirect its queries.
 - **PGXN recommends pgvector 1.0.0** (was 0.8.7), and `scripts/install-pgvector.sh` builds that tag. No
   catalog change.
 - **A clustered build of 500 rows or more, fewer than 500 of them live, says it did not calibrate**, in a
