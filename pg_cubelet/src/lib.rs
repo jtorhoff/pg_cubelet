@@ -65,9 +65,9 @@ mod cubelet {
     }
 
     /// Which scan path the most recent pg_cubelet index scan in this
-    /// backend ran: `'flat'` (exact bootstrap), `'h'` (IVF probe +
-    /// rescore, unfiltered or filtered mode H), `'l'` (filtered mode
-    /// L, filter-first exact) or `'none'` (no scan yet).
+    /// backend ran: `'h'` (IVF probe + rescore, unfiltered or
+    /// filtered mode H), `'l'` (exact: filtered mode L, filter first,
+    /// or a flat index) or `'none'` (no scan yet).
     /// Backend-local; the filtered decision is also logged at
     /// `DEBUG1` with its selectivity estimate.
     #[pg_extern]

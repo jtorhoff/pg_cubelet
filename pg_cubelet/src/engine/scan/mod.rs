@@ -1,5 +1,5 @@
-//! `amgettuple`: the IVF probe scan, the small-N exact bootstrap and
-//! the two-mode filtered scan. Each path computes its whole batch on
+//! `amgettuple`: the IVF probe scan and the two-mode filtered scan.
+//! Each path computes its whole batch on
 //! the first call and streams a sorted `Vec`; under
 //! `cubelet.iterative_scan` a mode-H scan computes further batches on
 //! demand ("Iterative scan").
@@ -66,8 +66,8 @@
 //! per-list distance bounds, a format change).
 //! `cubelet.max_scan_tuples` caps rescored rows after the first
 //! batch; hitting it, or running out, ends the scan quietly
-//! (`cubelet.last_scan_stats()` says which). Mode L and the flat path
-//! return every qualifying row and ignore this.
+//! (`cubelet.last_scan_stats()` says which). Mode L returns every
+//! qualifying row and ignores this.
 //!
 //! ## Filtered scans
 //!
@@ -90,6 +90,13 @@
 //! `cubelet.last_scan_mode()`.
 //!
 //! Scans without a filter key never read the filter arrays.
+//!
+//! ## Flat indexes
+//!
+//! Every scan of a flat index (one list at a zero centroid, `build`'s
+//! module docs) is mode L's, key or not: exact at any size. Codes
+//! against no centroid of the data's rank nothing where the data is
+//! far from the origin (recall@10 0.08 at 8,000 rows).
 
 mod directory;
 mod exact;
@@ -118,7 +125,7 @@ use crate::engine::{
     metapage::{self, MetaPage},
 };
 
-use self::exact::{exact_scan_all, mode_l_scan};
+use self::exact::mode_l_scan;
 use self::filter::{FilterState, extract_filter};
 use self::ivf::{More, ivf_first_batch};
 use self::last_scan::{
@@ -312,9 +319,8 @@ pub(crate) fn amgettuple(
             // A NULL query vector matches nothing.
             None => Vec::new(),
             Some(query) => {
-                // Every scan path uses the distance kernel (flat and
-                // mode L through `heap`'s `exact_key`s), not only
-                // IVF's.
+                // Every scan path uses the distance kernel (mode L
+                // through `heap`'s `exact_key`), not only IVF's.
                 cpu_paths::report_rejected_paths();
                 let (index, heap) = (scan.index, scan.heap);
                 let meta = metapage::read(index);
@@ -345,16 +351,16 @@ pub(crate) fn amgettuple(
                     FilterState::Match(p) if p.recheck
                 );
 
-                match (&filter, meta.is_flat) {
-                    (_, true) => {
-                        record_scan_mode(ScanPath::Flat);
-                        let rows = exact_scan_all(
-                            heap, &meta, &query, &filter,
+                match &filter {
+                    FilterState::None if meta.is_flat => {
+                        record_scan_mode(ScanPath::L);
+                        let rows = mode_l_scan(
+                            index, heap, &meta, &query, None,
                         );
                         record_scan_batch(rows.len() as u64);
                         rows
                     }
-                    (FilterState::None, false) => {
+                    FilterState::None => {
                         record_scan_mode(ScanPath::H);
                         let (rows, more) = ivf_first_batch(
                             index, heap, &meta, query, None,
@@ -362,24 +368,28 @@ pub(crate) fn amgettuple(
                         state.more = more;
                         rows
                     }
-                    (FilterState::MatchNothing, false) => {
+                    FilterState::MatchNothing => {
                         // Nothing can match; recorded as L, the exact
                         // mode.
                         record_scan_mode(ScanPath::L);
                         Vec::new()
                     }
-                    (FilterState::Match(pred), false) => {
+                    FilterState::Match(pred) => {
                         let planned = plan::filtered_mode(
                             index,
                             &meta,
                             pred.point(),
                         );
-                        planned.log();
+                        planned.log(&meta);
                         match planned.mode {
                             ScanMode::L => {
                                 record_scan_mode(ScanPath::L);
                                 let rows = mode_l_scan(
-                                    index, heap, &meta, &query, pred,
+                                    index,
+                                    heap,
+                                    &meta,
+                                    &query,
+                                    Some(pred),
                                 );
                                 record_scan_batch(rows.len() as u64);
                                 rows

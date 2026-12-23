@@ -11,8 +11,6 @@ use crate::engine::blockscan::ScanCounters;
 /// The path a scan ran.
 #[derive(Clone, Copy)]
 pub(super) enum ScanPath {
-    /// A flat index's exact heap scan.
-    Flat,
     /// The IVF probe.
     H,
     /// The filter-first exact scan.
@@ -77,7 +75,6 @@ pub(super) fn record_scan_mode(path: ScanPath) {
 pub(crate) fn last_scan_mode_name() -> &'static str {
     match PATH.with(Cell::get) {
         None => "none",
-        Some(ScanPath::Flat) => "flat",
         Some(ScanPath::H) => "h",
         Some(ScanPath::L) => "l",
     }

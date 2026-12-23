@@ -737,9 +737,8 @@ fn am_filtered_null_filter_values() {
     );
 }
 
-/// The small-N flat bootstrap with a filter column: exact by
-/// construction (it reads the filter column straight off live
-/// heap tuples), reported as mode 'flat'.
+/// A flat index with a filter column is exact: its list keeps the
+/// filter values, and every match is rescored.
 #[pg_test]
 fn am_filtered_flat_bootstrap_is_exact() {
     install_am_opclasses();
@@ -789,7 +788,7 @@ fn am_filtered_flat_bootstrap_is_exact() {
             exact, approx,
             "tenant {t}: flat filtered scan must be exact"
         );
-        assert_eq!(last_scan_mode(), "flat");
+        assert_eq!(last_scan_mode(), "l");
     }
 }
 

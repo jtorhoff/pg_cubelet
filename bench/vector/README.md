@@ -344,7 +344,7 @@ denominators for the filtered-search claims).
     misconfiguration.
   - Per-measured-query `cubelet.last_scan_mode()` (`workloads._pool_worker_run`):
     every recall-pass query for a `pg_cubelet_native` system asserts the reported
-    mode (`'flat'`/`'h'`/`'l'`) against `System.pg_cubelet_native_expected_mode`'s
+    mode (`'h'`/`'l'`) against `System.pg_cubelet_native_expected_mode`'s
     prediction (small-N bootstrap vs. filtered-vs-not vs. the
     estimate-vs-`mode_l_threshold` rule, using the harness's own already-
     measured realized selectivity) -- not just recorded, asserted, so a

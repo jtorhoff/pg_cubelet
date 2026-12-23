@@ -37,16 +37,14 @@ pub(super) struct MetaPageRaw {
     pub(super) calib_nprobe: u32,
     pub(super) total_vectors: u32,
     pub(super) seed: u64,
-    /// First block of the centroid directory page chain, or
-    /// [`INVALID_BLOCK`](super::INVALID_BLOCK) when `n_lists` is 0
-    /// (an unlogged index's reset image, `am::ambuildempty`).
+    /// First block of the centroid directory page chain.
     pub(super) centroid_dir_start: u32,
     /// The filter column's HEAP attribute number (index key column
     /// 2), 0 without one.
     pub(super) filter_heap_attnum: i32,
     /// Block of the filter-stats page ([`crate::engine::stats`]), or
     /// [`INVALID_BLOCK`](super::INVALID_BLOCK) without one
-    /// (unfiltered, or an unlogged index's reset image).
+    /// (unfiltered).
     pub(super) stats_start: u32,
     /// Rows appended by `aminsert` since the build, the drift
     /// counter, which also paces the maintenance worker's reads of

@@ -65,11 +65,9 @@ fn am_costestimate_planner_picks_clustered_index_at_enable_seqscan_on()
     );
 }
 
-/// The other half of the same contract: a tiny (flat/small-N
-/// bootstrap) table keeps seqscanning at `enable_seqscan = on` —
-/// the flat scan duplicates the seqscan's own work with no
-/// early-exit advantage, so the correct plan is the seqscan, and
-/// `engine::cost` prices the flat path above it by construction.
+/// The other half of the same contract: a tiny (flat) table keeps
+/// seqscanning at `enable_seqscan = on`. The index rescores every
+/// row, a random fetch each, for what the seqscan reads in order.
 #[pg_test]
 fn am_costestimate_seqscan_still_wins_on_a_tiny_flat_table() {
     install_am_opclasses();

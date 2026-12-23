@@ -31,7 +31,7 @@ every GUC and function, the error-message table, and known limits.
 
 A native index stores each vector as a RaBitQ code (Gao and Long, SIGMOD 2024; implemented clean-room from the paper): one bit per dimension of the column padded up to a multiple of 64 and to at least 256 (`D`: 768 bits, 96 bytes, at 768 dimensions; 256 bits, 32 bytes, at 24 or 128), taken from the vector's offset to the centroid of its list after a seeded random rotation. A record is the code, three floats (`rnorm`, `dot`, `rc`: 12 bytes), the code's popcount (`pb`, 2 bytes) and the heap TID: 116 bytes at 768 dimensions, 125 with a filter column; 52 and 61 bytes up to 256 dimensions. The pages are on-disk format 3, page layout 4 (see [Index format version](#index-format-version)).
 
-A `halfvec` column (pgvector 0.7.0 on) takes `halfvec_cosine_ops`, `halfvec_l2_ops` or `halfvec_ip_ops`. Every FP16 (an IEEE 754 binary16, a `halfvec` component) is an `f32` exactly, so the index of a `halfvec` column is the index of a `vector` column holding the same values: same codes, same calibration, same answers. A build counts a `halfvec` table's pages twice when it decides whether to hold the rows ([build memory](#native-engine-probe-count-pool-and-storage-plain)). The rescore and a flat index's scan compute the exact distance in `f32` from those FP16s, as for `vector`; pgvector's own `halfvec` and `vector` operators can differ from it, and from each other, in the last bits, so a near-tie can rank the other way.
+A `halfvec` column (pgvector 0.7.0 on) takes `halfvec_cosine_ops`, `halfvec_l2_ops` or `halfvec_ip_ops`. Every FP16 (an IEEE 754 binary16, a `halfvec` component) is an `f32` exactly, so the index of a `halfvec` column is the index of a `vector` column holding the same values: same codes, same calibration, same answers. A build counts a `halfvec` table's pages twice when it decides whether to hold the rows ([build memory](#native-engine-probe-count-pool-and-storage-plain)). The rescore computes the exact distance in `f32` from those FP16s, as for `vector`; pgvector's own `halfvec` and `vector` operators can differ from it, and from each other, in the last bits, so a near-tie can rank the other way.
 
 A scan rotates the query once, quantises it to 4 bits per coordinate once per probed list, and scores the records of a list a block at a time with table lookups over their codes (AVX-512, AVX2 or NEON, else scalar, chosen when the backend first scans; [blocked scan](#native-engine-blocked-scan-and-error-bound-early-stop)). The estimate is unbiased and comes with an error bound: the scan keeps the best `pool` records by estimated distance ([calibrated](#native-engine-calibrated-defaults) per index) and rescores them exactly (in the first batch of `auto`, best estimate first, stopping once the bound shows the rest cannot enter the top rows).
 
@@ -53,7 +53,7 @@ The first batch of an `auto` scan returns the rows it rescored, sorted by exact 
 
 An explicit `off`, `relaxed_order` or `strict_order` scan never stops early, and neither does what `auto` goes on with: a batch that left candidates out would hand them over in a later batch, after rows that are farther (and `strict_order` would drop them), so every batch is rescored whole, as before. Only the first batch of `auto` stops early: it is `off`'s batch with the early stop, and the continuation takes up the rest. `strict_order` and the `max_scan_tuples` cap work on the rows rescored, as before.
 
-`cubelet.last_scan_stats()` reports the scan phase of the last scan in the session: `scanned` (records scored: live, and passing a pushed key), `admitted` (those that entered the candidate buffer), `blocks_skipped` (blocks that gave it none), next to `rescored` (heap fetches). The three are zero for a flat or mode-L scan.
+`cubelet.last_scan_stats()` reports the scan phase of the last scan in the session: `scanned` (records scored: live, and passing a pushed key), `admitted` (those that entered the candidate buffer), `blocks_skipped` (blocks that gave it none), next to `rescored` (heap fetches). The three are zero for a mode-L scan and a flat index's.
 
 ### Native engine: calibrated defaults
 
@@ -194,7 +194,7 @@ partitions, a merge join, `DISTINCT ON`, window frames and `OFFSET` all take it 
 later batch's out-of-order rows come out out of order (and `OFFSET` skips the first rows of the
 batch-wise stream, not the nearest). Re-sort first (the CTE above) or use `strict_order`.
 
-Mode-L and flat scans already return every qualifying row and ignore the setting. `cubelet.last_scan_stats()`
+Mode-L scans, a flat index's among them, already return every qualifying row and ignore the setting. `cubelet.last_scan_stats()`
 returns `(batches, rescored, capped, deepened, lists_probed, scanned, admitted, blocks_skipped)` for the session's last scan:
 `capped` means the cap, not the lists, ended it; `deepened` counts the batches that
 rescored more candidates of lists already probed; `lists_probed` the lists read (twice for the
@@ -289,7 +289,7 @@ All live in schema `cubelet`.
 | `maintenance_status()` | One row per scheduled index (scheduled with `schedule_maintenance`, or by the worker for a flat index that outgrew its threshold): the threshold, a fresh drift read, the search `debt` (in rebuilds, `NULL` before the first round) and `overread` (`NULL` before a reading), both as of the worker's last round and `NULL` for a flat index and, after a rebuild or `REINDEX`, until the next round (`overread` here is `index_overread`'s reading less the one after the build, averaged over the tests: about 0 for a fresh index; below 0.05, or 0.10 where the tests ran on table rows, it adds no debt), `queue_parked`, `last_error`, `last_maintained_at` |
 | `index_format(idx)` | `(format_version, readable)` of any `pg_cubelet` index, without raising on one this build does not read; see [Index format version](#index-format-version) |
 | `index_calibration(idx)` | The probe count and pool a scan uses, what the build measured and what its sample was made of, and whether too few live rows left it uncalibrated (`calib_fallback`); `NULL`s and zero counts for a flat or old index. Needs `SELECT` on the table; see [Calibrated defaults](#native-engine-calibrated-defaults) |
-| `last_scan_mode()` / `last_scan_stats()` | This session's last scan: its path (`flat`, `h`, `l`) and its batch and scan counters; see [Iterative scan](#iterative-scan) |
+| `last_scan_mode()` / `last_scan_stats()` | This session's last scan: its path (`h`; `l`, exact: a selective filter's or a flat index's) and its batch and scan counters; see [Iterative scan](#iterative-scan) |
 | `doctor()` | One row per install check; see [below](#cubeletdoctor) |
 | `worker_version()` | `(compiled, installed, idle)` of the background worker's version guard; any role, see [Limits](#limits) |
 
@@ -413,9 +413,7 @@ Every error carries a SQLSTATE and, where there is a next step, a HINT line with
   Rows written during the build are assigned to the centroids the build trained, as later inserts
   are; the drift counter (`cubelet.index_drift`) counts them. A `REINDEX CONCURRENTLY` gives the index
   a new oid; its maintenance schedule moves with it, unless the table has another pg_cubelet index of
-  the same definition ([runbook](runbook.md#index-maintenance)). To list every row for that, a flat index (below
-  `small_n_threshold`) stores a record per row, as a clustered one does (116 bytes at 768
-  dimensions), though its scan still reads the heap.
+  the same definition ([runbook](runbook.md#index-maintenance)).
 - **A native-engine index caps vector dimension at whatever fits one centroid directory entry per
   page** (page-format-derived, similar order of magnitude to pgvector's own `ivfflat` cap) —
   enforced with a clear error at `CREATE INDEX`/`REINDEX` time, regardless of table size.

@@ -383,10 +383,10 @@ fn a_halfvec_rescore_reads_a_dimension_with_a_tail() {
     }
 }
 
-/// A flat index's exact scan reads a halfvec row's FP16s where
-/// they lie, as the rescore does: at a dimension that leaves every
-/// kernel a tail, a flat halfvec index answers as a flat vector
-/// index on the same values, filtered or not, for each metric,
+/// The rescore reads a halfvec row's FP16s where they lie: at a
+/// dimension that leaves every kernel a tail, a flat halfvec index,
+/// which rescores every row, answers as a flat vector index on the
+/// same values, filtered or not, for each metric,
 /// and as pgvector's seqscan. The copy gives the same answers, so
 /// the rows read in place are counted: every row a query's filter
 /// passes.
@@ -434,7 +434,7 @@ fn a_flat_halfvec_scan_reads_a_dimension_with_a_tail() {
                     })
                     .collect()
             });
-            assert_eq!(last_scan_mode(), "flat");
+            assert_eq!(last_scan_mode(), "l");
             assert!(
                 tenant.iter().all(|ids| {
                     ids.len() == 10

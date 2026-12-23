@@ -167,8 +167,8 @@ fn am_insert_null_vector_skipped() {
     assert_eq!(top1, vec![1], "scans unaffected by the NULL insert");
 }
 
-/// Flat-mode insert: a flat index's scan reads the heap, so
-/// inserted rows appear in flat scans; the counter advances, and a
+/// Inserts into a flat index join its one list, whose scans rescore
+/// every row; the counter advances, and a
 /// REINDEX past the threshold builds clustered with the counter
 /// reset. (The WARNING's arithmetic is unit-tested in
 /// `engine::insert`: warnings can't be captured here.)
@@ -218,7 +218,7 @@ fn am_insert_flat_mode_and_reindex_transition() {
 
     // Insert rows 101..500 — grows past the threshold (and past
     // 2x = 400, where the WARNING fires); scans stay
-    // exact throughout (the flat path reads the heap).
+    // exact throughout.
     insert_literal_rows(
         table,
         101,
@@ -234,7 +234,7 @@ fn am_insert_flat_mode_and_reindex_transition() {
         let exact = nearest_ids(table, &vectors[probe], 10, true);
         let approx = nearest_ids(table, &vectors[probe], 10, false);
         assert_eq!(exact, approx, "flat scans are exact at any size");
-        assert_eq!(last_scan_mode(), "flat");
+        assert_eq!(scan_stats().rescored, 500);
     }
 
     // The documented transition: REINDEX converts to IVF (500 >=
@@ -257,6 +257,115 @@ fn am_insert_flat_mode_and_reindex_transition() {
     let top1 = nearest_ids(table, &vectors[499], 1, false);
     assert_eq!(top1, vec![500], "post-REINDEX scans serve every row");
     assert_eq!(last_scan_mode(), "h");
+}
+
+/// A flat index returns rows a HOT update moved: the index lists the
+/// chain's root and a scan finds the live version from there. (It
+/// once read the table itself and returned the version's own TID,
+/// which the executor skips.)
+#[pg_test]
+fn a_flat_index_returns_rows_after_a_hot_update() {
+    install_am_opclasses();
+    run_sql(
+        r#"
+            CREATE TABLE flat_hot (
+                id BIGINT PRIMARY KEY,
+                embedding VECTOR(3),
+                tenant INTEGER,
+                note TEXT
+            ) WITH (fillfactor = 50);
+
+            INSERT INTO flat_hot
+            SELECT
+                g,
+                ARRAY[g, g, g]::VECTOR,
+                g % 5,
+                'a'
+            FROM GENERATE_SERIES(1, 50) AS g;
+
+            CREATE INDEX flat_hot_idx ON flat_hot
+                USING cubelet (embedding vector_l2_ops, tenant);
+        "#,
+    );
+    assert!(index_meta("flat_hot_idx").is_flat);
+    let listed = listed_tids("flat_hot_idx");
+    run_sql(
+        r#"
+            UPDATE flat_hot
+            SET
+                note = 'b'
+            WHERE
+                id % 2 = 0
+        "#,
+    );
+    assert_eq!(
+        listed_tids("flat_hot_idx"),
+        listed,
+        "fixture: every update must be HOT"
+    );
+
+    let query = [20.0; 3];
+    for (where_sql, rows) in [("TRUE", 50), ("tenant = 0", 10)] {
+        let exact = filtered_nearest_ids(
+            "flat_hot", where_sql, &query, 100, true,
+        );
+        let found = filtered_nearest_ids(
+            "flat_hot", where_sql, &query, 100, false,
+        );
+        assert_eq!(found.len(), rows, "{where_sql}");
+        assert_eq!(found[0], 20, "{where_sql}");
+        assert_eq!(
+            found.iter().collect::<std::collections::BTreeSet<_>>(),
+            exact.iter().collect::<std::collections::BTreeSet<_>>(),
+            "{where_sql}"
+        );
+    }
+}
+
+/// A flat index grown past the rescore pool stays exact, also where
+/// its codes, taken against a zero centroid, tell nothing: rows far
+/// from the origin. `cubelet.force_scan_mode = 'h'` does not send a
+/// key there either.
+#[pg_test]
+fn a_flat_index_is_exact_past_the_pool_and_far_from_the_origin() {
+    install_am_opclasses();
+    run_sql(
+        r#"
+            CREATE TABLE flat_far (
+                id BIGINT PRIMARY KEY,
+                embedding VECTOR(32),
+                tenant INTEGER
+            );
+
+            CREATE INDEX flat_far_idx ON flat_far
+                USING cubelet (embedding vector_l2_ops, tenant);
+        "#,
+    );
+    let vectors: Vec<Vec<f32>> =
+        deterministic_clustered_vectors(67, 2_500, 32, 20)
+            .into_iter()
+            .map(|v| v.into_iter().map(|x| 100.0 + x).collect())
+            .collect();
+    bulk_insert_vectors_with_tenant("flat_far", &vectors, |i| {
+        Some((i % 2).to_string())
+    });
+    assert!(index_meta("flat_far_idx").is_flat);
+    run_sql("SET cubelet.force_scan_mode = 'h'");
+
+    for (where_sql, rows) in [("TRUE", 2_500), ("tenant = 1", 1_250)]
+    {
+        for query in [&vectors[7], &vectors[1_801]] {
+            let exact = filtered_nearest_ids(
+                "flat_far", where_sql, query, 10, true,
+            );
+            let found = filtered_nearest_ids(
+                "flat_far", where_sql, query, 10, false,
+            );
+            assert_eq!(found, exact, "{where_sql}");
+            assert_eq!(last_scan_mode(), "l", "{where_sql}");
+            assert_eq!(scan_stats().rescored, rows, "{where_sql}");
+        }
+    }
 }
 
 /// The insert that warns a flat index outgrew `small_n_threshold`
@@ -294,7 +403,7 @@ fn the_insert_that_outgrows_a_flat_index_hands_over_its_rows() {
     for (i, vector) in vectors.iter().enumerate().skip(50) {
         crate::engine::insert::insert_row(
             rel,
-            || (vector.clone(), None),
+            (vector.clone(), None),
             (0, i as u16 + 1),
             &meta,
             |rows| outgrown.push((i, rows)),

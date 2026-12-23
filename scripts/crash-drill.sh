@@ -15,7 +15,7 @@
 #   D4 UNLOGGED reset     -- the init-fork reset path (am/mod.rs's
 #                            `ambuildempty`) must leave a VALID EMPTY index,
 #                            never an ERROR; repopulating via plain INSERTs
-#                            (aminsert, flat mode) + REINDEX then makes
+#                            (aminsert) + REINDEX then makes
 #                            it a functional clustered index again.
 #   D5 mid-VACUUM sweep   -- the O(churn) list-page sweep (engine::vacuum) is
 #                            one GenericXLog record per *changed* page; a
@@ -620,8 +620,8 @@ drill_mid_scan() {
 # ---------------------------------------------------------------------------
 # D4: UNLOGGED table -- the init-fork reset path must leave a
 # VALID EMPTY index; repopulating via plain INSERTs (aminsert --
-# the reset image is a flat empty index, so inserts land as counter bumps
-# and flat scans read the heap) + a REINDEX then makes it a functional
+# the reset image is a flat empty index, so inserts join its one list)
+# + a REINDEX then makes it a functional
 # clustered index again.
 # ---------------------------------------------------------------------------
 drill_unlogged() {
@@ -673,8 +673,8 @@ drill_unlogged() {
     fi
 
     # Repopulating: the reset image is a flat EMPTY index, so plain
-    # INSERTs land through aminsert (flat mode: counter bump only; the
-    # flat scan path reads the heap, exact by construction). The n=20000
+    # INSERTs join its one list through aminsert, whose scans are
+    # exact. The n=20000
     # bulk insert passes 2x the default small_n_threshold (1000), so the
     # documented flat-growth WARNING fires mid-statement -- expected, not an
     # error. A REINDEX afterwards builds the real clustered engine. (This leg

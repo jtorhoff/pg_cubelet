@@ -1,7 +1,7 @@
 //! `amcostestimate`'s model, in the planner's own cost units so it
 //! compares against its seqscan estimate.
 //!
-//! ## Clustered
+//! ## The scan
 //! Shaped on the measured cost structure (the code pass cheap, the
 //! heap rescore dominant):
 //! - Directory and probed list pages: `seq_page_cost` each, sized
@@ -24,13 +24,6 @@
 //! seqscan's work the planner prices ([`seqscan_priced_share`]),
 //! which keeps the comparison between the two. A scan that rescores
 //! every row the seqscan would detoast (mode L) is not scaled.
-//!
-//! ## Flat
-//! A flat scan does a seqscan's work plus AM overhead, with no
-//! early-exit advantage, so it costs [`FLAT_OVERHEAD_MULT`] × that
-//! and **seqscan wins on flat tables by design**; tests force the
-//! flat path with `enable_seqscan = off`. Both detoast every row, so
-//! the scaling above leaves it as it is.
 //!
 //! Insert cost is not part of `amcostestimate`; see `engine::insert`.
 
@@ -59,10 +52,6 @@ const TOAST_FETCH_PAGES: f64 = 3.0;
 /// past 1,000. A wider datum's rescore fetch pays the TOAST path.
 pub(crate) const TOASTED_DATUM_BYTES: usize = 8 + 4 * 500;
 
-/// Flat scans do a seqscan's work plus AM overhead, so they must lose
-/// the comparison.
-const FLAT_OVERHEAD_MULT: f64 = 2.0;
-
 /// The planner cost GUCs, captured once so the math is pure and
 /// testable without a backend.
 pub(crate) struct PlannerCosts {
@@ -88,7 +77,6 @@ pub(crate) struct CostInputs {
     pub(crate) null_fraction: f64,
     /// Heap relation size in pages (planner's `RelOptInfo.pages`).
     pub(crate) heap_pages: f64,
-    pub(crate) is_flat: bool,
     pub(crate) dim: u32,
     /// Bytes per component of the indexed column: 4 for `vector`, 2
     /// for `halfvec`.
@@ -196,24 +184,13 @@ pub(crate) fn estimate(
     inputs: &CostInputs,
     costs: &PlannerCosts,
 ) -> (f64, f64, f64) {
-    if inputs.is_flat {
-        // Seqscan-equivalent work × overhead: loses to the seqscan by
-        // design.
-        let total = FLAT_OVERHEAD_MULT * seqscan_cost(inputs, costs);
-
-        // The whole candidate set is computed before the first tuple
-        // returns (top-k over the full heap), so startup ≈ total.
-        return (total, total, 0.0);
-    }
-
     let (startup, total, pages) = clustered(inputs, costs);
     let share = seqscan_priced_share(inputs, costs);
 
     (startup * share, total * share, pages)
 }
 
-/// [`estimate`] for a clustered index, before the seqscan's unpriced
-/// detoasts scale it.
+/// [`estimate`] before the seqscan's unpriced detoasts scale it.
 fn clustered(
     inputs: &CostInputs,
     costs: &PlannerCosts,
@@ -266,8 +243,8 @@ pub(crate) struct Plan {
 
 /// The [`Plan`] for a path on `meta`. `planned` is what a pushed key
 /// gets ([`super::scan::plan::filtered_mode`]): mode L reads every
-/// list and
-/// rescores every match; otherwise the scan's own pool and probe
+/// list and rescores every match, as a scan of a flat index does
+/// without a key; otherwise the scan's own pool and probe
 /// count ([`batch`]).
 pub(crate) fn plan(
     meta: &MetaPage,
@@ -281,6 +258,7 @@ pub(crate) fn plan(
             mode: ScanMode::L,
             fraction,
         }) => ((fraction * rows).ceil() as u32, meta.n_lists),
+        None if meta.is_flat => (rows.ceil() as u32, meta.n_lists),
         _ => {
             let Batch { pool, nprobe } =
                 batch(meta, pushed_key, For::Planner);
@@ -361,7 +339,6 @@ pub(crate) fn inputs(
         qualifying_fraction: heap.qualifying_fraction,
         null_fraction: heap.null_fraction,
         heap_pages: heap.pages,
-        is_flat: meta.is_flat,
         dim: meta.dim,
         component_bytes,
         code_bits: meta.code_bits,
@@ -434,7 +411,6 @@ mod tests {
             qualifying_fraction: 1.0,
             null_fraction: 0.0,
             heap_pages: 620.0,
-            is_flat: false,
             dim: 16,
             component_bytes: 4,
             code_bits: 512,
@@ -460,37 +436,37 @@ mod tests {
         );
     }
 
+    /// A flat index rescores every row, a random fetch a heap page:
+    /// the seqscan reads those pages in order.
     #[test]
-    fn flat_index_loses_to_seqscan_by_design() {
+    fn a_flat_index_loses_to_the_seqscan() {
         let costs = default_costs();
-        let inputs = CostInputs {
-            rows: 500.0,
-            qualifying_fraction: 1.0,
-            null_fraction: 0.0,
-            heap_pages: 7.0,
-            is_flat: true,
-            dim: 16,
-            component_bytes: 4,
-            code_bits: 512,
-            has_filter: false,
-            n_lists: 0,
-            nprobe: 0,
-            pool: 1000,
-            rescore_pages_fetched: 0.0,
-            usable_page_bytes: 8168.0,
-            format: Format::CURRENT,
-        };
-        let (_startup, total, _pages) = estimate(&inputs, &costs);
-        let seq = seqscan_equivalent(
-            inputs.rows,
-            inputs.heap_pages,
-            &costs,
-        );
-        assert!(
-            total > seq,
-            "flat scan must never be priced under the seqscan it \
-             duplicates: index={total:.0} seq={seq:.0}"
-        );
+        for (rows, heap_pages) in
+            [(500.0, 7.0), (900.0, 450.0), (50_000.0, 620.0)]
+        {
+            let inputs = CostInputs {
+                rows,
+                qualifying_fraction: 1.0,
+                null_fraction: 0.0,
+                heap_pages,
+                dim: 16,
+                component_bytes: 4,
+                code_bits: 512,
+                has_filter: false,
+                n_lists: 1,
+                nprobe: 1,
+                pool: rows as u32,
+                rescore_pages_fetched: heap_pages,
+                usable_page_bytes: 8168.0,
+                format: Format::CURRENT,
+            };
+            let (_startup, total, _pages) = estimate(&inputs, &costs);
+            let seq = seqscan_equivalent(rows, heap_pages, &costs);
+            assert!(
+                total > seq,
+                "{rows} rows: index={total:.0} seq={seq:.0}"
+            );
+        }
     }
 
     #[test]
@@ -501,7 +477,6 @@ mod tests {
             qualifying_fraction: 1.0,
             null_fraction: 0.0,
             heap_pages: 5_000.0,
-            is_flat: false,
             dim,
             component_bytes,
             code_bits: 1024,
@@ -540,7 +515,6 @@ mod tests {
             qualifying_fraction: 1.0,
             null_fraction: 0.0,
             heap_pages: 7_600.0,
-            is_flat: false,
             dim: 768,
             component_bytes: 4,
             code_bits: 1024,
@@ -636,7 +610,6 @@ mod tests {
             qualifying_fraction: 1.0,
             null_fraction: 0.0,
             heap_pages,
-            is_flat: false,
             dim: 768,
             component_bytes: 4,
             code_bits: 1024,
@@ -824,21 +797,6 @@ mod tests {
         assert_eq!(qualifying_fraction(100.0, -3.0), 0.0);
         assert_eq!(qualifying_fraction(0.0, 5.0), 1.0);
         assert_eq!(qualifying_fraction(-1.0, 5.0), 1.0);
-    }
-
-    /// A flat scan detoasts what the seqscan does: its price stays
-    /// twice the seqscan's as priced.
-    #[test]
-    fn a_flat_index_of_out_of_line_vectors_keeps_its_price() {
-        let costs = default_costs();
-        let flat = CostInputs {
-            is_flat: true,
-            ..out_of_line_768(500.0, 4.0, 0, 0)
-        };
-        assert_eq!(
-            estimate(&flat, &costs).1,
-            2.0 * (4.0 + 500.0 * 0.0125)
-        );
     }
 
     #[test]

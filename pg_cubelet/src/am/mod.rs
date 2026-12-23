@@ -12,9 +12,9 @@ use pgrx::{PgBox, PgMemoryContexts, prelude::*};
 
 use crate::engine::{
     split::{self, Outcome, Step},
-    buffer::Index,
+    buffer::{self, Index},
     heap::IndexRow,
-    metapage::{self, MetaPage},
+    metapage,
 };
 use crate::{errors, guard::Caught, spi::format_sql};
 
@@ -155,47 +155,23 @@ unsafe extern "C-unwind" fn ambuild(
 }
 
 /// `ambuildempty` (unlogged indexes only) fills `INIT_FORKNUM`, which
-/// a crash restart copies over the main fork; writing the main fork
+/// a crash restart copies over the main fork, with an empty flat
+/// index: the crash empties the table too. Writing the main fork
 /// here would leave the reset image empty. Through
-/// [`metapage::write_init_fork_direct`], never [`metapage::write`]:
-/// `GenericXLog` skips WAL for an unlogged relation, so the init fork
-/// would not survive a crash.
+/// [`buffer::append_to_init_fork`]: `GenericXLog` skips WAL for an
+/// unlogged relation, so the init fork would not survive a crash.
 #[pg_guard]
 unsafe extern "C-unwind" fn ambuildempty(index: pg_sys::Relation) {
     // SAFETY: Postgres hands `ambuildempty` the new index, open and
     // exclusively locked.
     unsafe {
-        // The reset image is the built index's metapage (metric,
-        // dimension, heap attnum, filter column) as an empty
-        // flat index.
         let idx = Index::from_raw(index);
-        // Refuses a page this build does not read; `..meta` below
-        // keeps the format it read.
-        let meta = metapage::read(idx);
-        metapage::write_init_fork_direct(
-            idx,
-            &MetaPage {
-                is_flat: true, // reset to the trivial empty state
-                n_lists: 0,
-                rescore_multiplier: 0,
-                calib_nprobe: 0,
-                calib_pool: 0,
-                calib_samples: 0,
-                calib_reached: false,
-                calib_recall: 0.0,
-                calib_queries: metapage::QueriesSource::Rows,
-                calib_fallback: metapage::Fallback::None,
-                target_recall: 0.0,
-                total_vectors: 0,
-                seed: 0,
-                centroid_dir_start: metapage::INVALID_BLOCK,
-                stats_start: metapage::INVALID_BLOCK,
-                inserted_since_build: 0,
-                generation: 0,
-                built_lists: 0,
-                ..meta
-            },
-        );
+        // `ambuild` has written the main fork: its options, columns
+        // and seed.
+        let built = metapage::read(idx);
+        for body in crate::engine::build::empty_index(&built) {
+            buffer::append_to_init_fork(idx, &body);
+        }
     }
 }
 
@@ -233,36 +209,31 @@ unsafe extern "C-unwind" fn aminsert(
             meta.filter(),
             half,
         );
-        let decode = || {
-            let Some(vector) = row.vector_or_else(|malformed| {
-                let ty = if half {
-                    "halfvec"
-                } else {
-                    "vector"
-                };
-                let hint = match crate::pg::relation_name(
-                    (*heap).rd_id,
-                ) {
-                    Some((schema, name)) => format_sql(
-                        "insert a pgvector value, e.g. INSERT INTO \
-                         %I.%I (...) VALUES ('[1,2,3]'::%I)",
-                        &[&schema, &name, &ty],
-                    ),
-                    None => format_sql(
-                        "insert a pgvector value, e.g. INSERT INTO \
-                         the table (...) VALUES ('[1,2,3]'::%I)",
-                        &[&ty],
-                    ),
-                };
-                malformed.raise("the inserted vector", hint)
-            }) else {
-                unreachable!("a NULL vector returned above")
+        let Some(vector) = row.vector_or_else(|malformed| {
+            let ty = if half {
+                "halfvec"
+            } else {
+                "vector"
             };
-            (vector, row.filter_value())
+            let hint = match crate::pg::relation_name((*heap).rd_id) {
+                Some((schema, name)) => format_sql(
+                    "insert a pgvector value, e.g. INSERT INTO \
+                     %I.%I (...) VALUES ('[1,2,3]'::%I)",
+                    &[&schema, &name, &ty],
+                ),
+                None => format_sql(
+                    "insert a pgvector value, e.g. INSERT INTO \
+                     the table (...) VALUES ('[1,2,3]'::%I)",
+                    &[&ty],
+                ),
+            };
+            malformed.raise("the inserted vector", hint)
+        }) else {
+            unreachable!("a NULL vector returned above")
         };
         crate::engine::insert::insert_row(
             idx,
-            decode,
+            (vector, row.filter_value()),
             pgrx::itemptr::item_pointer_get_both(*heap_tid),
             &meta,
             // A flat index past its threshold: the worker's round

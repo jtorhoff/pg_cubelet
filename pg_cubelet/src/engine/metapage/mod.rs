@@ -486,11 +486,9 @@ impl MetaPage {
     }
 
     /// Lists an unfiltered scan probes when no session setting says
-    /// otherwise; `0` for a flat index.
+    /// otherwise.
     pub(crate) fn default_nprobe(&self) -> u32 {
-        if self.n_lists == 0 {
-            0
-        } else if self.calibrated() {
+        if self.calibrated() {
             scaled_nprobe(
                 self.calib_nprobe,
                 self.built_lists,
@@ -722,8 +720,7 @@ pub(crate) fn read_split_state(index: Index) -> SplitState {
 const SPLIT_RUNNING: u32 = 1;
 
 /// Raises a corrupt index for a field outside what a build writes
-/// (see the call site). Only a flat index may have no lists (an
-/// unlogged index's reset image).
+/// (see the call site).
 fn validate_untrusted_fields(
     index: Index,
     meta: &MetaPage,
@@ -790,12 +787,8 @@ fn untrusted_field_problem(meta: &MetaPage) -> Option<String> {
             super::options::MAX_N_LISTS
         ));
     }
-    // A clustered index has lists, a flat one its one list (or none:
-    // an unlogged index's reset image, `am::ambuildempty`). Inserts
-    // and VACUUM pick their path by `n_lists`.
-    if meta.is_flat && meta.n_lists > 1
-        || !meta.is_flat && meta.n_lists == 0
-    {
+    // A flat index has its one list, a clustered one at least one.
+    if meta.n_lists == 0 || meta.is_flat && meta.n_lists > 1 {
         return Some(format!(
             "n_lists {} for a {} index",
             meta.n_lists,
@@ -1025,8 +1018,8 @@ pub(crate) fn max_chain_hops(index: Index) -> u64 {
     index.n_blocks() as u64 + 1
 }
 
-/// A fresh metapage's payload, for both [`write`] and
-/// [`write_init_fork_direct`], so the two can't drift.
+/// A fresh metapage's payload, for both [`write`] and [`body`], so
+/// the two can't drift.
 fn payload_of(meta: &MetaPage) -> Payload {
     let calibration = with_queries_source(
         pack_calibration(
@@ -1075,9 +1068,14 @@ fn payload_of(meta: &MetaPage) -> Payload {
     .encode()
 }
 
+/// A fresh metapage's page body, for an unlogged index's init fork
+/// (`engine::build::empty_index`).
+pub(crate) fn body(meta: &MetaPage) -> Vec<u8> {
+    payload_of(meta).to_vec()
+}
+
 /// Writes a fresh metapage as block 0 of the main fork; `ambuild`'s
 /// first page write (build order is fixed, see `engine::build`).
-/// `INIT_FORKNUM` goes through [`write_init_fork_direct`].
 pub(crate) fn write(
     index: Index,
     meta: &MetaPage,
@@ -1146,68 +1144,6 @@ pub(crate) fn test_set_attnum(
     });
     drop(page);
     index.invalidate_relcache();
-}
-
-/// Writes a fresh metapage as block 0 of `INIT_FORKNUM`
-/// (`ambuildempty`).
-///
-/// Not through `GenericXLog`: `GenericXLogFinish` emits WAL only if
-/// `RelationNeedsWAL`, which is false for an unlogged relation, while
-/// the init fork is what `ResetUnloggedRelations` copies over the
-/// main fork after a crash. Unlogged, a crash before the next
-/// checkpoint leaves a zero page there and the index unreadable for
-/// good. So, as core GIN's `ginbuildempty`: `ExtendBufferedRel`
-/// (locked; `EB_SKIP_EXTENSION_LOCK` under `CREATE INDEX`'s exclusive
-/// lock), the payload written in the shared buffer, then
-/// `MarkBufferDirty` and `log_newpage_buffer` inside a critical
-/// section (it asserts one). The checkpointer flushes the buffer like
-/// any other.
-///
-/// # Safety
-/// Only from `ambuildempty`, whose exclusive lock stands in for the
-/// skipped extension lock.
-pub(crate) unsafe fn write_init_fork_direct(
-    index: Index,
-    meta: &MetaPage,
-) {
-    // SAFETY: the caller's (`ambuildempty`'s lock); the page is
-    // pinned and locked from `ExtendBufferedRel` to
-    // `UnlockReleaseBuffer`, and the payload fits its body.
-    unsafe {
-        let bmr = pg_sys::BufferManagerRelation {
-            rel: index.into(),
-            smgr: std::ptr::null_mut(),
-            relpersistence: 0,
-        };
-        // Built before the buffer is locked: nothing that can panic
-        // runs while it is held unguarded.
-        let payload = payload_of(meta);
-        let buffer = pg_sys::ExtendBufferedRel(
-            bmr,
-            pg_sys::ForkNumber::INIT_FORKNUM,
-            std::ptr::null_mut(),
-            pg_sys::ExtendBufferedFlags::EB_LOCK_FIRST
-                | pg_sys::ExtendBufferedFlags::EB_SKIP_EXTENSION_LOCK,
-        );
-        let page = pg_sys::BufferGetPage(buffer);
-        pg_sys::PageInit(page, pg_sys::BLCKSZ as usize, 0);
-        std::ptr::copy_nonoverlapping(
-            payload.as_ptr(),
-            pg_sys::PageGetContents(page).cast::<u8>(),
-            PAYLOAD_LEN,
-        );
-        (*page.cast::<pg_sys::PageHeaderData>()).pd_lower +=
-            PAYLOAD_LEN as u16;
-
-        // `START_CRIT_SECTION`/`END_CRIT_SECTION` are macros pgrx
-        // does not bind; they only bump `CritSectionCount`.
-        pg_sys::CritSectionCount += 1;
-        pg_sys::MarkBufferDirty(buffer);
-        pg_sys::log_newpage_buffer(buffer, true);
-        pg_sys::CritSectionCount -= 1;
-
-        pg_sys::UnlockReleaseBuffer(buffer);
-    }
 }
 
 /// Usable bytes of a page after `PageInit(page, BLCKSZ, 0)`, what

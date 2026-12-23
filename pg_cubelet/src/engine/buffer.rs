@@ -1,6 +1,6 @@
 //! Safe access to an index's pages: the one module that pins, locks
-//! and WAL-logs them, but for `metapage::write_init_fork_direct`,
-//! whose init-fork page must bypass GenericXLog.
+//! and WAL-logs them, through GenericXLog but for
+//! [`append_to_init_fork`]'s pages.
 //!
 //! An [`Index`] is made `unsafe`ly where Postgres hands over the
 //! relation (the access-method callbacks), or safely from an
@@ -919,6 +919,72 @@ impl PageImage {
             (*self.page.cast::<pg_sys::PageHeaderData>()).pd_lower =
                 lower;
         }
+    }
+}
+
+/// Appends a page holding `body` to `index`'s `INIT_FORKNUM`
+/// (`ambuildempty`).
+///
+/// Not through `GenericXLog`: `GenericXLogFinish` emits WAL only if
+/// `RelationNeedsWAL`, which is false for an unlogged relation, while
+/// the init fork is what `ResetUnloggedRelations` copies over the
+/// main fork after a crash. Unlogged, a crash before the next
+/// checkpoint leaves a zero page there and the index unreadable for
+/// good. So, as core GIN's `ginbuildempty`: `ExtendBufferedRel`
+/// (locked; `EB_SKIP_EXTENSION_LOCK` under `CREATE INDEX`'s exclusive
+/// lock), the body written in the shared buffer, then
+/// `MarkBufferDirty` and `log_newpage_buffer` inside a critical
+/// section (it asserts one). The checkpointer flushes the buffer like
+/// any other.
+///
+/// # Safety
+/// Only from `ambuildempty`, whose exclusive lock stands in for the
+/// skipped extension lock.
+pub(crate) unsafe fn append_to_init_fork(
+    index: Index,
+    body: &[u8],
+) {
+    // Before the buffer is locked: nothing that can panic runs while
+    // it is held unguarded.
+    assert!(
+        body.len() <= metapage::usable_page_bytes(),
+        "pg_cubelet: page body of {} bytes does not fit",
+        body.len()
+    ); // internal
+    // SAFETY: the caller's (`ambuildempty`'s lock); the page is
+    // pinned and locked from `ExtendBufferedRel` to
+    // `UnlockReleaseBuffer`, and `body` fits its contents.
+    unsafe {
+        let bmr = pg_sys::BufferManagerRelation {
+            rel: index.into(),
+            smgr: std::ptr::null_mut(),
+            relpersistence: 0,
+        };
+        let buffer = pg_sys::ExtendBufferedRel(
+            bmr,
+            pg_sys::ForkNumber::INIT_FORKNUM,
+            std::ptr::null_mut(),
+            pg_sys::ExtendBufferedFlags::EB_LOCK_FIRST
+                | pg_sys::ExtendBufferedFlags::EB_SKIP_EXTENSION_LOCK,
+        );
+        let page = pg_sys::BufferGetPage(buffer);
+        pg_sys::PageInit(page, pg_sys::BLCKSZ as usize, 0);
+        std::ptr::copy_nonoverlapping(
+            body.as_ptr(),
+            pg_sys::PageGetContents(page).cast::<u8>(),
+            body.len(),
+        );
+        (*page.cast::<pg_sys::PageHeaderData>()).pd_lower +=
+            body.len() as u16;
+
+        // `START_CRIT_SECTION`/`END_CRIT_SECTION` are macros pgrx
+        // does not bind; they only bump `CritSectionCount`.
+        pg_sys::CritSectionCount += 1;
+        pg_sys::MarkBufferDirty(buffer);
+        pg_sys::log_newpage_buffer(buffer, true);
+        pg_sys::CritSectionCount -= 1;
+
+        pg_sys::UnlockReleaseBuffer(buffer);
     }
 }
 

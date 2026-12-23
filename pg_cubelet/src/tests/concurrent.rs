@@ -1072,8 +1072,7 @@ fn a_flat_index_lists_and_sweeps_its_rows() {
 }
 
 /// At twice `small_n_threshold` an insert into a flat index warns
-/// to REINDEX, and at each doubling (20 and 40 rows here, not 30),
-/// on the list's path too.
+/// to REINDEX, and at each doubling (20 and 40 rows here, not 30).
 #[pg_test]
 fn a_growing_flat_index_warns_to_reindex() {
     install_am_opclasses();
@@ -1114,8 +1113,7 @@ fn a_growing_flat_index_warns_to_reindex() {
 }
 
 /// The warning goes by the rows built plus those inserted: 3 and
-/// 5 make twice a threshold of 4, and on the listless path 3 and
-/// 13 make four times.
+/// 5 make twice a threshold of 4, 3 and 13 four times.
 #[pg_test]
 fn a_flat_index_built_from_rows_warns_by_their_sum() {
     install_am_opclasses();
@@ -1161,83 +1159,16 @@ fn a_flat_index_built_from_rows_warns_by_their_sum() {
     assert_eq!(warnings_of(4, 7), 0, "7 rows");
     assert_eq!(warnings_of(8, 8), 1, "8 rows");
 
-    let set_n_lists = |n_lists: u32| {
-        let open = open_index_oid(am_format_oid("flat_sum_idx"));
-        let was = crate::engine::metapage::read(open.index()).n_lists;
-        crate::engine::metapage::test_corrupt_n_lists(
-            open.index(),
-            n_lists,
-        );
-
-        was
-    };
-    let n_lists = set_n_lists(0);
     assert_eq!(warnings_of(9, 15), 0, "15 rows");
     assert_eq!(warnings_of(16, 16), 1, "16 rows");
-    // The listless path: rows 9 to 16 reached no list.
-    set_n_lists(n_lists);
-    assert_eq!(listed_tids("flat_sum_idx").len(), 8);
+    assert_eq!(listed_tids("flat_sum_idx").len(), 16);
 }
 
-/// The reset image of an unlogged index has no list: an insert is
-/// the counter bump alone and a sweep has nothing to drop. A
-/// clustered metapage without lists is refused as corrupt.
+/// A metapage without lists is refused as corrupt, and so is a flat
+/// one with two.
 #[pg_test]
-fn a_listless_flat_index_counts_its_inserts() {
+fn a_list_count_no_build_writes_is_refused() {
     install_am_opclasses();
-    Spi::run(
-        r#"
-            CREATE TABLE flat_reset (
-                id BIGINT,
-                embedding VECTOR(8)
-            );
-
-            INSERT INTO flat_reset
-            SELECT
-                g,
-                array_fill(g::REAL, ARRAY[8])::VECTOR(8)
-            FROM GENERATE_SERIES(1, 3) AS g;
-
-            CREATE INDEX flat_reset_idx ON flat_reset
-                USING cubelet (embedding vector_l2_ops)
-        "#,
-    )
-    .expect("a flat index");
-    {
-        let open = open_index_oid(am_format_oid("flat_reset_idx"));
-        crate::engine::metapage::test_corrupt_n_lists(
-            open.index(),
-            0,
-        );
-    }
-    Spi::run(
-        r#"
-            INSERT INTO flat_reset
-            VALUES
-                (4, array_fill(4::REAL, ARRAY[8])::VECTOR(8))
-        "#,
-    )
-    .expect("insert into the listless image");
-    assert_eq!(
-        Spi::get_one::<i64>(
-            "SELECT inserted_since_build FROM \
-             cubelet.index_drift('flat_reset_idx')"
-        )
-        .expect("drift"),
-        Some(1)
-    );
-    assert!(listed_tids("flat_reset_idx").is_empty());
-    let sweep = {
-        let open = open_index_oid(am_format_oid("flat_reset_idx"));
-        let rel = open.index();
-        crate::engine::vacuum::bulk_delete(
-            rel,
-            &crate::engine::metapage::read(rel),
-            |_| true,
-        )
-    };
-    assert_eq!(sweep.dead, 0);
-
     Spi::run(
         r#"
             CREATE TABLE ivf_nolists (

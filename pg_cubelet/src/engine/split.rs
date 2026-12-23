@@ -320,7 +320,7 @@ pub(crate) fn maintain_with(
     outcome: &mut Outcome,
 ) {
     let meta = metapage::read(index);
-    if meta.is_flat || meta.n_lists == 0 {
+    if meta.is_flat {
         return;
     }
     let state = metapage::read_split_state(index);

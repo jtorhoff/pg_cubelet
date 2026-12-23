@@ -20,11 +20,10 @@
 //! few seconds ([`concurrent`]).
 //!
 //! ## Flat indexes
-//! A flat index scores every row, and an insert cannot rebuild it
-//! (`engine::insert`). Once inserts have grown one to twice its
-//! `small_n_threshold`, a round schedules it at the default
-//! threshold and the same round rebuilds it into lists, and it
-//! stays scheduled.
+//! A flat index's scans score every row, and an insert cannot rebuild
+//! it (`engine::insert`). Once inserts have grown one to twice its
+//! `small_n_threshold`, a round schedules it at the default threshold
+//! and the same round rebuilds it into lists, and it stays scheduled.
 //!
 //! Only where the table's statistics say that the rebuild makes
 //! lists ([`FlatGrowth`]): the insert counter also counts rows

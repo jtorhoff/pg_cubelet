@@ -209,7 +209,7 @@ fn a_malformed_vector_datum_is_refused() {
     }
 }
 
-/// A malformed vector reaching the build, an insert, a flat scan
+/// A malformed vector reaching the build, an insert, the rescore
 /// or a scan's query is 22000 with a hint naming the SQL, not a
 /// read past the value.
 #[pg_test]
@@ -307,8 +307,8 @@ fn a_malformed_vector_is_refused_by_build_insert_and_query() {
     );
     assert_sql_hint(&error, "INSERT INTO public.err_mv");
 
-    // A flat index's scan reads the heap itself: there the row,
-    // stored past `aminsert` (the index not ready), is named too.
+    // The rescore names the row too: one stored past `aminsert` (the
+    // index not ready), under another's record.
     run_sql(
         r#"
             CREATE TABLE err_mv_flat (
@@ -332,6 +332,7 @@ fn a_malformed_vector_is_refused_by_build_insert_and_query() {
     )
     .expect("store the malformed vector");
     set_index_ready("err_mv_flat_idx", true);
+    point_record_at("err_mv_flat", 1, 997);
     run_sql("SET enable_seqscan = off");
     let error = sql_error(
         r#"
@@ -341,7 +342,6 @@ fn a_malformed_vector_is_refused_by_build_insert_and_query() {
             LIMIT 1
         "#,
     );
-    assert_eq!(last_scan_mode(), "flat");
     assert_sql_error(
         &error,
         "22000",

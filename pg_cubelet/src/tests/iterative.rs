@@ -647,8 +647,8 @@ fn am_iterative_scan_text_key_recheck_applies_to_every_batch() {
     );
 }
 
-/// Test 7: mode L and the flat path are complete by construction;
-/// both GUCs leave them untouched.
+/// Test 7: mode L, a flat index's scan too, is complete by
+/// construction; both GUCs leave it untouched.
 #[pg_test]
 fn am_iterative_scan_mode_l_and_flat_ignore_the_gucs() {
     install_am_opclasses();
@@ -706,7 +706,7 @@ fn am_iterative_scan_mode_l_and_flat_ignore_the_gucs() {
     }
 
     // Flat: 300 rows sit below small_n_threshold, so every row is
-    // scored.
+    // rescored.
     let table = "am_iter_flat";
     let vectors = deterministic_clustered_vectors(22, 300, 16, 6);
     run_fmt(
@@ -736,12 +736,9 @@ fn am_iterative_scan_mode_l_and_flat_ignore_the_gucs() {
         set_iterative_scan(mode);
         let rows =
             ranked_rows(table, "tenant = 3", &vectors[3], 100, false);
-        assert_eq!(last_scan_mode(), "flat");
+        assert_eq!(last_scan_mode(), "l");
         assert_eq!(rows, exact, "{mode}");
-        let ScanStats {
-            batches, capped, ..
-        } = scan_stats();
-        assert!(batches == 1 && !capped, "{mode}");
+        assert_eq!(scan_stats().summary(), (1, 300, false), "{mode}");
     }
 }
 
