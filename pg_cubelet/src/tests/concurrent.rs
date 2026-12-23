@@ -1015,7 +1015,7 @@ fn a_flat_index_lists_and_sweeps_its_rows() {
         ))
         .expect("an empty flat index");
         let meta = index_meta(&index);
-        assert!(meta.is_flat && meta.n_lists == 1, "{opclass}");
+        assert!(meta.is_flat() && meta.n_lists == 1, "{opclass}");
         Spi::run(&format_sql(
             r#"
                 INSERT INTO %I
@@ -1164,10 +1164,10 @@ fn a_flat_index_built_from_rows_warns_by_their_sum() {
     assert_eq!(listed_tids("flat_sum_idx").len(), 16);
 }
 
-/// A metapage without lists is refused as corrupt, and so is a flat
-/// one with two.
+/// A metapage without lists is refused as corrupt, and so is a
+/// directory without a list to insert into.
 #[pg_test]
-fn a_list_count_no_build_writes_is_refused() {
+fn an_index_without_lists_is_refused() {
     install_am_opclasses();
     Spi::run(
         r#"
@@ -1207,10 +1207,7 @@ fn a_list_count_no_build_writes_is_refused() {
                 (301, array_fill(1::REAL, ARRAY[8])::VECTOR(8))
         "#,
     );
-    assert!(
-        error.message.contains("n_lists 0 for a clustered index"),
-        "{error:?}"
-    );
+    assert!(error.message.contains("n_lists is 0"), "{error:?}");
 
     // Lists but no head: a corrupt directory, not an internal error.
     {
@@ -1240,47 +1237,6 @@ fn a_list_count_no_build_writes_is_refused() {
         "{error:?}"
     );
     assert_ne!(error.sqlstate, "XX000", "{error:?}");
-
-    // A flat index has one list.
-    Spi::run(
-        r#"
-            CREATE TABLE flat_lists (
-                id BIGINT,
-                embedding VECTOR(8)
-            );
-
-            INSERT INTO flat_lists
-            SELECT
-                g,
-                (
-                SELECT ARRAY_AGG(cos(g + i)::REAL)
-                FROM GENERATE_SERIES(1, 8) AS i
-            )::VECTOR(8)
-            FROM GENERATE_SERIES(1, 50) AS g;
-
-            CREATE INDEX flat_lists_idx ON flat_lists
-                USING cubelet (embedding vector_l2_ops)
-        "#,
-    )
-    .expect("a flat index");
-    {
-        let open = open_index_oid(am_format_oid("flat_lists_idx"));
-        crate::engine::metapage::test_corrupt_n_lists(
-            open.index(),
-            2,
-        );
-    }
-    let error = sql_error(
-        r#"
-            INSERT INTO flat_lists
-            VALUES
-                (51, array_fill(1::REAL, ARRAY[8])::VECTOR(8))
-        "#,
-    );
-    assert!(
-        error.message.contains("n_lists 2 for a flat index"),
-        "{error:?}"
-    );
 }
 
 /// A scratch database with `ric_idx`, a cubelet index on a

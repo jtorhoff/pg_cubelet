@@ -2285,30 +2285,108 @@ fn a_directory_a_split_moved_is_read_again() {
     assert_eq!(entries, new.n_lists as usize);
 }
 
-/// A flat index's one list is never split, however long: a rebuild
-/// makes its lists.
+/// A flat index's one list stays whole while a rebuild would make one
+/// list too: under `small_n_threshold` rows, by the option's value
+/// now.
 #[pg_test]
-fn a_flat_index_is_not_split() {
+fn a_flat_index_that_a_rebuild_keeps_flat_is_not_split() {
     install_am_opclasses();
     let vectors = gaussian_mixture(167, 2_000, 8, 10, 2.0);
+    for (table, options, altered) in [
+        ("split_flat", "small_n_threshold = 10000, seed = 7", None),
+        (
+            "split_raised",
+            "seed = 7",
+            Some("small_n_threshold = 10000"),
+        ),
+    ] {
+        let case = SplitCase {
+            built: 200,
+            options,
+            ..SplitCase::new(table)
+        };
+        let oid = case.build(&vectors);
+        if let Some(altered) = altered {
+            // `altered` is a literal.
+            run_fmt(
+                "ALTER INDEX %I SET (%s)",
+                &[&case.index(), &altered],
+            );
+        }
+        let old = index_meta(&case.index());
+        assert!(old.is_flat(), "{table}");
+
+        let done = crate::am::test_vacuum_cleanup(oid, true);
+
+        assert!(done.is_empty(), "{table}: {done:?}");
+        let new = index_meta(&case.index());
+        assert_eq!(
+            (new.n_lists, new.generation),
+            (1, old.generation),
+            "{table}"
+        );
+        assert_eq!(split_rows(oid), vectors.len(), "{table}");
+    }
+}
+
+/// VACUUM splits a flat index's list to about a rebuild's list size
+/// once it holds `small_n_threshold` rows, and goes on as it grows.
+/// The centroids are the data's from then on, so searches probe the
+/// lists, here of rows far from the origin. The worker still finds
+/// an index to rebuild.
+#[pg_test]
+fn a_grown_flat_index_is_split_into_lists() {
+    install_am_opclasses();
+    let vectors: Vec<Vec<f32>> =
+        gaussian_mixture(179, 4_000, 16, 10, 2.0)
+            .into_iter()
+            .map(|v| v.into_iter().map(|x| 100.0 + x).collect())
+            .collect();
     let case = SplitCase {
-        built: 200,
-        options: "small_n_threshold = 10000, seed = 7",
-        ..SplitCase::new("split_flat")
+        built: 10,
+        options: "seed = 7",
+        ..SplitCase::new("split_grown_flat")
     };
-    let oid = case.build(&vectors);
-    let old = index_meta(&case.index());
-    assert!(old.is_flat && old.n_lists == 1);
+    let index = case.index();
+    let oid = case.build(&vectors[..2_000]);
+    assert!(index_meta(&index).is_flat());
+    let mut lists = 1;
+    for rows in [2_000, 4_000] {
+        if rows > 2_000 {
+            case.insert(&vectors, 2_000, rows);
+        }
+        let done = crate::am::test_vacuum_cleanup(oid, false);
 
-    let done = crate::am::test_vacuum_cleanup(oid, true);
-
-    assert!(done.is_empty(), "{done:?}");
-    let new = index_meta(&case.index());
-    assert_eq!(
-        (new.n_lists, new.generation),
-        (old.n_lists, old.generation)
-    );
-    assert_eq!(split_rows(oid), vectors.len());
+        assert!(done.failed.is_empty(), "{done:?}");
+        let meta = index_meta(&index);
+        assert!(meta.n_lists > lists, "{rows} rows: {done:?}");
+        lists = meta.n_lists;
+        assert!(meta.built_flat() && !meta.is_flat());
+        let bound = crate::engine::split::flat_split_bound(
+            rows as u64,
+            10,
+            1_000,
+            0,
+        )
+        .unwrap();
+        let longest = split_longest(oid);
+        // A half that hardly shrank waits, a little over the bound.
+        assert!(
+            longest as f64 <= 2.0 * bound,
+            "{longest} over {bound}: {done:?}"
+        );
+        assert_eq!(split_rows(oid), rows, "every row listed");
+        let recall = split_recall(
+            case.table,
+            "<->",
+            &vectors[..rows],
+            (0..rows).step_by(rows / 40),
+        );
+        assert!(recall >= 0.95, "{rows} rows: recall {recall}");
+        assert_eq!(last_scan_mode(), "h");
+    }
+    let open = open_index_oid(oid);
+    assert!(crate::maintain::flat_growth(open.index()).is_some());
 }
 
 /// An error out of the maintenance itself is a WARNING of the VACUUM,
@@ -2625,13 +2703,13 @@ fn every_filter_type_builds_and_reads_back() {
 
         // Flat so far; with lists, the build stores the values.
         let index = format!("{table}_idx");
-        assert!(index_meta(&index).is_flat, "{table}");
+        assert!(index_meta(&index).is_flat(), "{table}");
         run_sql(&format_sql(
             "ALTER INDEX %I SET (small_n_threshold = 100)",
             &[&index],
         ));
         run_sql(&format_sql("REINDEX INDEX %I", &[&index]));
-        assert!(!index_meta(&index).is_flat, "{table}");
+        assert!(!index_meta(&index).is_flat(), "{table}");
         split_filter_finds(table, value, &vectors[0], 9_999);
         run_sql(&format_sql(
             "DELETE FROM %I WHERE id = 9999",

@@ -148,16 +148,15 @@ fn price(path: &PlannedPath<'_>) -> Priced {
     .unwrap_or(0.0);
     // An unseen key is priced as matching every row, in the mode
     // the scan runs. A flat index needs no estimate (`cost::plan`).
-    let planned = (path.pushed_key
-        && meta.has_filter()
-        && !meta.is_flat)
-        .then(|| {
-            crate::engine::scan::plan::filtered_mode(
-                index,
-                &meta,
-                path.key_value(),
-            )
-        });
+    let planned =
+        (path.pushed_key && meta.has_filter() && !meta.is_flat())
+            .then(|| {
+                crate::engine::scan::plan::filtered_mode(
+                    index,
+                    &meta,
+                    path.key_value(),
+                )
+            });
     drop(open);
 
     let plan = crate::engine::cost::plan(

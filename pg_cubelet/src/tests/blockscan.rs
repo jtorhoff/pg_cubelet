@@ -1065,7 +1065,7 @@ fn a_held_directory_outlives_an_invalidation() {
     let open = open_index_oid(am_format_oid("dir_held_idx"));
     let index = open.index();
     let meta = crate::engine::metapage::read(index);
-    assert!(!meta.is_flat, "fixture sanity: clustered build");
+    assert!(!meta.is_flat(), "fixture sanity: clustered build");
     let held = crate::engine::scan::cached_directory(index, &meta);
 
     index.invalidate_relcache();
@@ -1143,7 +1143,7 @@ fn an_insert_whose_metapage_cache_is_freed_midway_still_lands() {
     let rel_open = open_index_oid(am_format_oid(&index));
     let rel = rel_open.index();
     let meta = crate::engine::metapage::read(rel);
-    assert!(!meta.is_flat, "a clustered index reads the directory");
+    assert!(!meta.is_flat(), "a clustered index reads the directory");
     rel.invalidate_relcache();
     crate::pg::command_counter_increment();
     assert!(

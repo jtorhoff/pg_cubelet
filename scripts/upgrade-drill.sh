@@ -214,7 +214,7 @@ HEAD_FORMAT_WORD=1027
 # The metapage layout tag (engine/metapage/layout.rs META_TAG): the payload's first word. It changes without the format
 # word: early pg_cubelet builds wrote tag 3 with format word 515.
 LAYOUT_TAG_AT=24
-HEAD_LAYOUT_TAG=5
+HEAD_LAYOUT_TAG=6
 NATIVE_INDEXES="fx.t_nat_idx fx.t_dflt_embedding_cubelet_idx"
 
 # The little-endian word at byte $2 of block 0 of index $1.

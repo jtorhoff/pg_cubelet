@@ -123,7 +123,8 @@ pub(crate) struct Reading {
 /// Why a test read nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Untestable {
-    /// Every scan of a flat index reads every row.
+    /// Every scan of an index with one untrained list reads every
+    /// row.
     Flat,
     FewRecords(u64),
     /// Of the queries drawn, those that could be read.
@@ -256,7 +257,7 @@ pub(crate) fn refused(
     index: Index,
     meta: &MetaPage,
 ) -> Option<Untestable> {
-    if meta.is_flat {
+    if meta.is_flat() {
         return Some(Untestable::Flat);
     }
     let most = most_records(index, meta);
@@ -370,7 +371,7 @@ pub(crate) fn measure(
 
 /// The lists a rebuild of `rows` rows makes, within a build's own
 /// bound: `n_lists` may ask for a million.
-fn lists_for(
+pub(super) fn lists_for(
     rows: usize,
     n_lists: u32,
 ) -> usize {

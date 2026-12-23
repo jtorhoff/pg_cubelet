@@ -1710,7 +1710,7 @@ fn rq_decode(
             meta.dim as usize,
             meta.seed,
             meta.centroid_dir_start,
-            meta.is_flat,
+            meta.is_flat(),
         )
     };
     assert!(!flat, "{index}: decoding needs a clustered index");

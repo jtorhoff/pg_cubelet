@@ -368,7 +368,7 @@ fn am_format_a_newer_layout_is_refused_before_its_fields_are_read() {
     let vectors = am_format_native(table, false);
     let index = format!("{table}_idx");
     am_format_set(&index, 3 | 5 << 8);
-    // The metric, flat, filter-kind and pad bytes.
+    // The metric, filter-kind and pad bytes.
     am_format_write(&index, 4, 0xFF);
     Spi::run("SET enable_seqscan = OFF").expect("force the index");
     let literal = vector_literal(&vectors[7]);
@@ -521,7 +521,7 @@ fn am_format_pg_pinecone_layout_tags_are_unknown() {
     );
     let literal = vector_literal(&vectors[7]);
 
-    for tag in [1, 2, 3] {
+    for tag in [1, 2, 3, 4, 5] {
         am_format_write(&index, 0, tag);
         assert_eq!(am_format_of(&index), (None, false), "tag {tag}");
         Spi::run("SET enable_seqscan = OFF")
@@ -577,7 +577,7 @@ fn scan_cached_directory_rejects_oversized_n_entries() {
         let index_open = open_index_oid(index_oid);
         let index = index_open.index();
         let meta = crate::engine::metapage::read(index);
-        assert!(!meta.is_flat, "fixture sanity: clustered build");
+        assert!(!meta.is_flat(), "fixture sanity: clustered build");
         crate::engine::scan::test_corrupt_directory_n_entries(
             index,
             meta.centroid_dir_start,
@@ -658,7 +658,7 @@ fn scan_filter_stats_page_rejects_an_oversized_n_entries() {
         let index_open = open_index_oid(index_oid);
         let index = index_open.index();
         let meta = crate::engine::metapage::read(index);
-        assert!(!meta.is_flat, "fixture sanity: clustered build");
+        assert!(!meta.is_flat(), "fixture sanity: clustered build");
         assert_ne!(
             meta.stats_start,
             crate::engine::metapage::INVALID_BLOCK,
@@ -746,7 +746,7 @@ fn scan_list_chain_cycle_errors_cleanly_not_hang() {
         let index_open = open_index_oid(index_oid);
         let index = index_open.index();
         let meta = crate::engine::metapage::read(index);
-        assert!(!meta.is_flat, "fixture sanity: clustered build");
+        assert!(!meta.is_flat(), "fixture sanity: clustered build");
         let heads = crate::engine::chain::Walker::new(index)
             .list_heads(&meta);
         let head = heads[0];
@@ -842,7 +842,7 @@ fn every_list_walk_raises_on_a_cyclic_chain() {
         let index_open = open_index_oid(index_oid);
         let index = index_open.index();
         let meta = crate::engine::metapage::read(index);
-        assert!(!meta.is_flat, "fixture sanity: clustered build");
+        assert!(!meta.is_flat(), "fixture sanity: clustered build");
         let head = crate::engine::chain::Walker::new(index)
             .list_heads(&meta)[0];
         crate::engine::vacuum::test_set_next_block(index, head, head);
@@ -915,7 +915,7 @@ fn the_directory_walks_refuse_more_entries_than_n_lists() {
         let index_open = open_index_oid(index_oid);
         let index = index_open.index();
         let meta = crate::engine::metapage::read(index);
-        assert!(!meta.is_flat, "fixture sanity: clustered build");
+        assert!(!meta.is_flat(), "fixture sanity: clustered build");
         assert_eq!(meta.n_lists, 2, "fixture sanity: two lists");
         // One more than `n_lists`, well under a page's capacity, so
         // the page itself parses and the bound across pages fires.

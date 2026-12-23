@@ -3,10 +3,10 @@
 //! two-mode filtered scan needs.
 //!
 //! **The layout tag is checked first**: a metapage's first 4 bytes
-//! are a `u32` tag, and only [`MetaPageRaw`] (`layout`, tag 5) is
+//! are a `u32` tag, and only [`MetaPageRaw`] (`layout`, tag 6) is
 //! decoded. Any other tag — pg_pinecone's 2 and 3, a development
-//! build's 4, a corrupt page — is a clear `ERROR` naming REINDEX
-//! rather than a guess.
+//! build's 4 and 5, a corrupt page — is a clear `ERROR` naming
+//! REINDEX rather than a guess.
 //!
 //! ## Format version
 //!
@@ -226,7 +226,6 @@ pub(crate) struct MetaPage {
     /// only a build sets it, a rewrite keeps what [`read`] gave.
     pub(crate) format: Format,
     pub(crate) metric: Metric,
-    pub(crate) is_flat: bool,
     pub(crate) heap_attnum: i16,
     pub(crate) dim: u32,
     pub(crate) n_lists: u32,
@@ -254,7 +253,7 @@ pub(crate) struct MetaPage {
     /// Where the calibration's queries came from;
     /// [`QueriesSource::Rows`] when nothing was calibrated.
     pub(crate) calib_queries: QueriesSource,
-    /// Why the build did not calibrate; a flat index's is
+    /// Why the build did not calibrate; a flat build's is
     /// [`Fallback::None`].
     pub(crate) calib_fallback: Fallback,
     pub(crate) target_recall: f32,
@@ -275,8 +274,10 @@ pub(crate) struct MetaPage {
     /// Bumped by each directory change since the build (a split's
     /// publish): [`read`] reloads a cached copy of another.
     pub(crate) generation: u32,
-    /// `n_lists` at the build: the base [`MetaPage::default_nprobe`]
-    /// scales the calibrated probe count from.
+    /// The lists the build trained, 0 for one too small to cluster
+    /// ([`MetaPage::built_flat`]): the base
+    /// [`MetaPage::default_nprobe`] scales the calibrated probe count
+    /// from.
     pub(crate) built_lists: u32,
 }
 
@@ -485,6 +486,21 @@ impl MetaPage {
         self.calib_samples > 0 && self.calib_nprobe > 0
     }
 
+    /// The build trained no list: it had too few rows to cluster
+    /// (under `small_n_threshold`, or none live) and made one with a
+    /// zero centroid. VACUUM splits it once it has grown
+    /// (`engine::split`), and the maintenance worker rebuilds the
+    /// index (`maintain::outgrown`).
+    pub(crate) fn built_flat(&self) -> bool {
+        self.built_lists == 0
+    }
+
+    /// [`built_flat`](Self::built_flat) and not split since: every
+    /// scan rescores the whole list (`engine::scan`).
+    pub(crate) fn is_flat(&self) -> bool {
+        self.n_lists == 1 && self.built_flat()
+    }
+
     /// Lists an unfiltered scan probes when no session setting says
     /// otherwise.
     pub(crate) fn default_nprobe(&self) -> u32 {
@@ -540,7 +556,7 @@ pub(crate) struct CalibrationReport {
 
 impl MetaPage {
     pub(crate) fn calibration_report(&self) -> CalibrationReport {
-        let serves_defaults = !self.is_flat;
+        let serves_defaults = !self.is_flat();
         let measured = serves_defaults && self.calibrated();
 
         CalibrationReport {
@@ -664,7 +680,6 @@ fn from_raw(
     MetaPage {
         format,
         metric: metric_of(index, raw.metric),
-        is_flat: raw.is_flat != 0,
         heap_attnum: raw.heap_attnum as i16,
         dim: raw.dim,
         n_lists: raw.n_lists,
@@ -787,17 +802,9 @@ fn untrusted_field_problem(meta: &MetaPage) -> Option<String> {
             super::options::MAX_N_LISTS
         ));
     }
-    // A flat index has its one list, a clustered one at least one.
-    if meta.n_lists == 0 || meta.is_flat && meta.n_lists > 1 {
-        return Some(format!(
-            "n_lists {} for a {} index",
-            meta.n_lists,
-            if meta.is_flat {
-                "flat"
-            } else {
-                "clustered"
-            }
-        ));
+    // Every index has a list, an empty one too.
+    if meta.n_lists == 0 {
+        return Some("n_lists is 0".to_string());
     }
     // Any other codec would have the readers slice codes of the wrong
     // width.
@@ -960,7 +967,7 @@ pub(crate) fn peek_too_few_live(index: Index) -> bool {
     index.n_blocks() > 0 && too_few_live_in(&read_payload(index))
 }
 
-/// False for a flat index, and for a page of another format or tag.
+/// False for a page of another format or tag.
 fn too_few_live_in(payload: &Payload) -> bool {
     let raw = match decode(payload) {
         Decoded::Readable(_, raw) => raw,
@@ -969,13 +976,12 @@ fn too_few_live_in(payload: &Payload) -> bool {
         }
     };
 
-    raw.is_flat == 0
-        && fallback_in([raw.calib_pool_samples, 0, 0])
-            == Fallback::TooFewLive
+    fallback_in([raw.calib_pool_samples, 0, 0])
+        == Fallback::TooFewLive
 }
 
-/// A flat index's rows and the `small_n_threshold` it was built
-/// under.
+/// The rows of an index built flat ([`MetaPage::built_flat`]) and the
+/// `small_n_threshold` it was built under.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FlatRows {
     pub built: u32,
@@ -984,7 +990,7 @@ pub(crate) struct FlatRows {
     pub small_n_threshold: u32,
 }
 
-/// A flat index's [`FlatRows`]; `None` for a clustered index. Read
+/// The [`FlatRows`] of an index built flat; `None` for another. Read
 /// as [`peek`] does, so a corrupt page raises nothing: the
 /// maintenance worker asks every index (`maintain::outgrown`).
 pub(crate) fn peek_flat_rows(index: Index) -> Option<FlatRows> {
@@ -1004,7 +1010,8 @@ fn flat_rows_in(payload: &Payload) -> Option<FlatRows> {
         }
     };
 
-    (raw.is_flat != 0).then_some(FlatRows {
+    // As `MetaPage::built_flat`.
+    (raw.built_lists == 0).then_some(FlatRows {
         built: raw.total_vectors,
         inserted: raw.inserted_since_build,
         small_n_threshold: raw.small_n_threshold,
@@ -1036,7 +1043,6 @@ fn payload_of(meta: &MetaPage) -> Payload {
     MetaPageRaw {
         tag: META_TAG,
         metric: meta.metric.as_u8(),
-        is_flat: meta.is_flat as u8,
         filter_kind: meta.filter_kind.as_u8(),
         _pad0: 0,
         heap_attnum: meta.heap_attnum as i32,

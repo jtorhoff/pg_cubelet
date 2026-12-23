@@ -1708,7 +1708,7 @@ fn a_first_batch_that_lost_its_rows_trains_on_the_next() {
         "{messages:?}"
     );
     let meta = index_meta(&format!("{table}_idx"));
-    assert!(!meta.is_flat, "{messages:?}");
+    assert!(!meta.is_flat(), "{messages:?}");
     // A centroid a row left: no more.
     assert_eq!(meta.n_lists as usize, keep);
 }
@@ -2209,7 +2209,7 @@ fn a_build_whose_rows_are_gone_by_the_sample_is_flat() {
             open_index_oid(am_format_oid(&format!("{table}_idx")));
         let meta = crate::engine::metapage::read(open.index());
         drop(open);
-        assert!(meta.is_flat);
+        assert!(meta.is_flat());
         assert_eq!(meta.n_lists, 1);
         assert_eq!(meta.total_vectors, 2_000);
         Spi::run(&format_sql(
@@ -2271,7 +2271,7 @@ fn a_build_with_too_few_sample_rows_left_is_not_calibrated() {
             open_index_oid(am_format_oid(&format!("{table}_idx")));
         let meta = crate::engine::metapage::read(open.index());
         drop(open);
-        assert!(!meta.is_flat && meta.n_lists > 1);
+        assert!(!meta.is_flat() && meta.n_lists > 1);
         assert_eq!(meta.total_vectors, 3_000);
         Spi::run(&format_sql(
             "DROP INDEX %I",

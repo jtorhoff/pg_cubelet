@@ -937,7 +937,7 @@ fn worker_check(
         } else {
             format!(
                 "maintenance does not run, and a flat index that \
-                 outgrew its small_n_threshold stays flat ({})",
+                 outgrew its small_n_threshold is not rebuilt ({})",
                 outgrown.join(", ")
             )
         };

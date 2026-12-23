@@ -259,8 +259,15 @@ report, and the first round after charges the searches made meanwhile. What the 
 - **Deletes alone** prompt no test. Lists that VACUUM emptied still take up probes until a `REINDEX`.
 
 **A flat index that outgrows its threshold is scheduled for you.** A flat index (a table below
-`small_n_threshold` at its build) scores every row for a query, which stops paying as the table grows. Once
-inserts have grown it to twice the threshold, the insert that gets there warns, and the worker schedules
+`small_n_threshold` at its build) has one list and scores every row of it for a query, which stops paying as
+the table grows. Once the index holds `small_n_threshold` rows, `VACUUM` (so autovacuum) splits the list into
+about as many as a rebuild would make, worker or not. From then on searches probe some of the lists: they are
+fast, and no longer exact. A rebuild still does better, since it clusters all rows at once and calibrates the
+defaults: at 20,000 rows loaded in one go and split by one `VACUUM`, a search had to read about three times a
+fresh index's records for the same recall (about 0.95). For a bulk load, create the index after it or `REINDEX`
+once it is done: the splits also leave up to several times the index's size in pages that the next `VACUUM`s
+free for reuse. The worker does that rebuild: once
+inserts have grown the index to twice the threshold, the insert that gets there warns, and the worker schedules
 the index as `cubelet.schedule_maintenance(idx)` would (the default threshold, `scheduled_by` the worker's
 role; the server log says so) and rebuilds it into lists, as soon as the table's statistics show the
 threshold's worth of vectors too: `pg_class.reltuples` less the vector column's share of NULLs, which
@@ -276,10 +283,11 @@ after they catch up). From then on it is a scheduled index like any other: it sh
 `cubelet.auto_maintain = off` stops the scheduling too: then, and where no worker runs (`cubelet.doctor()`
 warns on `worker`), `REINDEX` the index yourself. Where nothing refreshes the statistics, `ANALYZE` the
 table and the worker goes on. The warning repeats at each doubling. To keep an index flat, raise its
-`small_n_threshold` (`ALTER INDEX .. SET`): the worker goes by the threshold a rebuild would build under.
+`small_n_threshold` (`ALTER INDEX .. SET`): the worker and `VACUUM` go by the threshold a rebuild would build
+under. Lists already split stay until a `REINDEX`.
 
-A rebuild that leaves a flat index flat changes nothing, and a flat index runs up no debt: it reads every
-row whatever its age. So the worker rebuilds a scheduled flat index, whatever its `debt_threshold`, by the
+A rebuild that leaves a flat index flat changes nothing, and an index built flat runs up no debt, split since
+or not: its growth decides. So the worker rebuilds a scheduled flat index, whatever its `debt_threshold`, by the
 same two counts: only once inserts have grown it to twice its `small_n_threshold`, and not while the table's
 statistics say the rebuild would stay flat (a table without statistics goes by the index's own count).
 `cubelet.maintenance_status()` shows no debt for it.

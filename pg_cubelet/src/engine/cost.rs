@@ -257,7 +257,7 @@ pub(crate) fn plan(
 ) -> Plan {
     let rows = rows(meta, planner_rows);
     let (pool, nprobe) = match planned {
-        _ if meta.is_flat => (rows.ceil() as u32, meta.n_lists),
+        _ if meta.is_flat() => (rows.ceil() as u32, meta.n_lists),
         Some(PlannedFilter {
             mode: ScanMode::L,
             fraction,

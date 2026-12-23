@@ -93,10 +93,13 @@
 //!
 //! ## Flat indexes
 //!
-//! Every scan of a flat index (one list at a zero centroid, `build`'s
-//! module docs) is mode L's, key or not: exact at any size. Codes
-//! against no centroid of the data's rank nothing where the data is
-//! far from the origin (recall@10 0.08 at 8,000 rows).
+//! Every scan of a flat index (`MetaPage::is_flat`: one list at a
+//! zero centroid, `build`'s module docs) is mode L's, key or not:
+//! exact at any size. Codes against no centroid of the data's rank
+//! nothing where the data is far from the origin (recall@10 0.08 at
+//! 8,000 rows). Once VACUUM has split the list (`engine::split`), the
+//! halves' centroids are the data's, and the index is probed as any
+//! other.
 
 mod directory;
 mod exact;
@@ -352,7 +355,7 @@ pub(crate) fn amgettuple(
                 );
 
                 match &filter {
-                    FilterState::None if meta.is_flat => {
+                    FilterState::None if meta.is_flat() => {
                         record_scan_mode(ScanPath::L);
                         let rows = mode_l_scan(
                             index, heap, &meta, &query, None,

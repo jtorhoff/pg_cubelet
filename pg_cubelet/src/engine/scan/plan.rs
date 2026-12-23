@@ -56,7 +56,7 @@ impl PlannedFilter {
         meta: &MetaPage,
     ) {
         let name = self.mode.name();
-        if meta.is_flat {
+        if meta.is_flat() {
             pgrx::debug1!(
                 "pg_cubelet: filtered scan mode={name} (a flat index)"
             );
@@ -87,7 +87,7 @@ pub(crate) fn filtered_mode(
     point: Option<i64>,
 ) -> PlannedFilter {
     let fraction = estimate_fraction(index, meta, point);
-    let mode = if meta.is_flat {
+    let mode = if meta.is_flat() {
         ScanMode::L
     } else if let Some(forced) = forced_scan_mode() {
         forced

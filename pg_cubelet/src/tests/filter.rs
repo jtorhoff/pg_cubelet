@@ -126,9 +126,10 @@ fn the_filter_check_reads_the_column_collation() {
 }
 
 /// Filtered or not, a build writes the one metapage layout (tag
-/// 5), never pg_pinecone's 2 or 3 or a development build's 4.
+/// 6), never pg_pinecone's 2 or 3 or a development build's 4 or
+/// 5.
 #[pg_test]
-fn am_metapage_tag_is_5_filtered_or_not() {
+fn am_metapage_tag_is_6_filtered_or_not() {
     install_am_opclasses();
     let table = "am_filtered_meta_ver";
     run_fmt(
@@ -173,8 +174,8 @@ fn am_metapage_tag_is_5_filtered_or_not() {
         .expect("version tag query")
         .expect("not null")
     };
-    assert_eq!(version_of(&format!("{table}_plain")), 5);
-    assert_eq!(version_of(&format!("{table}_filt")), 5);
+    assert_eq!(version_of(&format!("{table}_plain")), 6);
+    assert_eq!(version_of(&format!("{table}_filt")), 6);
 }
 
 /// Mode L end-to-end (recall 1.0 by construction at ~1%
@@ -870,7 +871,7 @@ fn am_filtered_vacuum_sweep_preserves_filter_values() {
         let index = index_open.index();
         let meta = crate::engine::metapage::read(index);
         assert!(
-            !meta.is_flat,
+            !meta.is_flat(),
             "fixture sanity: clustered path required"
         );
         assert!(

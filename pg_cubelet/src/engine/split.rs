@@ -17,6 +17,15 @@
 //! matched recall within -4..+10% of a fresh build, where the
 //! unsplit index paid +6..+50%.
 //!
+//! An index built flat (`MetaPage::built_flat`) has one list, split
+//! once it holds `small_n_threshold` rows as if the index had been
+//! built with that many ([`flat_split_bound`]). Halving one list
+//! again and again parts the rows worse than k-means does: at 20,000
+//! rows loaded at once, a search read about three times a fresh
+//! build's records for recall@10 0.95, where the whole list is far
+//! more. So the maintenance worker rebuilds such an index all the
+//! same (`maintain::outgrown`).
+//!
 //! ## How, for list `l`
 //! 1. 2-means on a sample of `l`'s rows, read from the heap
 //!    (`heap::Fetch::split_read`), into centroids `c1` and `c2`.
@@ -95,12 +104,13 @@ use super::{
     heap::{Heap, SplitRead, tid_of},
     metapage::{self, INVALID_BLOCK, MetaPage, SplitFields},
     metric::{Metric, exact_key},
-    options::MAX_N_LISTS,
+    options::{self, MAX_N_LISTS},
     pages::{self, Geometry, ListBody, ListPage, ListRecord},
     rabitq,
     rng::{SplitMix64, domain},
     rotation::Rotation,
     scan::{cached_directory, cached_rotation},
+    shadow::lists_for,
 };
 use crate::{errors::Notice, guard::Caught};
 
@@ -294,9 +304,29 @@ pub(crate) fn split_bound(
     Some((SPLIT_FACTOR * fresh).max(MIN_SPLIT_ROWS as f64))
 }
 
+/// [`split_bound`] of an index built flat, whose build made no lists
+/// to scale from: as if it had been built on `small_n_threshold`
+/// rows, or on its own if there were more (all dead). `None` while a
+/// rebuild would make one list too.
+pub(crate) fn flat_split_bound(
+    rows: u64,
+    built_rows: u32,
+    small_n_threshold: u32,
+    n_lists: u32,
+) -> Option<f64> {
+    let base = built_rows.max(small_n_threshold).max(1);
+    if rows < u64::from(small_n_threshold.max(1)) {
+        return None;
+    }
+    let lists = lists_for(base as usize, n_lists);
+
+    split_bound(rows, base, lists as u32)
+}
+
 /// `amvacuumcleanup`'s list maintenance (module docs): walks every
 /// list; past the stamp, reuses retired pages; then splits each list
-/// past [`split_bound`], largest first. What it did goes to
+/// past its bound ([`split_bound`], [`flat_split_bound`]), largest
+/// first. What it did goes to
 /// `outcome`, which outlives an error.
 pub(crate) fn maintain(
     index: Index,
@@ -320,9 +350,6 @@ pub(crate) fn maintain_with(
     outcome: &mut Outcome,
 ) {
     let meta = metapage::read(index);
-    if meta.is_flat {
-        return;
-    }
     let state = metapage::read_split_state(index);
     // First: `recycle` trusts the chain ids this checks.
     let lists = survey(index, &meta);
@@ -338,9 +365,18 @@ pub(crate) fn maintain_with(
     }
     outcome.repaired = state.interrupted;
     let rows: u64 = lists.iter().map(|l| l.rows as u64).sum();
-    let bound =
+    let bound = if meta.built_flat() {
+        let opts = options::effective(index);
+        flat_split_bound(
+            rows,
+            meta.total_vectors,
+            opts.small_n_threshold,
+            opts.n_lists,
+        )
+    } else {
         split_bound(rows, meta.total_vectors, meta.built_lists)
-            .unwrap_or(f64::INFINITY);
+    }
+    .unwrap_or(f64::INFINITY);
     let queue = due(&lists, bound, &mut outcome.unsplit);
     if !queue.is_empty() {
         set_running(index, true);
@@ -1825,6 +1861,25 @@ pub(crate) fn test_set_entry_chain_id(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_flat_index_is_split_as_if_built_at_its_threshold() {
+        let bound = |rows, built_rows, n_lists| {
+            flat_split_bound(rows, built_rows, 1_024, n_lists)
+        };
+        // A rebuild keeps one list.
+        assert_eq!(bound(1_023, 0, 0), None);
+        assert_eq!(flat_split_bound(0, 0, 0, 0), None);
+        assert_eq!(bound(1_024, 0, 0), Some(64.0));
+        // A rebuild of 10,000 rows makes 100 lists of 100.
+        assert_eq!(bound(10_000, 0, 0), Some(SPLIT_FACTOR * 100.0));
+        // `n_lists` set: that many at the threshold, more later at
+        // the same pace, one included.
+        assert_eq!(bound(4_096, 0, 16), Some(SPLIT_FACTOR * 128.0));
+        assert_eq!(bound(4_096, 0, 1), Some(SPLIT_FACTOR * 2_048.0));
+        // Built on more rows, all dead.
+        assert_eq!(bound(4_096, 4_096, 1), Some(6_144.0));
+    }
 
     #[test]
     fn the_bound_is_a_fresh_builds_list_size_times_the_factor() {

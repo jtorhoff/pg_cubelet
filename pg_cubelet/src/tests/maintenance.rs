@@ -510,7 +510,7 @@ fn a_vector_column_made_a_domain_keeps_its_index() {
 
         run_sql(&format_sql("REINDEX INDEX %I", &[&index]));
         assert_ne!(file(), built, "{table}: rebuilt");
-        assert!(!index_meta(&index).is_flat, "{table}");
+        assert!(!index_meta(&index).is_flat(), "{table}");
         assert_eq!(index_meta(&index).dim, 8, "{table}");
         finds(&index, "after REINDEX");
 
@@ -612,7 +612,7 @@ fn maintenance_auto_maintain_on_reindexes_past_threshold_and_resets_drift()
     let table = "maint_round_reindex";
     build_index_with_drift(table, 2, 1000, 300);
     let index = format!("{table}_idx");
-    assert!(!index_meta(&index).is_flat);
+    assert!(!index_meta(&index).is_flat());
     Spi::run_with_args(
         "SELECT cubelet.schedule_maintenance($1::REGCLASS)",
         &[index.as_str().into()],
@@ -767,12 +767,12 @@ fn a_round_schedules_and_rebuilds_an_outgrown_flat_index() {
     assert!(due_statements().is_empty(), "off");
     assert_eq!(crate::maintain::run_round(), 0, "off");
     assert_eq!(schedules(), 0, "off");
-    assert!(index_meta(&index).is_flat);
+    assert!(index_meta(&index).is_flat());
 
     Spi::run("SET cubelet.auto_maintain = on").expect("on");
     assert_eq!(crate::maintain::run_round(), 1);
     assert_eq!(schedules(), 1);
-    assert!(!index_meta(&index).is_flat);
+    assert!(!index_meta(&index).is_flat());
     let (inserted, total, _) = drift_of(&index);
     assert_eq!((inserted, total), (0, 2_000));
     // Scheduled now, as any other.
@@ -820,14 +820,17 @@ fn a_round_schedules_no_flat_index_that_would_stay_flat() {
     assert_eq!(crate::maintain::run_round(), 1);
     assert_eq!(schedules_where("TRUE"), 1, "only the grown one");
     for flat in ["stay_uncounted", "stay_drained", "stay_raised"] {
-        assert!(index_meta(&format!("{flat}_idx")).is_flat, "{flat}");
+        assert!(
+            index_meta(&format!("{flat}_idx")).is_flat(),
+            "{flat}"
+        );
     }
-    assert!(!index_meta("stay_grown_idx").is_flat);
+    assert!(!index_meta("stay_grown_idx").is_flat());
 
     // Counted now.
     Spi::run("ANALYZE stay_uncounted").expect("a row estimate");
     assert_eq!(crate::maintain::run_round(), 1);
-    assert!(!index_meta("stay_uncounted_idx").is_flat);
+    assert!(!index_meta("stay_uncounted_idx").is_flat());
 }
 
 /// Rolled-back inserts count for the index, and rows without a
@@ -867,11 +870,11 @@ fn a_round_goes_by_the_rows_a_rebuild_finds() {
 
     assert_eq!(crate::maintain::run_round(), 1);
     assert_eq!(schedules_where("TRUE"), 1, "only the one at 10");
-    assert!(!index_meta("edge_at_idx").is_flat);
-    assert!(index_meta("edge_below_idx").is_flat);
+    assert!(!index_meta("edge_at_idx").is_flat());
+    assert!(index_meta("edge_below_idx").is_flat());
     // As a rebuild by hand leaves it.
     Spi::run("REINDEX INDEX edge_below_idx").expect("reindex");
-    assert!(index_meta("edge_below_idx").is_flat);
+    assert!(index_meta("edge_below_idx").is_flat());
 }
 
 /// The worker's schedule is none for an index made invalid since
@@ -975,13 +978,13 @@ fn a_round_rebuilds_a_scheduled_flat_index_only_into_lists() {
     for (table, flat) in tables.iter().zip([true, true, false, false])
     {
         let index = format!("{table}_idx");
-        assert_eq!(index_meta(&index).is_flat, flat, "{table}");
+        assert_eq!(index_meta(&index).is_flat(), flat, "{table}");
     }
     assert_eq!(drift_of("wait_small_idx").0, 19, "not rebuilt");
 
     insert_rows("wait_small", 20, 20);
     assert_eq!(crate::maintain::run_round(), 1, "its 20th row");
-    assert!(!index_meta("wait_small_idx").is_flat);
+    assert!(!index_meta("wait_small_idx").is_flat());
 }
 
 /// Under a `small_n_threshold` of zero only a table without a live
@@ -1005,7 +1008,7 @@ fn a_round_rebuilds_a_flat_index_built_under_zero() {
             &[&table, &format!("{table}_idx"), &table],
         ))
         .expect("an empty index");
-        assert!(index_meta(&format!("{table}_idx")).is_flat);
+        assert!(index_meta(&format!("{table}_idx")).is_flat());
         insert_rows(table, 1, 20);
     }
     Spi::run(
@@ -1019,8 +1022,8 @@ fn a_round_rebuilds_a_flat_index_built_under_zero() {
     Spi::run("SET cubelet.auto_maintain = on").expect("on");
 
     assert_eq!(crate::maintain::run_round(), 2);
-    assert!(!index_meta("zero_scheduled_idx").is_flat);
-    assert!(!index_meta("zero_found_idx").is_flat);
+    assert!(!index_meta("zero_scheduled_idx").is_flat());
+    assert!(!index_meta("zero_found_idx").is_flat());
     assert_eq!(schedules_where("TRUE"), 2);
 }
 
@@ -1042,7 +1045,7 @@ fn a_round_spaces_the_rebuilds_of_an_index_of_dead_rows() {
         "#,
     )
     .expect("an index of 20 dead rows, scheduled");
-    assert!(index_meta("dead_idx").is_flat);
+    assert!(index_meta("dead_idx").is_flat());
     assert_eq!(drift_of("dead_idx"), (0, 20, 0.0));
     let undone = |from: i64, to: i64| {
         Spi::run(&format_sql(
@@ -1062,7 +1065,7 @@ fn a_round_spaces_the_rebuilds_of_an_index_of_dead_rows() {
     assert_eq!(crate::maintain::run_round(), 0, "9 inserts");
     undone(30, 30);
     assert_eq!(crate::maintain::run_round(), 1, "the 10th");
-    assert!(index_meta("dead_idx").is_flat, "no live row");
+    assert!(index_meta("dead_idx").is_flat(), "no live row");
     assert_eq!(drift_of("dead_idx").0, 0, "rebuilt");
 }
 
@@ -1086,7 +1089,7 @@ fn a_round_asks_a_rebuilt_index_again() {
     .expect("an empty index");
     insert_rows("asked", 1, 20);
     Spi::run("REINDEX INDEX asked_idx").expect("lists");
-    assert!(!index_meta("asked_idx").is_flat);
+    assert!(!index_meta("asked_idx").is_flat());
     Spi::run("SET cubelet.auto_maintain = on").expect("on");
     assert_eq!(crate::maintain::run_round(), 0, "lists");
 
@@ -1098,11 +1101,11 @@ fn a_round_asks_a_rebuilt_index_again() {
         "#,
     )
     .expect("flat, in another file");
-    assert!(index_meta("asked_idx").is_flat);
+    assert!(index_meta("asked_idx").is_flat());
     insert_rows("asked", 21, 60);
     Spi::run("ANALYZE asked").expect("a row estimate");
     assert_eq!(crate::maintain::run_round(), 1);
-    assert!(!index_meta("asked_idx").is_flat);
+    assert!(!index_meta("asked_idx").is_flat());
 }
 
 /// A round schedules no index it could not rebuild or read: not an
@@ -1152,7 +1155,7 @@ fn a_round_passes_over_an_index_it_cannot_schedule() {
     assert_eq!(schedules_where("TRUE"), 1, "only the plain one");
 
     assert_eq!(crate::maintain::run_round(), 1);
-    assert!(!index_meta("pass_plain_idx").is_flat);
+    assert!(!index_meta("pass_plain_idx").is_flat());
     assert_eq!(schedules_where("TRUE"), 1, "only the plain one");
 }
 
@@ -1227,9 +1230,9 @@ fn a_round_schedules_only_an_unscheduled_flat_index() {
         1
     );
     assert_eq!(schedules_where("TRUE"), 2, "none for the lists");
-    assert!(index_meta("keep_parked_idx").is_flat);
+    assert!(index_meta("keep_parked_idx").is_flat());
     for lists in ["keep_high_idx", "keep_lists_idx"] {
-        assert!(!index_meta(lists).is_flat, "{lists}");
+        assert!(!index_meta(lists).is_flat(), "{lists}");
     }
 }
 
@@ -2061,7 +2064,7 @@ fn index_overread_is_null_where_it_cannot_tell() {
     empty_flat_index("over_flat", false);
     insert_rows("over_flat", 1, 19);
     shifted_index("over_few", 243, 499, 1);
-    assert!(!index_meta("over_few_idx").is_flat);
+    assert!(!index_meta("over_few_idx").is_flat());
     shifted_index("over_lists", 245, 1_000, 0);
     run_sql("ALTER INDEX over_lists_idx SET (n_lists = 1000000)");
     for (index, why) in [

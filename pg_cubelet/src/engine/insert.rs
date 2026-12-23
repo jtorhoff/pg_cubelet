@@ -60,12 +60,12 @@
 //! k-means, unasked-for locks): from 2x ([`flat_outgrown`]) the
 //! maintenance worker schedules the index and rebuilds it, if the
 //! table's statistics say that makes lists (`maintain::FlatGrowth`),
-//! and the warning says to REINDEX one that stays flat. The insert
+//! and the warning says to REINDEX one that it does not. The insert
 //! that warns hands the index's [`FlatRows`] to `am::aminsert`'s
 //! callback, which asks the worker for that round, so it does not
-//! wait for the worker's nap (`maintain::wake_for_outgrown`). A
-//! flat scan stays exact at any size; until the rebuild it costs
-//! latency, never recall.
+//! wait for the worker's nap (`maintain::wake_for_outgrown`). Until
+//! the rebuild VACUUM splits the list (`engine::split`): the index
+//! still counts as built flat, and warns.
 
 #![forbid(unsafe_code)]
 
@@ -165,7 +165,7 @@ pub(crate) fn insert_row(
         // After validation, before the append (module docs); once.
         if let Some(outgrown) = outgrown.take() {
             let inserted = bump_inserted_count(idx);
-            if meta.is_flat {
+            if meta.built_flat() {
                 warn_flat_growth(idx, &meta, inserted, outgrown);
             }
         }
@@ -262,13 +262,14 @@ fn warn_flat_growth(
     ) {
         warning!(
             "pg_cubelet: index \"{}\" bootstrapped as a flat \
-             (exact) index below small_n_threshold = {} rows and has \
-             now grown to ~{} rows via inserts — scans remain exact \
-             but score every row; the maintenance worker \
-             (cubelet.auto_maintain) rebuilds it into lists once the \
-             table's statistics show small_n_threshold vectors: if \
-             it stays flat, ANALYZE the table, see cubelet.doctor() \
-             and cubelet.maintenance_status(), or REINDEX it",
+             (one-list) index below small_n_threshold = {} rows and \
+             has now grown to ~{} rows via inserts — VACUUM splits \
+             its list, but a rebuilt index searches faster; the \
+             maintenance worker (cubelet.auto_maintain) rebuilds it \
+             once the table's statistics show small_n_threshold \
+             vectors: if it does not, ANALYZE the table, see \
+             cubelet.doctor() and cubelet.maintenance_status(), or \
+             REINDEX it",
             idx.name(),
             meta.small_n_threshold,
             effective_total,
