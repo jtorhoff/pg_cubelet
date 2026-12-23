@@ -653,7 +653,7 @@ impl Shadow {
         }
     }
 
-    /// The lists a build would put `vectors` in.
+    /// The nearest list of each of `vectors`.
     fn lists_of(
         &self,
         vectors: &[Vec<Vec<f32>>],

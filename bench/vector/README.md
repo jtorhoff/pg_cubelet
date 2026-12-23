@@ -533,7 +533,9 @@ bench/vector/
                             (any architecture);
                             `cargo run --release --bin kmeans` k-means training and nearest-centroid assignment (any architecture);
                             `cargo run --release --bin minibatch` k-means on a sample in batches against one batch and against
-                            Lloyd's on every row: the rows a scan reads for a recall (any architecture)
+                            Lloyd's on every row: the rows a scan reads for a recall (any architecture);
+                            `cargo run --release --bin groups` the assign pass by groups of lists against comparing every list:
+                            its time and the rows a scan reads for a recall (any architecture)
   cleanup.sh                stops leftover scratch Postgres instances
   REPORT-*.md               write-ups
   results/                  timestamped JSON + markdown (gitignored)

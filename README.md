@@ -99,7 +99,8 @@ the settings.
    of the rows, finishing with mini-batch steps if the sample is large [2]. Cosine indexes use spherical
    k-means [3]. Inner-product indexes cluster by L2, a simpler variant of [4], as the centroid with the
    largest norm would otherwise attract most rows.
-2. **Encode.** Each row joins the list of its nearest centroid. Its offset from that centroid is padded
+2. **Encode.** Each row joins the list of its nearest centroid (from 4,000 lists on, of the nearest in its 16
+   closest groups of lists, which is not always the nearest of all). Its offset from that centroid is padded
    with zeros to a multiple of 64 dimensions (at least 256), randomly rotated and reduced to one sign bit
    per dimension: its RaBitQ code [5]. The rotation combines random signs, Walsh-Hadamard transforms [6]
    and permutations, after [7, 8, 9]; it is regenerated from the seed, not stored.

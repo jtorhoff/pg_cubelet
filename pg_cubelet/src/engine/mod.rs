@@ -14,6 +14,8 @@
 //! - [`rng`]: the deterministic generator behind the rotation, the
 //!   query rounding and k-means.
 //! - [`kmeans`]: sample-based IVF training.
+//! - [`groups`]: the build's assign pass over many lists, by groups
+//!   of their centroids.
 //! - [`rows`]: the k-means sample, held as the column's type or
 //!   as E3M4 bytes.
 //! - [`source`]: the build's passes over the table: the blocks and
@@ -71,6 +73,7 @@ pub(crate) mod cpu_paths;
 pub(crate) mod distance;
 pub(crate) mod features;
 pub(crate) mod filter;
+pub(crate) mod groups;
 pub(crate) mod heap;
 pub(crate) mod insert;
 pub(crate) mod kernel;

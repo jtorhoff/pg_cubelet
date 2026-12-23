@@ -1251,6 +1251,137 @@ fn a_build_in_batches_trains_as_its_batches_do() {
     Spi::run("RESET log_min_messages").expect("reset level");
 }
 
+/// A build over many lists puts each row in the list its nearest
+/// groups give it, by L2 and by cosine, whatever the parallelism,
+/// and some in another than the nearest; one of a list too few
+/// puts every row in the nearest.
+#[pg_test]
+fn a_build_of_many_lists_assigns_by_groups() {
+    use crate::engine::{
+        build::TEST_GROUPED_LISTS,
+        groups::{Groups, SEARCHED, default_groups},
+        kmeans::KMeans,
+        metric::Metric,
+    };
+    install_am_opclasses();
+    let (table, n, dim, lists, seed) =
+        ("grouped_lists", 4_000, 24, 400usize, 5);
+    let index = format!("{table}_idx");
+    let n_groups = default_groups(lists);
+    assert!(n_groups as usize > 2 * SEARCHED, "premise");
+    run_fmt(
+        r#"
+            CREATE TABLE %I (
+                id BIGINT PRIMARY KEY,
+                embedding VECTOR(%L)
+            )
+        "#,
+        &[&table, &dim],
+    );
+    // Spread out, so that a row's nearest list can lie in none of
+    // its groups.
+    let mut rng = crate::engine::rng::SplitMix64::new(11);
+    let rows: Vec<Vec<f32>> = (0..n)
+        .map(|_| (0..dim).map(|_| rng.next_f32() - 0.5).collect())
+        .collect();
+    bulk_insert_vectors(table, &rows);
+    let rows = Spi::connect(|client| {
+        client
+            .select(
+                &format_sql(
+                    r#"
+                        SELECT
+                            ctid::TEXT AS at,
+                            embedding::REAL[] AS v
+                        FROM %I
+                    "#,
+                    &[&table],
+                ),
+                None,
+                &[],
+            )
+            .expect("rows")
+            .map(|row| {
+                (
+                    row.get_by_name::<String, _>("at")
+                        .unwrap()
+                        .unwrap(),
+                    row.get_by_name::<Vec<f32>, _>("v")
+                        .unwrap()
+                        .unwrap(),
+                )
+            })
+            .collect::<Vec<(String, Vec<f32>)>>()
+    });
+    // `emit_log_hook` sees only what passes `log_min_messages`.
+    Spi::run("SET log_min_messages = debug1").expect("set level");
+    for (ops, metric) in [
+        ("vector_l2_ops", Metric::L2),
+        ("vector_cosine_ops", Metric::Cosine),
+    ] {
+        for (parallelism, least) in
+            [(0, lists), (3, lists), (3, lists + 1)]
+        {
+            let grouped = lists >= least;
+            Spi::run(&format_sql(
+                "SET cubelet.build_parallelism = %L",
+                &[&parallelism],
+            ))
+            .expect("set build_parallelism");
+            TEST_GROUPED_LISTS.set(Some(least));
+            let create = format_sql(
+                "CREATE INDEX %I ON %I USING cubelet (embedding %I) \
+                 WITH (seed = %L, n_lists = %L)",
+                &[&index, &table, &ops, &seed, &lists],
+            );
+            let (_, messages) = capture_level(pg_sys::DEBUG1, || {
+                Spi::run(&create).expect("create index");
+            });
+            TEST_GROUPED_LISTS.set(None);
+            assert_eq!(
+                messages
+                    .iter()
+                    .any(|m| m.contains("groups of lists")),
+                grouped,
+                "{ops}: {messages:?}"
+            );
+            let built = rq_decode(&index, false);
+            let km = KMeans {
+                centroids: built.centroids,
+            };
+            let vectors: Vec<&[f32]> =
+                rows.iter().map(|r| r.1.as_slice()).collect();
+            let groups = Groups::new(&km, n_groups, metric, seed, 1);
+            let (mut want, mut nearest) = (vec![0; n], vec![0; n]);
+            groups.assign_rows(&vectors, SEARCHED, &mut want);
+            km.assign_rows(&vectors, metric, &mut nearest);
+            assert_ne!(want, nearest, "premise, {ops}");
+            if !grouped {
+                want = nearest;
+            }
+            let mut got: Vec<(String, usize)> = built
+                .lists
+                .iter()
+                .enumerate()
+                .flat_map(|(list, records)| {
+                    records.iter().map(move |r| {
+                        (format!("({},{})", r.tid.0, r.tid.1), list)
+                    })
+                })
+                .collect();
+            got.sort();
+            let mut want: Vec<(String, usize)> =
+                rows.iter().map(|r| r.0.clone()).zip(want).collect();
+            want.sort();
+            assert!(got == want, "{ops}, {parallelism}, {least}");
+            Spi::run(&format_sql("DROP INDEX %I", &[&index]))
+                .expect("drop");
+        }
+    }
+    Spi::run("RESET cubelet.build_parallelism").expect("reset");
+    Spi::run("RESET log_min_messages").expect("reset level");
+}
+
 /// A build whose sample is held as E3M4 leaves the centroids that
 /// k-means gives the table's rows, in the sample's order, held so
 /// about the median of the count's rows: both normalized for a

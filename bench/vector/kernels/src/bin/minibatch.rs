@@ -12,7 +12,7 @@
 //! - `whole`: Lloyd's iterations on every sample row at once, which
 //!   takes the memory and ten times the time.
 //!
-//! Every row is then assigned as the build assigns it, and held-out
+//! Every row then goes to its nearest list, and held-out
 //! queries probe the lists in a scan's order (nearest centroid
 //! first, by the index's metric).
 //!
@@ -55,208 +55,13 @@ mod metric;
 #[allow(dead_code)]
 #[path = "../../../../../pg_cubelet/src/engine/rng.rs"]
 mod rng;
+#[path = "../recall.rs"]
+mod recall;
 
 use kmeans::{KMeans, MAX_ITERATIONS, draw_sample};
-use metric::{Metric, exact_key};
-use std::io::Read;
+use metric::Metric;
+use recall::{Curve, KEPT, TOP, assign, list, read_rows, truth};
 use std::time::Instant;
-
-/// Neighbours counted a query.
-const TOP: usize = 10;
-/// Nearest rows kept a query: [`TOP`] and room for ties with the
-/// last of them.
-const KEPT: usize = 32;
-
-/// The file's rows, `dim` `f32`s each, at most `limit` of them.
-fn read_rows(
-    path: &str,
-    dim: usize,
-    limit: usize,
-) -> Vec<f32> {
-    let mut file = std::fs::File::open(path)
-        .unwrap_or_else(|e| panic!("{path}: {e}"));
-    let bytes = file.metadata().expect("metadata").len() as usize;
-    assert!(
-        bytes.is_multiple_of(4 * dim),
-        "{path}: not {dim}-d rows"
-    );
-    let rows = (bytes / (4 * dim)).min(limit);
-    let mut out = Vec::with_capacity(rows * dim);
-    let mut buf = vec![0u8; 4 * dim * 4096];
-    while out.len() < rows * dim {
-        let want = (4 * (rows * dim - out.len())).min(buf.len());
-        file.read_exact(&mut buf[..want]).expect("read");
-        let (fours, _) = buf[..want].as_chunks::<4>();
-        out.extend(fours.iter().map(|b| f32::from_le_bytes(*b)));
-    }
-
-    out
-}
-
-/// `f` over `items` in `threads` chunks, the results in order.
-fn chunked<T: Sync, R: Send>(
-    items: &[T],
-    threads: usize,
-    f: impl Fn(&[T]) -> R + Sync,
-) -> Vec<R> {
-    let chunk = items.len().div_ceil(threads.max(1)).max(1);
-
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = items
-            .chunks(chunk)
-            .map(|c| scope.spawn(|| f(c)))
-            .collect();
-
-        handles
-            .into_iter()
-            .map(|h| h.join().expect("worker"))
-            .collect()
-    })
-}
-
-/// Each query's exact neighbours: the rows no farther than its
-/// tenth nearest.
-fn truth(
-    base: &[&[f32]],
-    queries: &[&[f32]],
-    metric: Metric,
-    threads: usize,
-) -> Vec<Vec<u32>> {
-    chunked(queries, threads, |chunk| {
-        chunk
-            .iter()
-            .map(|q| {
-                let mut best: Vec<(f32, u32)> = Vec::new();
-                for (i, row) in base.iter().enumerate() {
-                    let key = exact_key(metric, q, row);
-                    if best.len() == KEPT && key >= best[KEPT - 1].0 {
-                        continue;
-                    }
-                    let at = best.partition_point(|b| b.0 <= key);
-                    best.insert(at, (key, i as u32));
-                    best.truncate(KEPT);
-                }
-                let tenth = best[TOP - 1].0;
-
-                best.iter()
-                    .filter(|b| b.0 <= tenth)
-                    .map(|b| b.1)
-                    .collect()
-            })
-            .collect::<Vec<Vec<u32>>>()
-    })
-    .into_iter()
-    .flatten()
-    .collect()
-}
-
-/// Every row's list, as the build's assign pass finds it.
-fn assign(
-    km: &KMeans,
-    base: &[&[f32]],
-    metric: Metric,
-    threads: usize,
-) -> Vec<u32> {
-    chunked(base, threads, |chunk| {
-        let mut out = vec![0usize; chunk.len()];
-        km.assign_rows(chunk, metric, &mut out);
-
-        out
-    })
-    .into_iter()
-    .flatten()
-    .map(|c| c as u32)
-    .collect()
-}
-
-/// Mean recall@10 and mean rows read after probing `p` lists, at
-/// index `p` (`0..=lists`).
-struct Curve {
-    recall: Vec<f64>,
-    rows: Vec<f64>,
-}
-
-impl Curve {
-    fn of(
-        km: &KMeans,
-        sizes: &[u32],
-        assigned: &[u32],
-        queries: &[&[f32]],
-        truth: &[Vec<u32>],
-        metric: Metric,
-        threads: usize,
-    ) -> Self {
-        let lists = sizes.len();
-        let pairs: Vec<(&[f32], &Vec<u32>)> =
-            queries.iter().copied().zip(truth).collect();
-        let parts = chunked(&pairs, threads, |chunk| {
-            let mut recall = vec![0f64; lists + 1];
-            let mut rows = vec![0f64; lists + 1];
-            let mut rank = vec![0usize; lists];
-            for (q, near) in chunk {
-                let mut order: Vec<(f32, usize)> = km
-                    .centroids
-                    .iter()
-                    .enumerate()
-                    .map(|(l, c)| (exact_key(metric, q, c), l))
-                    .collect();
-                order.sort_by(|a, b| a.0.total_cmp(&b.0));
-                for (p, &(_, l)) in order.iter().enumerate() {
-                    rank[l] = p;
-                }
-                // Neighbours a list holds, by its place in the
-                // probe order.
-                let mut held = vec![0usize; lists];
-                for &row in near.iter() {
-                    held[rank[assigned[row as usize] as usize]] += 1;
-                }
-                let (mut found, mut read) = (0usize, 0u64);
-                for (p, &(_, l)) in order.iter().enumerate() {
-                    found += held[p];
-                    read += u64::from(sizes[l]);
-                    recall[p + 1] +=
-                        found.min(TOP) as f64 / TOP as f64;
-                    rows[p + 1] += read as f64;
-                }
-            }
-
-            (recall, rows)
-        });
-        let mut recall = vec![0f64; lists + 1];
-        let mut rows = vec![0f64; lists + 1];
-        for (r, w) in parts {
-            for p in 0..=lists {
-                recall[p] += r[p] / queries.len() as f64;
-                rows[p] += w[p] / queries.len() as f64;
-            }
-        }
-
-        Curve { recall, rows }
-    }
-
-    /// The lists probed and the rows read where mean recall
-    /// reaches `target`, between two probe counts in proportion.
-    fn reach(
-        &self,
-        target: f64,
-    ) -> (f64, f64) {
-        let Some(p) = self.recall.iter().position(|&r| r >= target)
-        else {
-            return (f64::NAN, f64::NAN);
-        };
-        if p == 0 {
-            return (0.0, 0.0);
-        }
-        let part = (target - self.recall[p - 1])
-            / (self.recall[p] - self.recall[p - 1]);
-
-        (
-            (p - 1) as f64 + part,
-            self.rows[p - 1]
-                + part * (self.rows[p] - self.rows[p - 1]),
-        )
-    }
-}
 
 /// How a sample of several batches is trained on (the file's
 /// header).
@@ -338,23 +143,6 @@ struct Run {
     train_s: f64,
     /// Lists probed and rows read, a target.
     reach: Vec<(f64, f64)>,
-}
-
-fn list<T>(
-    value: Option<&String>,
-    default: &[T],
-) -> Vec<T>
-where
-    T: std::str::FromStr + Clone,
-{
-    value.map_or_else(
-        || default.to_vec(),
-        |v| {
-            v.split(',')
-                .map(|x| x.parse().ok().expect("a number list"))
-                .collect()
-        },
-    )
 }
 
 fn mean(xs: impl Iterator<Item = f64>) -> f64 {

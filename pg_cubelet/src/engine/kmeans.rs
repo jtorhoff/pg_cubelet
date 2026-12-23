@@ -149,8 +149,6 @@ impl KMeans {
 
     /// [`train_batches`](Self::train_batches) on a sample of one
     /// batch.
-    // tests and `bench/vector/kernels`
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn train_sample<S: Sample + ?Sized>(
         sample: &S,
         dim: usize,
@@ -244,16 +242,16 @@ impl KMeans {
     /// Each of `rows`' nearest centroid by `metric`'s
     /// [`Metric::partition`] into `out`: what
     /// [`assign`](Self::assign) picks, found blocked
-    /// ([`nearest_rows`]).
+    /// ([`Keyed::nearest_rows`]).
     pub(crate) fn assign_rows(
         &self,
         rows: &[&[f32]],
         metric: Metric,
         out: &mut [usize],
     ) {
-        let metric = metric.partition();
-        let terms = centroid_terms(&self.centroids, metric);
-        nearest_rows(rows, &self.centroids, &terms, metric, out);
+        let centroids: Vec<&[f32]> =
+            self.centroids.iter().map(Vec::as_slice).collect();
+        Keyed::new(centroids, metric).nearest_rows(rows, out);
     }
 
     /// The index of `vectors`'s nearest centroid, by `metric`'s
@@ -520,8 +518,8 @@ pub(crate) fn full_sample(
 }
 
 /// Bytes k-means holds besides its sample: the centroids and their
-/// sums. Each worker's keys ([`nearest_rows`]), small beside them,
-/// are left out: the sample, so the index, must not depend on
+/// sums. Each worker's keys ([`Keyed::each_keys`]), small beside
+/// them, are left out: the sample, so the index, must not depend on
 /// `parallelism`.
 pub(crate) fn scratch_bytes(
     n_lists: usize,
@@ -579,134 +577,171 @@ pub(crate) fn batch_size(
     fits.max(MIN_ROWS_PER_LIST * lists).min(full)
 }
 
-/// What [`nearest_rows`] needs of the centroids besides
-/// themselves: each one's norm, and the term of its key (for L2
-/// `|c|^2`, for cosine `1 / |c|`, 0 for a zero centroid).
-struct CentroidTerms {
+/// Centroids with what a key ([`Self::each_keys`]) needs of them
+/// besides themselves: each one's norm, and the term of its key by
+/// `metric` (for L2 `|c|^2`, for cosine `1 / |c|`, 0 for a zero
+/// centroid).
+pub(super) struct Keyed<C> {
+    centroids: Vec<C>,
+    metric: Metric,
     norm: Vec<f32>,
     term: Vec<f32>,
 }
 
-fn centroid_terms(
-    centroids: &[Vec<f32>],
-    metric: Metric,
-) -> CentroidTerms {
-    debug_assert!(metric == metric.partition());
-    let sq: Vec<f32> =
-        centroids.iter().map(|c| distance::dot(c, c)).collect();
-    let norm: Vec<f32> = sq.iter().map(|s| s.sqrt()).collect();
-    let term = match metric {
-        Metric::Cosine => norm
+impl<C: AsRef<[f32]>> Keyed<C> {
+    /// `centroids`, compared by `metric`'s [`Metric::partition`].
+    pub(super) fn new(
+        centroids: Vec<C>,
+        metric: Metric,
+    ) -> Self {
+        assert!(!centroids.is_empty(), "pg_cubelet: no centroids");
+        let metric = metric.partition();
+        let sq: Vec<f32> = centroids
             .iter()
-            .map(|&n| {
-                if n > 0.0 && n.is_finite() {
-                    1.0 / n
-                } else {
-                    0.0
-                }
-            })
-            .collect(),
-        _ => sq,
-    };
-
-    CentroidTerms { norm, term }
-}
-
-/// Rows [`nearest_rows`] takes past each centroid group together:
-/// [`TILE_COLS`] tiles of [`TILE_ROWS`] share each [`TILE_COLS`]
-/// centroids read.
-const BLOCK_ROWS: usize = TILE_COLS * TILE_ROWS;
-
-/// The nearest centroid of each row by exact distance, as
-/// [`nearest_centroid`] has it, found fast. Keys come [`TILE_ROWS`]
-/// rows against [`TILE_COLS`] centroids at a time
-/// ([`distance::dot_tile`]), [`BLOCK_ROWS`] rows past each such
-/// group: `|c|^2 - 2 x.c` for L2 and `-x.c / |c|` for cosine, the
-/// distance's order for a fixed row (`|x|` terms dropped). A key's
-/// rounding grows with `|c|^2`, not with the distance (data far from
-/// the origin), so a key is only a filter: every centroid whose key,
-/// less twice its error bound, is within the best key plus twice its
-/// own, and any non-finite one, is ranked by the exact distance
-/// ([`nan_last`]; ties to the lower index). Usually that is one
-/// centroid. A row's result does not depend on its neighbours: a
-/// short last tile repeats a row, a short last group a centroid.
-fn nearest_rows(
-    rows: &[&[f32]],
-    centroids: &[Vec<f32>],
-    terms: &CentroidTerms,
-    metric: Metric,
-    out: &mut [usize],
-) {
-    assert_eq!(rows.len(), out.len()); // internal
-    assert!(!centroids.is_empty(), "pg_cubelet: no centroids");
-    let k = centroids.len();
-    let last = k - 1;
-    let per_scale = distance::key_error_per_scale(centroids[0].len());
-    let mut keys = vec![0f32; BLOCK_ROWS * k];
-    let mut candidates = Vec::new();
-
-    for (block, slots) in
-        rows.chunks(BLOCK_ROWS).zip(out.chunks_mut(BLOCK_ROWS))
-    {
-        let tiles: Vec<TileRows<'_>> = block
-            .chunks(TILE_ROWS)
-            .map(|tile| {
-                TileRows::new(std::array::from_fn(|r| {
-                    tile[r.min(tile.len() - 1)]
-                }))
-            })
+            .map(|c| distance::dot(c.as_ref(), c.as_ref()))
             .collect();
-        for first in (0..k).step_by(TILE_COLS) {
-            let cs: [&[f32]; TILE_COLS] = std::array::from_fn(|j| {
-                centroids[(first + j).min(last)].as_slice()
-            });
-            for (t, tile) in tiles.iter().enumerate() {
-                let dots = distance::dot_tile(tile, cs);
-                for (r, row) in dots.iter().enumerate() {
-                    let at = t * TILE_ROWS + r;
-                    if at >= block.len() {
-                        break;
+        let norm: Vec<f32> = sq.iter().map(|s| s.sqrt()).collect();
+        let term = match metric {
+            Metric::Cosine => norm
+                .iter()
+                .map(|&n| {
+                    if n > 0.0 && n.is_finite() {
+                        1.0 / n
+                    } else {
+                        0.0
                     }
-                    for (j, &dot) in row.iter().enumerate() {
-                        let c = first + j;
-                        if c > last {
+                })
+                .collect(),
+            _ => sq,
+        };
+
+        Keyed {
+            centroids,
+            metric,
+            norm,
+            term,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn centroids(&self) -> &[C] {
+        &self.centroids
+    }
+
+    /// The exact distance of `row` to centroid `c`, NaN last.
+    pub(super) fn exact(
+        &self,
+        row: &[f32],
+        c: usize,
+    ) -> f32 {
+        nan_last(exact_distance(
+            self.metric,
+            row,
+            self.centroids[c].as_ref(),
+        ))
+    }
+
+    /// Every row's keys of all centroids, in the rows' order, to
+    /// `each` with the row's place. Keys come [`TILE_ROWS`] rows
+    /// against [`TILE_COLS`] centroids at a time
+    /// ([`distance::dot_tile`]), [`BLOCK_ROWS`] rows past each such
+    /// group: `|c|^2 - 2 x.c` for L2 and `-x.c / |c|` for cosine, the
+    /// distance's order for a fixed row (`|x|` terms dropped). A
+    /// key's rounding grows with `|c|^2`, not with the distance (data
+    /// far from the origin), so a key is only a filter: a caller
+    /// ranks those within their error bounds ([`RowKeys::slack`]) by
+    /// the exact distance. A row's keys do not depend on its
+    /// neighbours: a short last tile repeats a row, a short last
+    /// group a centroid.
+    fn each_keys(
+        &self,
+        rows: &[&[f32]],
+        mut each: impl FnMut(usize, &RowKeys<'_>),
+    ) {
+        let centroids = &self.centroids;
+        let k = centroids.len();
+        let last = k - 1;
+        let per_scale = distance::key_error_per_scale(
+            centroids[0].as_ref().len(),
+        );
+        let mut keys = vec![0f32; BLOCK_ROWS * k];
+
+        for (b, block) in rows.chunks(BLOCK_ROWS).enumerate() {
+            let tiles: Vec<TileRows<'_>> = block
+                .chunks(TILE_ROWS)
+                .map(|tile| {
+                    TileRows::new(std::array::from_fn(|r| {
+                        tile[r.min(tile.len() - 1)]
+                    }))
+                })
+                .collect();
+            for first in (0..k).step_by(TILE_COLS) {
+                let cs: [&[f32]; TILE_COLS] =
+                    std::array::from_fn(|j| {
+                        centroids[(first + j).min(last)].as_ref()
+                    });
+                for (t, tile) in tiles.iter().enumerate() {
+                    let dots = distance::dot_tile(tile, cs);
+                    for (r, row) in dots.iter().enumerate() {
+                        let at = t * TILE_ROWS + r;
+                        if at >= block.len() {
                             break;
                         }
-                        keys[at * k + c] = match metric {
-                            Metric::Cosine => -dot * terms.term[c],
-                            _ => terms.term[c] - 2.0 * dot,
-                        };
+                        for (j, &dot) in row.iter().enumerate() {
+                            let c = first + j;
+                            if c > last {
+                                break;
+                            }
+                            keys[at * k + c] = match self.metric {
+                                Metric::Cosine => -dot * self.term[c],
+                                _ => self.term[c] - 2.0 * dot,
+                            };
+                        }
                     }
                 }
             }
+            for (at, &row) in block.iter().enumerate() {
+                let keys = RowKeys {
+                    row,
+                    keys: &keys[at * k..][..k],
+                    norm: distance::dot(row, row).sqrt(),
+                    norms: &self.norm,
+                    per_scale,
+                    metric: self.metric,
+                };
+                each(b * BLOCK_ROWS + at, &keys);
+            }
         }
-        for (at, (row, slot)) in block.iter().zip(slots).enumerate() {
-            let keys = &keys[at * k..][..k];
-            let xn = distance::dot(row, row).sqrt();
-            let err = |c: usize| match metric {
-                Metric::Cosine => per_scale * xn,
-                _ => per_scale * (xn + terms.norm[c]).powi(2),
-            };
-            let upper = (0..k)
-                .map(|c| keys[c] + 2.0 * err(c))
-                .filter(|u| u.is_finite())
+    }
+
+    /// The nearest centroid of each row by exact distance, as
+    /// [`nearest_centroid`] has it, found fast: every centroid whose
+    /// key ([`Self::each_keys`]), less twice its error bound, is
+    /// within the best key plus twice its own, and any non-finite
+    /// one, is ranked by the exact distance ([`nan_last`]; ties to
+    /// the lower index). Usually that is one centroid.
+    pub(super) fn nearest_rows(
+        &self,
+        rows: &[&[f32]],
+        out: &mut [usize],
+    ) {
+        assert_eq!(rows.len(), out.len()); // internal
+        let k = self.centroids.len();
+        let mut candidates = Vec::new();
+
+        self.each_keys(rows, |at, keys| {
+            let bound = (0..k)
+                .map(|c| keys.most(c))
                 .fold(f32::INFINITY, f32::min);
             candidates.clear();
-            // A NaN bound is a candidate too.
-            candidates.extend((0..k).filter(|&c| {
-                let lo = keys[c] - 2.0 * err(c);
-                lo.is_nan() || lo <= upper
-            }));
-            *slot = match candidates.as_slice() {
+            candidates
+                .extend((0..k).filter(|&c| keys.can_reach(c, bound)));
+            out[at] = match candidates.as_slice() {
                 [only] => *only,
                 _ => {
                     let mut best = (f32::NAN, candidates[0]);
                     for &c in &candidates {
-                        let d = nan_last(exact_distance(
-                            metric,
-                            row,
-                            &centroids[c],
-                        ));
+                        let d = self.exact(keys.row, c);
                         if c == candidates[0]
                             || d.total_cmp(&best.0).is_lt()
                         {
@@ -716,19 +751,110 @@ fn nearest_rows(
                     best.1
                 }
             };
-        }
+        });
+    }
+
+    /// The `n` nearest centroids of each row by exact distance (ties
+    /// to the lower index), in no order, to `each` with the row's
+    /// place: [`Self::nearest_rows`]' filter, by the `n`th best key.
+    pub(super) fn nearest_n_rows(
+        &self,
+        rows: &[&[f32]],
+        n: usize,
+        mut each: impl FnMut(usize, &[usize]),
+    ) {
+        let k = self.centroids.len();
+        let n = n.clamp(1, k);
+        let mut most = Vec::with_capacity(k);
+        let mut candidates: Vec<usize> = Vec::with_capacity(k);
+
+        self.each_keys(rows, |at, keys| {
+            most.clear();
+            most.extend((0..k).map(|c| keys.most(c)));
+            let (_, &mut bound, _) =
+                most.select_nth_unstable_by(n - 1, f32::total_cmp);
+            candidates.clear();
+            candidates
+                .extend((0..k).filter(|&c| keys.can_reach(c, bound)));
+            if candidates.len() > n {
+                let mut ranked: Vec<(f32, usize)> = candidates
+                    .iter()
+                    .map(|&c| (self.exact(keys.row, c), c))
+                    .collect();
+                ranked.sort_unstable_by(|a, b| {
+                    a.0.total_cmp(&b.0).then(a.1.cmp(&b.1))
+                });
+                candidates.clear();
+                candidates.extend(ranked[..n].iter().map(|r| r.1));
+            }
+            each(at, &candidates);
+        });
     }
 }
 
-/// [`nearest_rows`] over `vectors`' rows `sample_idx`, read
+/// Rows [`Keyed::each_keys`] takes past each centroid group together:
+/// [`TILE_COLS`] tiles of [`TILE_ROWS`] share each [`TILE_COLS`]
+/// centroids read.
+const BLOCK_ROWS: usize = TILE_COLS * TILE_ROWS;
+
+/// A row's keys ([`Keyed::each_keys`]), one a centroid.
+struct RowKeys<'a> {
+    row: &'a [f32],
+    keys: &'a [f32],
+    /// `|row|`.
+    norm: f32,
+    norms: &'a [f32],
+    per_scale: f32,
+    metric: Metric,
+}
+
+impl RowKeys<'_> {
+    /// Twice the error bound of centroid `c`'s key.
+    fn slack(
+        &self,
+        c: usize,
+    ) -> f32 {
+        2.0 * match self.metric {
+            Metric::Cosine => self.per_scale * self.norm,
+            _ => self.per_scale * (self.norm + self.norms[c]).powi(2),
+        }
+    }
+
+    /// The most centroid `c`'s exact key can be; infinite where the
+    /// key overflowed.
+    fn most(
+        &self,
+        c: usize,
+    ) -> f32 {
+        let most = self.keys[c] + self.slack(c);
+
+        if most.is_finite() {
+            most
+        } else {
+            f32::INFINITY
+        }
+    }
+
+    /// Whether centroid `c`'s exact key can be `bound` or less, or
+    /// the least it can be is NaN.
+    fn can_reach(
+        &self,
+        c: usize,
+        bound: f32,
+    ) -> bool {
+        let least = self.keys[c] - self.slack(c);
+
+        least.is_nan() || least <= bound
+    }
+}
+
+/// [`Keyed::nearest_rows`] over `vectors`' rows `sample_idx`, read
 /// [`BLOCK_ROWS`] at a time into `bufs`.
 fn assign_chunk<S: Sample + ?Sized>(
     assignment: &mut [usize],
     sample_idx: &[usize],
     vectors: &S,
-    centroids: &[Vec<f32>],
-    terms: &CentroidTerms,
-    metric: Metric,
+    centroids: &Keyed<&[f32]>,
     dim: usize,
 ) {
     let mut bufs: [Vec<f32>; BLOCK_ROWS] =
@@ -745,14 +871,14 @@ fn assign_chunk<S: Sample + ?Sized>(
                 vectors.row(vi, free.next().expect("a buffer a row"))
             })
             .collect();
-        nearest_rows(&rows, centroids, terms, metric, slots);
+        centroids.nearest_rows(&rows, slots);
     }
 }
 
 /// The assign phase: each `assignment[i]` depends on one vector and
-/// the shared centroids ([`nearest_rows`]), so any split across
-/// threads gives the serial result. `parallelism <= 1` runs the same
-/// loop without threads.
+/// the shared centroids ([`Keyed::nearest_rows`]), so any split
+/// across threads gives the serial result. `parallelism <= 1` runs
+/// the same loop without threads.
 fn assign_step<S: Sample + ?Sized>(
     assignment: &mut [usize],
     sample_idx: &[usize],
@@ -762,11 +888,13 @@ fn assign_step<S: Sample + ?Sized>(
     dim: usize,
     parallelism: usize,
 ) {
-    let terms = centroid_terms(centroids, metric);
+    let centroids = Keyed::new(
+        centroids.iter().map(Vec::as_slice).collect(),
+        metric,
+    );
     if parallelism <= 1 {
         assign_chunk(
-            assignment, sample_idx, vectors, centroids, &terms,
-            metric, dim,
+            assignment, sample_idx, vectors, &centroids, dim,
         );
 
         return;
@@ -778,11 +906,10 @@ fn assign_step<S: Sample + ?Sized>(
             .chunks_mut(chunk_len)
             .zip(sample_idx.chunks(chunk_len))
         {
-            let (centroids, terms) = (&centroids, &terms);
+            let centroids = &centroids;
             scope.spawn(move || {
                 assign_chunk(
-                    a_chunk, i_chunk, vectors, centroids, terms,
-                    metric, dim,
+                    a_chunk, i_chunk, vectors, centroids, dim,
                 );
             });
         }
