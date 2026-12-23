@@ -42,7 +42,7 @@ pub(crate) fn read_rows(
 }
 
 /// `f` over `items` in `threads` chunks, the results in order.
-pub(crate) fn chunked<T: Sync, R: Send>(
+fn chunked<T: Sync, R: Send>(
     items: &[T],
     threads: usize,
     f: impl Fn(&[T]) -> R + Sync,
@@ -105,9 +105,20 @@ pub(crate) fn assign(
     metric: Metric,
     threads: usize,
 ) -> Vec<u32> {
+    assign_by(base, threads, |chunk, out| {
+        km.assign_rows(chunk, metric, out)
+    })
+}
+
+/// Every row's list, as `assign_rows` finds it a chunk at a time.
+pub(crate) fn assign_by(
+    base: &[&[f32]],
+    threads: usize,
+    assign_rows: impl Fn(&[&[f32]], &mut [usize]) + Sync,
+) -> Vec<u32> {
     chunked(base, threads, |chunk| {
         let mut out = vec![0usize; chunk.len()];
-        km.assign_rows(chunk, metric, &mut out);
+        assign_rows(chunk, &mut out);
 
         out
     })
@@ -120,8 +131,8 @@ pub(crate) fn assign(
 /// Mean recall@10 and mean rows read after probing `p` lists, at
 /// index `p` (`0..=lists`).
 pub(crate) struct Curve {
-    pub(crate) recall: Vec<f64>,
-    pub(crate) rows: Vec<f64>,
+    recall: Vec<f64>,
+    rows: Vec<f64>,
 }
 
 impl Curve {

@@ -50,7 +50,7 @@ mod recall;
 use groups::{Groups, default_groups};
 use kmeans::{KMeans, MAX_ITERATIONS, draw_sample};
 use metric::Metric;
-use recall::{Curve, TOP, assign, chunked, list, read_rows, truth};
+use recall::{Curve, TOP, assign, assign_by, list, read_rows, truth};
 use std::time::Instant;
 
 /// `f`'s result and the seconds it took.
@@ -170,16 +170,9 @@ fn main() {
             Groups::new(&km, n_groups, metric, seed, threads);
         for &searched in &searched {
             let (assigned, s) = timed(|| {
-                chunked(&base, threads, |chunk| {
-                    let mut out = vec![0usize; chunk.len()];
-                    groups.assign_rows(chunk, searched, &mut out);
-
-                    out
+                assign_by(&base, threads, |chunk, out| {
+                    groups.assign_rows(chunk, searched, out)
                 })
-                .into_iter()
-                .flatten()
-                .map(|l| l as u32)
-                .collect::<Vec<u32>>()
             });
             let other = assigned
                 .iter()

@@ -44,22 +44,22 @@ pub(super) fn encode<'q>(
     let rotation = Rotation::new(ctx.seed, dim_n);
     let least = test_grouped_lists().unwrap_or(groups::MIN_LISTS);
     let groups = (n_lists >= least).then(|| {
-        Groups::new(
+        let groups = Groups::new(
             km,
             groups::default_groups(n_lists),
             metric,
             ctx.seed,
             parallelism,
-        )
-    });
-    if let Some(groups) = &groups {
+        );
         debug1!(
             "pg_cubelet: rows are assigned by their {} nearest of \
              {} groups of lists",
             groups::SEARCHED.min(groups.len()),
             groups.len()
         );
-    }
+
+        groups
+    });
     let mut pass = calibrate::ExactPass::new(
         metric,
         calibration.queries(),

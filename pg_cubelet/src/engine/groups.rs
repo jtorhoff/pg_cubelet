@@ -151,8 +151,8 @@ impl<'a> Groups<'a> {
                 &self.terms,
                 self.metric,
                 searched,
-                |row, groups| {
-                    for &g in groups {
+                |row, near| {
+                    for &g in near {
                         buckets[g].push(row);
                     }
                 },
