@@ -493,35 +493,13 @@ fn expected_opclasses() -> Vec<&'static str> {
     expected
 }
 
-/// The vector operator classes of the access method that no schema
-/// holds.
+/// The `expected` operator classes the extension's schema lacks.
 fn missing_opclasses(expected: &[&str]) -> Vec<String> {
-    let present: Vec<String> = Spi::connect(|client| {
-        client
-            .select(
-                r#"
-                    SELECT DISTINCT c.opcname::TEXT AS name
-                    FROM
-                        pg_catalog.pg_opclass AS c
-                    JOIN
-                        pg_catalog.pg_am AS a
-                        ON a.oid = c.opcmethod
-                    WHERE
-                        a.amname = 'cubelet'
-                "#,
-                None,
-                &[],
-            )
-            .map(|rows| {
-                rows.map(|row| crate::spi::col(&row, "name"))
-                    .collect()
-            })
-            .unwrap_or_default()
-    });
+    let schema = crate::catalog::extension_namespace();
 
     expected
         .iter()
-        .filter(|name| !present.iter().any(|p| p == *name))
+        .filter(|name| !crate::opclass::opclass_exists(&schema, name))
         .map(|name| name.to_string())
         .collect()
 }

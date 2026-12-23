@@ -10,7 +10,10 @@ use crate::{
     am::build_checks::{self, bad_filter_type},
     catalog,
     errors::{SqlError, invalid, undefined_column},
-    engine::{filter::FilterKind, metric::Metric},
+    engine::{
+        filter::{FilterKind, fnv1a64},
+        metric::Metric,
+    },
     opclass::{self, VectorType},
     pg,
     spi::format_sql,
@@ -66,23 +69,38 @@ fn missing_column(
     .raise()
 }
 
-/// A safe, deterministic Postgres index-name default:
-/// `<table>_<col>_cubelet_idx`, truncated to fit Postgres's 63-byte
-/// identifier limit (NAMEDATALEN - 1).
+/// A deterministic index-name default: `<table>_<col>_cubelet_idx`.
+/// Past Postgres's 63 bytes (NAMEDATALEN - 1) the longer of table
+/// and column is cut and a hash of both follows them: names that
+/// differ only in what was cut stay apart, and none is the table's.
 fn default_pg_index_name(
     table: &str,
     col: &str,
 ) -> String {
-    let mut raw = format!("{table}_{col}_cubelet_idx");
-    // Bytes, not chars: a multibyte name would still overflow. Cut on
-    // a char boundary.
-    let mut end = raw.len().min(63);
-    while !raw.is_char_boundary(end) {
-        end -= 1;
+    const MAX: usize = 63;
+    let whole = format!("{table}_{col}_cubelet_idx");
+    // Bytes, not chars: a multibyte name would still overflow.
+    if whole.len() <= MAX {
+        return whole;
     }
-    raw.truncate(end);
 
-    raw
+    // No name holds a NUL.
+    let hash = fnv1a64(format!("{table}\0{col}").as_bytes()) as u32;
+    let suffix = format!("_{hash:08x}_cubelet_idx");
+    // Less the `_` between the two.
+    let room = MAX - suffix.len() - 1;
+    let (mut table_len, mut col_len) = (table.len(), col.len());
+    while table_len + col_len > room {
+        if table_len > col_len {
+            table_len -= 1;
+        } else {
+            col_len -= 1;
+        }
+    }
+    let table = &table[..table.floor_char_boundary(table_len)];
+    let col = &col[..col.floor_char_boundary(col_len)];
+
+    format!("{table}_{col}{suffix}")
 }
 
 /// Implements `cubelet.create_index(tbl, col, metric, index_name,
@@ -118,7 +136,8 @@ pub(crate) fn create_index(
         .raise()
     };
     let opclass = opclass::vector_opclass(ty, metric);
-    if !opclass::opclass_exists(opclass) {
+    let ext_schema = catalog::extension_namespace();
+    if !opclass::opclass_exists(&ext_schema, opclass) {
         SqlError::new(
             PgSqlErrorCode::ERRCODE_UNDEFINED_OBJECT,
             format!(
@@ -141,12 +160,20 @@ pub(crate) fn create_index(
         .unwrap_or_else(|| default_pg_index_name(&table, col));
     let sql = match filter_column {
         Some(filter) => format_sql(
-            "CREATE INDEX %I ON %I.%I USING cubelet (%I %I, %I)",
-            &[&name, &schema, &table, &col, &opclass, &filter],
+            "CREATE INDEX %I ON %I.%I USING cubelet (%I %I.%I, %I)",
+            &[
+                &name,
+                &schema,
+                &table,
+                &col,
+                &ext_schema,
+                &opclass,
+                &filter,
+            ],
         ),
         None => format_sql(
-            "CREATE INDEX %I ON %I.%I USING cubelet (%I %I)",
-            &[&name, &schema, &table, &col, &opclass],
+            "CREATE INDEX %I ON %I.%I USING cubelet (%I %I.%I)",
+            &[&name, &schema, &table, &col, &ext_schema, &opclass],
         ),
     };
 
@@ -165,17 +192,50 @@ mod tests {
     use super::default_pg_index_name;
 
     #[test]
-    fn default_name_fits_63_bytes_on_a_char_boundary() {
+    fn a_default_name_that_fits_is_whole() {
         assert_eq!(
             default_pg_index_name("t", "v"),
             "t_v_cubelet_idx"
         );
-        // Byte 63 falls inside the last two-byte char: the cut moves
-        // back to 62.
-        let name = default_pg_index_name(
-            &format!("aa{}", "я".repeat(31)),
-            "v",
+        let table = "t".repeat(49);
+        assert_eq!(
+            default_pg_index_name(&table, "v"),
+            format!("{table}_v_cubelet_idx")
         );
-        assert_eq!(name.len(), 62, "{name}");
+    }
+
+    /// Pinned: a user may refer to the index by its default name.
+    #[test]
+    fn a_long_default_name_tells_its_table_and_column_apart() {
+        let name = |table: &str| {
+            default_pg_index_name(table, "description_embedding")
+        };
+        assert_eq!(
+            name("customer_document_embeddings_2026_01"),
+            concat!(
+                "customer_document_emb_description_embeddin",
+                "_8516cc01_cubelet_idx"
+            )
+        );
+        assert_ne!(
+            name("customer_document_embeddings_2026_01"),
+            name("customer_document_embeddings_2026_02")
+        );
+    }
+
+    /// 41 bytes are left for table and column; an odd cut falls
+    /// inside a two-byte char and moves back.
+    #[test]
+    fn a_long_default_name_is_cut_on_a_char_boundary() {
+        let long = "я".repeat(31);
+        for (table, col, start) in [
+            (long.as_str(), "vv", format!("{}_vv_", "я".repeat(19))),
+            ("tt", long.as_str(), format!("tt_{}_", "я".repeat(19))),
+        ] {
+            let name = default_pg_index_name(table, col);
+            assert!(name.starts_with(&start), "{name}");
+            assert!(name.ends_with("_cubelet_idx"), "{name}");
+            assert_eq!(name.len(), 62, "{name}");
+        }
     }
 }
