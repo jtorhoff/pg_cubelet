@@ -24,7 +24,9 @@
 //! rows loaded at once, a search read about three times a fresh
 //! build's records for recall@10 0.95, where the whole list is far
 //! more. So the maintenance worker rebuilds such an index all the
-//! same (`maintain::outgrown`).
+//! same (`maintain::outgrown`). A filtered one has its filter values
+//! counted anew before each VACUUM's splits
+//! ([`count_filter_values`]).
 //!
 //! ## How, for list `l`
 //! 1. 2-means on a sample of `l`'s rows, read from the heap
@@ -111,6 +113,8 @@ use super::{
     rotation::Rotation,
     scan::{cached_directory, cached_rotation},
     shadow::lists_for,
+    sorter::Values,
+    stats::{self, FilterStats},
 };
 use crate::{errors::Notice, guard::Caught};
 
@@ -379,6 +383,10 @@ pub(crate) fn maintain_with(
     .unwrap_or(f64::INFINITY);
     let queue = due(&lists, bound, &mut outcome.unsplit);
     if !queue.is_empty() {
+        if meta.built_flat() && meta.has_filter() {
+            // Before the split makes scans go by it.
+            count_filter_values(index, &meta);
+        }
         set_running(index, true);
         if !split_all(index, heap, queue, bound, outcome) {
             // The flag stays: the next VACUUM repairs.
@@ -388,6 +396,51 @@ pub(crate) fn maintain_with(
         return;
     }
     set_running(index, false);
+}
+
+/// Counts the filter values of every record anew into the stats page
+/// (`engine::stats`). An index built flat was built on too few rows
+/// to tell its keys' shares, and a key counted as rare runs mode L,
+/// priced as next to nothing, however many rows it matches.
+fn count_filter_values(
+    index: Index,
+    meta: &MetaPage,
+) {
+    let directory = cached_directory(index, meta);
+    let walker = Walker::new(index);
+    let geometry = walker.geometry(meta);
+    let memory = crate::pg::vacuum_work_mem_bytes() as u64 / 2;
+    let mut values = Values::new(memory);
+    let mut nulls = 0;
+    for entry in 0..directory.n_entries() {
+        if directory.list_head(entry) == INVALID_BLOCK {
+            continue;
+        }
+        // Put once the pages' locks are gone: the sort may write.
+        let mut list = Vec::new();
+        walker.chain_pages(
+            directory.chain(entry),
+            &geometry,
+            |_, page| {
+                for i in 0..page.n {
+                    if page.fnull(i) {
+                        nulls += 1;
+                    } else {
+                        list.push(page.fval(i));
+                    }
+                }
+            },
+        );
+        values.put(list.into_iter());
+        crate::pg::vacuum_delay();
+    }
+    values.finish();
+    let stats = FilterStats::from_sorted(
+        std::iter::from_fn(|| values.next()),
+        nulls,
+    );
+
+    stats::rewrite(index, meta.stats_start, &stats);
 }
 
 /// Splits the lists of `queue`, largest first, and their halves still

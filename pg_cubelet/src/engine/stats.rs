@@ -1,9 +1,10 @@
 //! Per-index filter-value statistics: the cardinality estimate behind
 //! the filtered scan's mode choice. Built at `ambuild` (which counts
-//! exactly), stored on one page (`MetaPage::stats_start`), and read
-//! per filtered scan to estimate the fraction of records an equality
-//! value matches; that against `cubelet.mode_l_threshold` picks mode
-//! L or H.
+//! exactly), counted anew before VACUUM splits an index built flat
+//! (`engine::split`: its build saw too few rows), stored on one page
+//! (`MetaPage::stats_start`), and read per filtered scan to estimate
+//! the fraction of records an equality value matches; that against
+//! `cubelet.mode_l_threshold` picks mode L or H.
 //!
 //! ## Shape
 //! The [`MAX_ENTRIES`] most frequent values keep exact counts; the
@@ -14,11 +15,11 @@
 //! Every misestimate below errs toward mode L (exact, slower) or is
 //! harmless to recall:
 //! - **Inserts** aren't counted, so
-//!   [`FilterStats::estimate_fraction`] divides by `total +
-//!   inserted_since_build`: a lower bound of the true fraction (off
-//!   by at most `(total + inserted) / total`). The counter can
-//!   overcount aborted inserts (`engine::insert`); a REINDEX resets
-//!   it.
+//!   [`FilterStats::estimate_fraction`] divides by `total` and the
+//!   records it misses ([`FilterStats::uncounted`]): a lower bound of
+//!   the true fraction (off by at most `(total + uncounted) /
+//!   total`). The insert counter behind it can overcount aborted
+//!   inserts (`engine::insert`); a REINDEX resets it.
 //! - **Deletes** can move a value's true fraction either way. Mode L
 //!   is exact regardless; the case that costs recall (a rare value
 //!   routed to H) is bounded by the residual bound, not by deletes.
@@ -48,10 +49,8 @@ use std::collections::HashMap;
 
 use pgrx::prelude::*;
 
-#[cfg(feature = "pg_test")]
-use super::buffer::{self, Image};
 use super::{
-    buffer::{Index, Lock},
+    buffer::{self, Image, Index, Lock},
     pages,
 };
 
@@ -75,8 +74,8 @@ pub(crate) struct FilterStats {
     pub(crate) residual_count: u64,
     /// Distinct non-null values outside `entries`.
     pub(crate) residual_distinct: u32,
-    /// Every indexed record (matches the metapage's
-    /// `total_vectors`).
+    /// Every record counted: the metapage's `total_vectors`, or what
+    /// the lists held when VACUUM counted.
     pub(crate) total: u32,
 }
 
@@ -169,6 +168,16 @@ impl FilterStats {
             residual_distinct,
             total,
         }
+    }
+
+    /// The records these counts miss, of an index built with `built`
+    /// that has taken `inserted` since. Deleted ones are among them.
+    pub(crate) fn uncounted(
+        &self,
+        built: u32,
+        inserted: u32,
+    ) -> u32 {
+        built.saturating_add(inserted).saturating_sub(self.total)
     }
 
     /// Estimated fraction of records matching `value` (module docs).
@@ -268,6 +277,21 @@ impl FilterStats {
     }
 }
 
+/// Writes `stats` over the stats page. Reads it first: a page that is
+/// no stats page is corrupt, not overwritten.
+pub(crate) fn rewrite(
+    index: Index,
+    block: pg_sys::BlockNumber,
+    stats: &FilterStats,
+) {
+    read(index, block);
+    let body = stats.page_body();
+    let mut page = index.read(block, Lock::Exclusive);
+    buffer::write(index, [(&mut page, Image::Full)], |[image]| {
+        image.write_body(&body)
+    });
+}
+
 /// Reads the stats page: one buffered read per filtered scan.
 pub(crate) fn read(
     index: Index,
@@ -309,6 +333,20 @@ mod tests {
     use crate::engine::metapage;
     use crate::engine::testkit::Rng;
     use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    /// A build's counts miss the inserts since; VACUUM's only those
+    /// after it, and never fewer than none.
+    #[test]
+    fn a_record_is_counted_or_uncounted() {
+        let stats = |total: i64| {
+            FilterStats::from_sorted((0..total).map(|_| 1), 0)
+        };
+        assert_eq!(stats(100).uncounted(100, 0), 0);
+        assert_eq!(stats(100).uncounted(100, 50), 50);
+        assert_eq!(stats(150).uncounted(100, 50), 0);
+        assert_eq!(stats(150).uncounted(100, 80), 30);
+        assert_eq!(stats(151).uncounted(100, 50), 0);
+    }
 
     /// Counting sorted runs keeps what exact counts do, with ties
     /// across the cap and nulls.

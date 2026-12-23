@@ -2389,6 +2389,82 @@ fn a_grown_flat_index_is_split_into_lists() {
     assert!(crate::maintain::flat_growth(open.index()).is_some());
 }
 
+/// Before it splits a flat index, VACUUM counts the filter values
+/// anew: the build's few rows say nothing of the ones there are, and
+/// every key would run mode L, priced as if it matched no row. Rows
+/// that came since the count are in the estimate once, not twice.
+#[pg_test]
+fn a_split_flat_index_estimates_its_keys() {
+    install_am_opclasses();
+    let vectors = gaussian_mixture(181, 4_000, 16, 10, 2.0);
+    let case = SplitCase {
+        built: 10,
+        // Ten rows without a tenant, then half in 1, 3 in 7, a tenth
+        // NULL.
+        tenant: Some(|i| match i {
+            0..10 => None,
+            500..503 => Some(7),
+            _ if i % 10 == 0 => None,
+            _ if i % 2 == 0 => Some(1),
+            _ => Some(2),
+        }),
+        options: "seed = 7",
+        ..SplitCase::new("split_flat_keys")
+    };
+    let index = case.index();
+    let oid = case.build(&vectors[..2_000]);
+    let planned = |tenant: i64| {
+        let open = open_index_oid(oid);
+        let index = open.index();
+        let meta = crate::engine::metapage::read(index);
+        let planned = crate::engine::scan::plan::filtered_mode(
+            index,
+            &meta,
+            Some(tenant),
+        );
+
+        (format!("{:?}", planned.mode), planned.fraction)
+    };
+    for rows in [2_000, 4_000] {
+        if rows > 2_000 {
+            case.insert(&vectors, 2_000, rows);
+            // Counted among all rows, not in its tenant's.
+            let (_, fraction) = planned(1);
+            assert!((fraction - 0.2).abs() < 0.02, "{fraction}");
+        }
+        let done = crate::am::test_vacuum_cleanup(oid, false);
+        assert!(done.splits > 0, "{done:?}");
+        assert!(!index_meta(&index).is_flat());
+
+        let (mode, fraction) = planned(1);
+        assert!((fraction - 0.4).abs() < 0.02, "{rows}: {fraction}");
+        assert_eq!(mode, "H", "{rows} rows");
+        let (mode, fraction) = planned(7);
+        assert!((fraction - 3.0 / rows as f64).abs() < 1e-4);
+        assert_eq!(mode, "L", "{rows} rows");
+        for (where_sql, mode) in
+            [("tenant = 1", "h"), ("tenant = 7", "l")]
+        {
+            let exact = filtered_nearest_ids(
+                case.table,
+                where_sql,
+                &vectors[501],
+                3,
+                true,
+            );
+            let found = filtered_nearest_ids(
+                case.table,
+                where_sql,
+                &vectors[501],
+                3,
+                false,
+            );
+            assert_eq!(found, exact, "{rows}, {where_sql}");
+            assert_eq!(last_scan_mode(), mode, "{rows}, {where_sql}");
+        }
+    }
+}
+
 /// An error out of the maintenance itself is a WARNING of the VACUUM,
 /// whose transaction goes on.
 #[pg_test]
