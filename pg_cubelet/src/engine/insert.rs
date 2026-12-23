@@ -41,20 +41,21 @@
 //! Every insert bumps `inserted_since_build` in its own record, after
 //! validation (an erroring insert bumps nothing) and before the
 //! append (a crash in between leaves it one high). The stats page's
-//! counts understate a value by at most this counter, so mode
-//! selection divides by `total + inserted_since_build`, a lower bound
-//! on the fraction: staleness routes towards mode L (exact), never
-//! away. GenericXLog writes are not transactional, so an aborted
-//! insert's bump (and record, invisible to scans and swept by VACUUM)
-//! stays, overcounting in the same safe direction until the next
-//! build.
+//! counts understate a value by at most the bumps since they were
+//! taken (`engine::stats`), so mode selection divides by their total
+//! plus those, a lower bound on the fraction: staleness routes
+//! towards mode L (exact), never away. GenericXLog writes are not
+//! transactional, so an aborted insert's bump (and record, invisible
+//! to scans and swept by VACUUM) stays, overcounting in the same safe
+//! direction until the next build.
 //!
 //! Folding the bump into the append's record would close the crash
 //! window and halve the WAL records, but holds block 0 exclusively
 //! for the whole append, serializing every inserter.
 //!
-//! ## Flat index
-//! An insert appends to its one list. At 2x `small_n_threshold` and
+//! ## Index built flat
+//! An insert appends to its one list, or to the nearest once VACUUM
+//! has split that. At 2x `small_n_threshold` and
 //! each further doubling it WARNs ([`should_warn_flat_growth`])
 //! instead of building inside the user's `INSERT` (seconds of
 //! k-means, unasked-for locks): from 2x ([`flat_outgrown`]) the

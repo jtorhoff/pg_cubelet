@@ -3332,7 +3332,10 @@ fn the_sample_rows_sort_stops_at_temp_file_limit() {
 fn the_filter_values_sort_stops_at_temp_file_limit() {
     Spi::run("SET temp_file_limit = '100kB'").expect("set limit");
     let error = error_of(|| {
-        let mut values = crate::engine::sorter::Values::new(64 << 10);
+        let mut values = crate::engine::sorter::Values::new(
+            64 << 10,
+            crate::engine::sorter::User::Build,
+        );
         values.put((0..200_000).rev());
         values.finish();
     });

@@ -19,9 +19,18 @@ use super::rows::Sample;
 /// sorted once, then read.
 struct Sort {
     state: *mut pg_sys::Tuplesortstate,
+    user: User,
     /// Whether [`finish`](Self::finish) ran: `tuplesort_getdatum`
     /// before it, or a put after it, is undefined.
     sorted: bool,
+}
+
+/// Who sorts: what a sort that stopped says to change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum User {
+    Build,
+    /// The count of a split's filter values (`engine::split`).
+    Vacuum,
 }
 
 impl Sort {
@@ -31,13 +40,19 @@ impl Sort {
         type_oid: pg_sys::Oid,
         less: u32,
         memory: u64,
+        user: User,
     ) -> Sort {
         let kb = (memory / 1024).clamp(64, i32::MAX as u64) as i32;
-        // SAFETY: a plain datum sort; its memory is in the current
-        // context and its files with the current resource owner, the
-        // build's, until `Drop`.
+        // SAFETY: a plain datum sort. Its memory is in the
+        // (sub)transaction's context and its files with the current
+        // resource owner, until `Drop` or that transaction's abort:
+        // in the caller's context, the memory of a sort that stopped
+        // would outlive a subtransaction (`guard::isolated`).
         let state = unsafe {
-            pg_sys::tuplesort_begin_datum(
+            let caller = pg_sys::MemoryContextSwitchTo(
+                pg_sys::CurTransactionContext,
+            );
+            let state = pg_sys::tuplesort_begin_datum(
                 type_oid,
                 pg_sys::Oid::from(less),
                 pg_sys::InvalidOid,
@@ -45,11 +60,14 @@ impl Sort {
                 kb,
                 std::ptr::null_mut(),
                 pg_sys::TUPLESORT_NONE as i32,
-            )
+            );
+            pg_sys::MemoryContextSwitchTo(caller);
+            state
         };
 
         Sort {
             state,
+            user,
             sorted: false,
         }
     }
@@ -72,7 +90,9 @@ impl Sort {
         assert!(!self.sorted, "pg_cubelet: a sort sorted twice");
         let state = self.state;
         // SAFETY: a live sort, finished once.
-        guarded(|| unsafe { pg_sys::tuplesort_performsort(state) });
+        guarded(self.user, || unsafe {
+            pg_sys::tuplesort_performsort(state)
+        });
         self.sorted = true;
     }
 
@@ -236,6 +256,7 @@ impl Records {
                 pg_sys::BYTEAOID,
                 pg_sys::ByteaLessOperator,
                 memory,
+                User::Build,
             ),
             code_bytes,
             has_filter,
@@ -250,7 +271,7 @@ impl Records {
         &mut self,
         records: impl Iterator<Item = (u32, ListRecord<'r>)>,
     ) {
-        guarded(|| {
+        guarded(User::Build, || {
             for (list, record) in records {
                 assert_eq!(
                     record.code.len(),
@@ -352,6 +373,7 @@ impl SampleRows {
                 pg_sys::BYTEAOID,
                 pg_sys::ByteaLessOperator,
                 memory,
+                User::Build,
             ),
             buf: vec![0; len.div_ceil(4)],
             len,
@@ -398,7 +420,7 @@ impl SampleRows {
             self.len - HEADER,
             "pg_cubelet: a sample row's length"
         );
-        guarded(|| {
+        guarded(User::Build, || {
             let n = self.buf.len() * size_of::<u32>();
             // SAFETY: `u32`s seen as their own bytes.
             let bytes = unsafe {
@@ -462,11 +484,15 @@ impl SampleRows {
 pub(crate) struct Values(Sort);
 
 impl Values {
-    pub(crate) fn new(memory: u64) -> Values {
+    pub(crate) fn new(
+        memory: u64,
+        user: User,
+    ) -> Values {
         Values(Sort::new(
             pg_sys::INT8OID,
             pg_sys::Int8LessOperator,
             memory,
+            user,
         ))
     }
 
@@ -474,7 +500,7 @@ impl Values {
         &mut self,
         values: impl Iterator<Item = i64>,
     ) {
-        guarded(|| {
+        guarded(self.0.user, || {
             for v in values {
                 self.0.put(pg_sys::Datum::from(v));
             }
@@ -491,13 +517,18 @@ impl Values {
 }
 
 /// Runs `write`, raising a full disk or `temp_file_limit` as
-/// pg_cubelet's, with what to change.
-fn guarded(write: impl FnOnce()) {
+/// pg_cubelet's, with what `user` changes.
+fn guarded(
+    user: User,
+    write: impl FnOnce(),
+) {
     PgTryBuilder::new(AssertUnwindSafe(write))
-        .catch_when(PgSqlErrorCode::ERRCODE_DISK_FULL, sort_stopped)
+        .catch_when(PgSqlErrorCode::ERRCODE_DISK_FULL, |caught| {
+            sort_stopped(user, caught)
+        })
         .catch_when(
             PgSqlErrorCode::ERRCODE_CONFIGURATION_LIMIT_EXCEEDED,
-            sort_stopped,
+            |caught| sort_stopped(user, caught),
         )
         .execute();
 }
@@ -505,9 +536,23 @@ fn guarded(write: impl FnOnce()) {
 /// What to change once a full disk (`disk_full`) or the limit that
 /// `message` names stopped a sort.
 fn stopped_hint(
+    user: User,
     disk_full: bool,
     message: &str,
 ) -> &'static str {
+    if user == User::Vacuum {
+        return if disk_full {
+            "free disk space, or SET temp_tablespaces to a \
+             tablespace on a larger disk; for autovacuum with ALTER \
+             SYSTEM or ALTER DATABASE"
+        } else {
+            "raise the limit the message names, or let the count \
+             sort more in memory: SET maintenance_work_mem for a \
+             VACUUM, ALTER SYSTEM SET autovacuum_work_mem for \
+             autovacuum"
+        };
+    }
+
     if disk_full {
         "free disk space, or SET temp_tablespaces to a tablespace on \
          a larger disk (ALTER SYSTEM or ALTER DATABASE for the \
@@ -527,7 +572,10 @@ fn stopped_hint(
     }
 }
 
-fn sort_stopped(caught: CaughtError) {
+fn sort_stopped(
+    user: User,
+    caught: CaughtError,
+) {
     let report = match &caught {
         CaughtError::PostgresError(e)
         | CaughtError::ErrorReport(e)
@@ -535,13 +583,18 @@ fn sort_stopped(caught: CaughtError) {
     };
     let code = report.sql_error_code();
     let hint = stopped_hint(
+        user,
         code == PgSqlErrorCode::ERRCODE_DISK_FULL,
         report.message(),
     );
     let mut error = crate::errors::SqlError::new(
         code,
         format!(
-            "pg_cubelet: the build's sort stopped: {}",
+            "pg_cubelet: {} sort stopped: {}",
+            match user {
+                User::Build => "the build's",
+                User::Vacuum => "the filter values'",
+            },
             report.message()
         ),
     )
@@ -606,7 +659,7 @@ mod tests {
             (false, limit, "SET temp_file_limit = -1"),
             (false, "another limit", "the message says which limit"),
         ] {
-            let hint = stopped_hint(disk_full, message);
+            let hint = stopped_hint(User::Build, disk_full, message);
             assert!(hint.starts_with(says), "{message}: {hint}");
             assert!(
                 hint.ends_with("then run the failed statement again"),

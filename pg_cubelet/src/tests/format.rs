@@ -894,6 +894,11 @@ fn every_list_walk_raises_on_a_cyclic_chain() {
     });
     assert_sql_error(&sweep, "XX002", &[cyclic]);
 
+    let cleanup = error_of(move || {
+        crate::am::test_vacuum_cleanup(index_oid, false);
+    });
+    assert_sql_error(&cleanup, "XX002", &[cyclic]);
+
     let dump = sql_error_with(
         r#"
             SELECT COUNT(*)

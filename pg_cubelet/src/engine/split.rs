@@ -113,7 +113,7 @@ use super::{
     rotation::Rotation,
     scan::{cached_directory, cached_rotation},
     shadow::lists_for,
-    sorter::Values,
+    sorter::{User, Values},
     stats::{self, FilterStats},
 };
 use crate::{errors::Notice, guard::Caught};
@@ -310,18 +310,18 @@ pub(crate) fn split_bound(
 
 /// [`split_bound`] of an index built flat, whose build made no lists
 /// to scale from: as if it had been built on `small_n_threshold`
-/// rows, or on its own if there were more (all dead). `None` while a
-/// rebuild would make one list too.
+/// rows, or on its own if there were more (all dead). `None` below
+/// `small_n_threshold` rows, where a rebuild makes one list too.
 pub(crate) fn flat_split_bound(
     rows: u64,
     built_rows: u32,
     small_n_threshold: u32,
     n_lists: u32,
 ) -> Option<f64> {
-    let base = built_rows.max(small_n_threshold).max(1);
     if rows < u64::from(small_n_threshold.max(1)) {
         return None;
     }
+    let base = built_rows.max(small_n_threshold).max(1);
     let lists = lists_for(base as usize, n_lists);
 
     split_bound(rows, base, lists as u32)
@@ -355,6 +355,9 @@ pub(crate) fn maintain_with(
 ) {
     let meta = metapage::read(index);
     let state = metapage::read_split_state(index);
+    // Before the survey: a row that comes meanwhile is one the count
+    // of the filter values missed, not one it has.
+    let inserted = metapage::read_inserted_count_fresh(index);
     // First: `recycle` trusts the chain ids this checks.
     let lists = survey(index, &meta);
     let past = state.recycle.is_some_and(|x| removable(x.get()));
@@ -381,12 +384,17 @@ pub(crate) fn maintain_with(
         split_bound(rows, meta.total_vectors, meta.built_lists)
     }
     .unwrap_or(f64::INFINITY);
-    let queue = due(&lists, bound, &mut outcome.unsplit);
+    let mut queue = due(&lists, bound, &mut outcome.unsplit);
+    if !queue.is_empty()
+        && meta.built_flat()
+        && meta.has_filter()
+        && !recounted(index, &meta, &lists, inserted)
+        && meta.is_flat()
+    {
+        // The build's counts say nothing: better one exact list.
+        queue.clear();
+    }
     if !queue.is_empty() {
-        if meta.built_flat() && meta.has_filter() {
-            // Before the split makes scans go by it.
-            count_filter_values(index, &meta);
-        }
         set_running(index, true);
         if !split_all(index, heap, queue, bound, outcome) {
             // The flag stays: the next VACUUM repairs.
@@ -398,47 +406,88 @@ pub(crate) fn maintain_with(
     set_running(index, false);
 }
 
-/// Counts the filter values of every record anew into the stats page
-/// (`engine::stats`). An index built flat was built on too few rows
-/// to tell its keys' shares, and a key counted as rare runs mode L,
-/// priced as next to nothing, however many rows it matches.
+/// [`count_filter_values`] in a subtransaction of its own. An error
+/// is a WARNING, and false.
+fn recounted(
+    index: Index,
+    meta: &MetaPage,
+    lists: &[Pending],
+    inserted: u32,
+) -> bool {
+    let counted = isolated(|| {
+        count_filter_values(index, meta, lists, inserted)
+    });
+    if let Err(caught) = &counted {
+        let next = if meta.is_flat() {
+            "the index keeps its one list, which every search reads \
+             whole, until a VACUUM can count them"
+        } else {
+            "the lists are split all the same, and searches go by \
+             the last count"
+        };
+        warn_of(
+            index,
+            "counting the filter values stopped",
+            next,
+            caught,
+        );
+    }
+
+    counted.is_ok()
+}
+
+/// Filter values handed to the sort at a time.
+const VALUES_BATCH: usize = 1024;
+
+/// Counts the filter values of the records in `lists` anew into the
+/// stats page (`engine::stats`), before a split makes scans go by it.
+/// An index built flat was built on too few rows to tell its keys'
+/// shares, and a key counted as rare runs mode L, priced as next to
+/// nothing, however many rows it matches. `inserted` is the insert
+/// counter from before `lists` were surveyed.
 fn count_filter_values(
     index: Index,
     meta: &MetaPage,
+    lists: &[Pending],
+    inserted: u32,
 ) {
     let directory = cached_directory(index, meta);
-    let walker = Walker::new(index);
-    let geometry = walker.geometry(meta);
+    let geometry = Walker::new(index).geometry(meta);
     let memory = crate::pg::vacuum_work_mem_bytes() as u64 / 2;
-    let mut values = Values::new(memory);
+    let mut values = Values::new(memory, User::Vacuum);
+    let mut batch = Vec::with_capacity(VALUES_BATCH);
     let mut nulls = 0;
-    for entry in 0..directory.n_entries() {
-        if directory.list_head(entry) == INVALID_BLOCK {
-            continue;
-        }
-        // Put once the pages' locks are gone: the sort may write.
-        let mut list = Vec::new();
-        walker.chain_pages(
-            directory.chain(entry),
+    for list in lists {
+        let chain = directory.chain(list.entry);
+        let start = Cursor::start(chain);
+        walk_records(
+            index,
+            chain,
             &geometry,
-            |_, page| {
-                for i in 0..page.n {
-                    if page.fnull(i) {
-                        nulls += 1;
-                    } else {
-                        list.push(page.fval(i));
-                    }
+            start,
+            list.rows,
+            |record| {
+                if record.fnull {
+                    nulls += 1;
+
+                    return;
+                }
+                batch.push(record.fval);
+                if batch.len() == VALUES_BATCH {
+                    values.put(batch.drain(..));
                 }
             },
         );
-        values.put(list.into_iter());
-        crate::pg::vacuum_delay();
     }
+    values.put(batch.into_iter());
     values.finish();
-    let stats = FilterStats::from_sorted(
-        std::iter::from_fn(|| values.next()),
-        nulls,
-    );
+    let stats = FilterStats {
+        inserted,
+        ..FilterStats::from_sorted(
+            std::iter::from_fn(|| values.next()),
+            nulls,
+        )
+    };
 
     stats::rewrite(index, meta.stats_start, &stats);
 }
@@ -675,13 +724,25 @@ fn survey(
         .map(|entry| {
             let chain = directory.chain(entry);
             let (mut rows, mut tried) = (0, 0);
-            walker.chain_pages(chain, &geometry, |block, page| {
+            let mut hops = walker.hops(Chain::List);
+            let mut block = chain.head;
+            while block != INVALID_BLOCK {
+                hops.step();
+                let page =
+                    read_chain_page(index, chain, block, Lock::Share);
+                let (page, (n, waits, next)) =
+                    parsed(index, page, &geometry, |page| {
+                        (page.n, page.tried, page.next_block)
+                    });
+                // No lock is held through a cost delay.
+                drop(page);
                 if block == chain.head {
-                    tried = page.tried;
+                    tried = waits;
                 }
-                rows += page.n;
-            });
-            crate::pg::vacuum_delay();
+                rows += n;
+                block = next;
+                crate::pg::vacuum_delay();
+            }
 
             Pending { rows, entry, tried }
         })

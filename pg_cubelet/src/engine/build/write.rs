@@ -119,7 +119,7 @@ pub(super) fn write_index(
         filter_kind,
         filter_heap_attnum,
         stats_start: if has_filter {
-            1
+            metapage::STATS_BLOCK
         } else {
             INVALID_BLOCK
         },

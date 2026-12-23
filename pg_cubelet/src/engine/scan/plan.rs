@@ -117,10 +117,8 @@ fn estimate_fraction(
         // never sees inserts): the staleness correction must track
         // the true count to keep biasing toward mode L (`stats.rs`).
         let inserted = metapage::read_inserted_count_fresh(index);
-        let stats = stats::read(index, meta.stats_start);
-        let uncounted = stats.uncounted(meta.total_vectors, inserted);
-
-        stats.estimate_fraction(value, uncounted)
+        stats::read(index, meta.stats_start)
+            .estimate_fraction(value, inserted)
     } else {
         // No single value is assumed to match every row, like a
         // missing stats page.

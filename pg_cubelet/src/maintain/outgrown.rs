@@ -112,8 +112,8 @@ fn asked<T>(
 /// What [`schedule_outgrown`] found of an index last time.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Asked {
-    /// Nothing to ask while it keeps this file: it holds lists,
-    /// which only a rebuild makes flat, or cannot be read.
+    /// Nothing to ask while it keeps this file: it was built with
+    /// lists, which only a rebuild changes, or cannot be read.
     Settled(pg_sys::Oid),
     /// Its read failed for a reason that can pass: asked again,
     /// reported once.
@@ -243,9 +243,9 @@ pub(super) fn schedule_outgrown() {
 /// (`_maintenance_attempt`'s `p_flat_due`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FlatVerdict {
-    /// It holds lists: its search debt decides.
+    /// It was built with lists: its search debt decides.
     Lists,
-    /// A flat index to rebuild
+    /// Built flat, split since or not, and to be rebuilt
     /// ([`super::FlatGrowth::rebuilds`]).
     Rebuild,
     /// A flat index left as it is: a rebuild that leaves it flat
@@ -254,7 +254,7 @@ pub(super) enum FlatVerdict {
 }
 
 impl FlatVerdict {
-    /// As `p_flat_due` takes it: `NULL` for one with lists.
+    /// As `p_flat_due` takes it: `NULL` for one built with lists.
     pub(super) fn flat_due(self) -> Option<bool> {
         match self {
             FlatVerdict::Lists => None,

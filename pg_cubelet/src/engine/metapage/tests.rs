@@ -628,8 +628,19 @@ fn the_report_is_empty_for_a_flat_index() {
         ..calibrated
     };
     assert!(flat.is_flat());
+    let split = MetaPage { n_lists: 7, ..flat };
 
     assert_eq!(flat.calibration_report(), empty);
+    // Split: the uncalibrated defaults.
+    assert_eq!(
+        split.calibration_report(),
+        CalibrationReport {
+            nprobe: Some(7),
+            pool: Some(1000),
+            target_recall: Some(0.95),
+            ..empty
+        }
+    );
 }
 
 /// Every index has a list, an empty one too.
@@ -643,6 +654,33 @@ fn an_index_without_a_list_is_corrupt() {
         untrusted_field_problem(&page).as_deref(),
         Some("n_lists is 0")
     );
+}
+
+/// The stats page is where a build puts it, or there is none: VACUUM
+/// writes over it, and must not over another page.
+#[test]
+fn a_stats_page_out_of_its_place_is_corrupt() {
+    let plain = meta(128);
+    let keyed = MetaPage {
+        filter_kind: FilterKind::Int4,
+        filter_heap_attnum: 2,
+        stats_start: STATS_BLOCK,
+        ..plain
+    };
+    for good in [plain, keyed] {
+        assert_eq!(stats_place_problem(&good), None);
+        for stats_start in [0, 1, 2, 7, INVALID_BLOCK] {
+            let page = MetaPage {
+                stats_start,
+                ..good
+            };
+            assert_eq!(
+                stats_place_problem(&page).is_some(),
+                stats_start != good.stats_start,
+                "{stats_start}"
+            );
+        }
+    }
 }
 
 /// Flat: one list no build trained. A split leaves it built flat; a

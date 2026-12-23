@@ -413,6 +413,65 @@ fn the_insert_that_outgrows_a_flat_index_hands_over_its_rows() {
     );
 }
 
+/// An index built flat counts as one once VACUUM has split its list:
+/// the insert that takes it to twice its threshold still warns and
+/// hands over its rows, as splits do not stand in for a rebuild.
+#[pg_test]
+fn an_index_built_flat_and_split_still_outgrows_its_threshold() {
+    install_am_opclasses();
+    let table = "am_insert_split_outgrows";
+    let index = format!("{table}_idx");
+    run_fmt(
+        r#"
+            CREATE TABLE %I (
+                id BIGINT PRIMARY KEY,
+                embedding VECTOR(8)
+            )
+        "#,
+        &[&table],
+    );
+    let vectors = deterministic_clustered_vectors(73, 200, 8, 4);
+    bulk_insert_vectors(table, &vectors[..50]);
+    run_fmt(
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops) WITH (small_n_threshold = 100)",
+        &[&index, &table],
+    );
+    insert_more_vectors(table, &vectors, 50, 199);
+    let oid = am_format_oid(&index);
+    let done = crate::am::test_vacuum_cleanup(oid, false);
+    assert!(done.splits > 0, "{done:?}");
+
+    let open = open_index_oid(oid);
+    let meta = crate::engine::metapage::read(open.index());
+    assert!(meta.built_flat() && !meta.is_flat());
+    let mut outgrown = Vec::new();
+    let (_, warnings) = capture_level(pg_sys::WARNING, || {
+        crate::engine::insert::insert_row(
+            open.index(),
+            vectors[199].clone(),
+            None,
+            (0, 200),
+            &meta,
+            |rows| outgrown.push(rows),
+        )
+    });
+    assert_eq!(
+        outgrown,
+        [crate::engine::metapage::FlatRows {
+            built: 50,
+            inserted: 150,
+            small_n_threshold: 100,
+        }]
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("bootstrapped as a flat")),
+        "{warnings:?}"
+    );
+}
+
 /// Chain extension: inserts past a list page's capacity must
 /// extend the chain (the two-page GenericXLog record) and
 /// stay fully scannable. `n_lists = 1` and d = 8 (one 256-bit

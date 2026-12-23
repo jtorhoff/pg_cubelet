@@ -71,6 +71,9 @@ fn metric_of(
 /// `next_block`.
 pub(crate) const INVALID_BLOCK: u32 = 0xFFFFFFFF;
 
+/// The block of a filtered index's stats page: every build's second.
+pub(crate) const STATS_BLOCK: u32 = 1;
+
 /// The index format this build writes and the newest it reads (module
 /// docs, "Format version").
 pub(crate) const FORMAT_VERSION: u32 = 3;
@@ -741,7 +744,8 @@ fn validate_untrusted_fields(
     meta: &MetaPage,
 ) {
     let problem = untrusted_field_problem(meta)
-        .or_else(|| column_problem(index, meta));
+        .or_else(|| column_problem(index, meta))
+        .or_else(|| stats_place_problem(meta));
     if let Some(problem) = problem {
         crate::engine::buffer::corrupt!(
             index,
@@ -784,6 +788,24 @@ fn column_problem(
             crate::pg::type_name(ty).unwrap_or_default()
         )
     })
+}
+
+/// What is wrong with the stats page's place, if anything: VACUUM
+/// writes over it (`stats::rewrite`). Asked once the filter column is
+/// known to be the index's.
+fn stats_place_problem(meta: &MetaPage) -> Option<String> {
+    match (meta.has_filter(), meta.stats_start) {
+        (true, STATS_BLOCK) | (false, INVALID_BLOCK) => None,
+        (true, INVALID_BLOCK) => {
+            Some("no stats page for the filter column".to_string())
+        }
+        (true, at) => Some(format!(
+            "the stats page at block {at}, not {STATS_BLOCK}"
+        )),
+        (false, at) => Some(format!(
+            "a stats page at block {at} without a filter column"
+        )),
+    }
 }
 
 /// What is wrong with `meta`'s bounded fields, if anything.
