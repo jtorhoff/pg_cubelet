@@ -26,6 +26,44 @@ thread_local! {
     /// trigger; ambiguous: one of several candidates.
     static COPIES: RefCell<Vec<(pg_sys::Oid, pg_sys::Oid, bool)>> =
         const { RefCell::new(Vec::new()) };
+
+    /// The worker's: the copy each rebuild not yet recorded built
+    /// and the indexes it may have copied. An oid outlasts a
+    /// rename, unlike the name the schedule notes for the next
+    /// worker. And the REINDEX looks its name up again after a wait
+    /// for a lock, so it can copy another index than it was for.
+    static KEPT: RefCell<Vec<(pg_sys::Oid, Vec<pg_sys::Oid>)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// The worker's copy that replaced `index`, which is gone or invalid.
+pub(super) fn kept_copy(index: pg_sys::Oid) -> Option<pg_sys::Oid> {
+    KEPT.with_borrow(|kept| {
+        kept.iter()
+            .rev()
+            .find(|(_, copied)| copied.contains(&index))
+            .map(|(copy, _)| *copy)
+    })
+}
+
+/// Leaves the worker's last copy only the indexes that a rebuild
+/// can have replaced: not a valid one, its twin.
+pub(super) fn rule_out_twins() {
+    KEPT.with_borrow_mut(|kept| {
+        if let Some((_, copied)) = kept.last_mut() {
+            copied.retain(|index| !super::table::is_valid(*index));
+        }
+    });
+}
+
+/// The rebuild of `index` is recorded: its copy is not needed.
+pub(super) fn recorded(index: pg_sys::Oid) {
+    let copy = kept_copy(index);
+    KEPT.with_borrow_mut(|kept| {
+        kept.retain(|(c, copied)| {
+            Some(*c) != copy && !copied.is_empty()
+        });
+    });
 }
 
 /// The other valid indexes of `$1`'s table with its definition:
@@ -100,9 +138,16 @@ pub(crate) fn note_concurrent_copy(copy: pg_sys::Oid) {
             return;
         }
     };
+    // The worker moves its own rebuild's schedule (`round::settle`),
+    // and not here: a trigger would wait for a schedule another
+    // transaction holds as long as the rebuild waits for its locks.
+    if crate::worker::is_this_process() {
+        KEPT.with_borrow_mut(|kept| kept.push((copy, twins)));
+
+        return;
+    }
     let ambiguous = twins.len() > 1;
-    // The worker moves its own rebuild's schedule (`settle`): an
-    // ambiguous pair would only tell it to.
+    // An ambiguous pair is only for a client's NOTICE.
     if ambiguous && !crate::pg::is_client_backend() {
         return;
     }

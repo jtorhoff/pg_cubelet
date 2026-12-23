@@ -198,7 +198,8 @@ SELECT * FROM cubelet.maintenance_status();       -- the debt, in rebuilds, and 
 ```
 
 `overread` there is not `index_overread`'s: it is that reading less the one after the build, averaged over the
-tests, so a fresh index shows about 0. It is `NULL` before a reading. Below 0.05 it is taken for
+tests, so a fresh index shows about 0. It is `NULL` before a reading and, as
+`debt` is, from a rebuild to the next round. Below 0.05 it is taken for
 noise and adds no debt; below 0.10 where the tests ran on table rows: without `calibration_queries`, or with
 one the worker cannot use.
 
@@ -239,10 +240,12 @@ report, and the first round after charges the searches made meanwhile. What the 
 - **If queries that its earlier tests read cannot be read**, it keeps the last reading and tests again after as
   many searches; the second time in a row it tests on rows of the table. Queries it never read it replaces with
   rows at once.
-- **It passes over an index that is locked, or whose table or schedule is** (an open `ALTER TABLE`, `REINDEX` or
-  `schedule_maintenance`), and checks it in a later round. A rebuild does wait for the transactions in its way.
-- **After a failover** it counts searches from the promotion on: those the server served as a standby are not
-  charged.
+- **It waits for no other transaction long.** It passes over an index that is locked, or whose table or schedule
+  is (an open `ALTER TABLE`, `REINDEX` or `schedule_maintenance`), says so once in the server log, and checks it
+  in a later round. A schedule held while its index is rebuilt is moved to the new index in a later round. Only
+  the rebuild itself waits for the transactions in its way, for as long as the database's `lock_timeout` says.
+- **After a failover** it counts searches from its first round on the promoted server: the debt run up is kept,
+  and the searches before that round are not charged.
 - **An index it cannot test** keeps its last reading, or has none and runs up no debt; the server log says why
   (an `n_lists` far past what the table's rows call for, say). `REINDEX` it after the fix: that has it
   tested again.

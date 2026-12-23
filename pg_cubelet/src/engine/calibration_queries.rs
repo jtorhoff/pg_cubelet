@@ -34,8 +34,8 @@ use super::{
 };
 use crate::{
     errors::{
-        SqlError, bad_data, invalid, no_privilege, undefined_column,
-        wrong_state, wrong_type,
+        AS_ITS_OWNER, SqlError, bad_data, invalid, no_privilege,
+        undefined_column, wrong_state, wrong_type,
     },
     guard::{self, Caught, sqlstate},
     vector::{Components, Malformed},
@@ -976,11 +976,6 @@ pub(crate) fn scan(
     Ok(Some(least.into_values().collect()))
 }
 
-/// Before a hint's SQL that reads a table of queries: its owner may
-/// have put a view in its place, whose functions run as the reader.
-const AS_ITS_OWNER: &str =
-    "Connect as the table's owner, not as a superuser, and run:";
-
 /// The refusal of a table for one row of `got` dimensions, which a
 /// build passes over unless it draws it.
 fn another_dim(
@@ -1002,19 +997,13 @@ fn another_dim(
     )))
     // The cast makes pgvector's function the exact match, whatever
     // others there are for a domain over the type.
-    .hint(format_sql(
+    .hint(format!(
         "Re-embed or delete such rows (a materialized view's in its \
-         source, then refresh it). %s SELECT * FROM %s WHERE \
-         %I.vector_dims(%I::%I.%I) <> %L;",
-        &[
-            &AS_ITS_OWNER,
-            &name,
-            &namespace,
-            &column,
-            &namespace,
-            &ty,
-            &dim,
-        ],
+         source, then refresh it). {AS_ITS_OWNER} {}",
+        format_sql(
+            "SELECT * FROM %s WHERE %I.vector_dims(%I::%I.%I) <> %L;",
+            &[&name, &namespace, &column, &namespace, &ty, &dim],
+        )
     ))
 }
 
@@ -1218,18 +1207,20 @@ fn read(
                         bad_data(about(malformed.message(&format!(
                             "a query in \"{table}\""
                         ))))
-                        .hint(format_sql(
-                            "Re-embed or delete the row. %s SELECT * \
-                             FROM %s WHERE pg_catalog.\
-                             hashtextextended(%I::pg_catalog.\
-                             text, %L) = %L;",
-                            &[
-                                &AS_ITS_OWNER,
-                                &table,
-                                &column,
-                                &(seed as i64),
-                                &hash,
-                            ],
+                        .hint(format!(
+                            "Re-embed or delete the row. \
+                             {AS_ITS_OWNER} {}",
+                            format_sql(
+                                "SELECT * FROM %s WHERE pg_catalog.\
+                                 hashtextextended(%I::pg_catalog.\
+                                 text, %L) = %L;",
+                                &[
+                                    &table,
+                                    &column,
+                                    &(seed as i64),
+                                    &hash,
+                                ],
+                            )
                         )),
                     );
 

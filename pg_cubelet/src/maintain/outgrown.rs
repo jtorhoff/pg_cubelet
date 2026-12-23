@@ -12,7 +12,8 @@ use std::{
 use pgrx::{prelude::*, spi::Spi};
 
 use super::{
-    ACCESS_SHARE, compute_drift, flat_growth, round::without_waiting,
+    ACCESS_SHARE, compute_drift, flat_growth,
+    round::{freed, last_held, unless_held},
     table::schedule_by_worker,
 };
 use crate::{
@@ -185,6 +186,10 @@ fn outgrown(
     }
 }
 
+/// Schedules a round waits for (`worker::join`'s `lock_timeout`
+/// each), at most.
+const WAITS_PER_ROUND: u32 = 3;
+
 /// Schedules each unscheduled flat index that inserts grew to twice
 /// its `small_n_threshold`, where an insert first warns, if its
 /// table holds lists by its statistics: at the default threshold,
@@ -197,17 +202,26 @@ pub(super) fn schedule_outgrown() {
             unscheduled.iter().map(|(index, _)| *index).collect();
         asked.retain(|index, _| listed.contains(index));
     });
+    // Those another transaction was scheduling come last, the one
+    // tried longest ago first: a round waits for a few only, which
+    // must not be the same each time.
+    let mut unscheduled = unscheduled;
+    unscheduled.sort_by_key(|&(index, _)| last_held(index));
+    let mut waits = 0;
     for (index_relid, file) in unscheduled {
         if !outgrown(index_relid, file) {
             continue;
         }
-        // Being scheduled by a transaction still open: the round that
-        // finds it ended goes on with the rest.
-        let Some(scheduled) =
-            without_waiting(|| schedule_by_worker(index_relid))
-        else {
-            break;
+        let Some(scheduled) = unless_held(Some(index_relid), || {
+            schedule_by_worker(index_relid)
+        }) else {
+            waits += 1;
+            if waits >= WAITS_PER_ROUND {
+                break;
+            }
+            continue;
         };
+        freed(index_relid);
         if let Some(name) = scheduled {
             log!(
                 "pg_cubelet: flat index {name} has grown to twice \

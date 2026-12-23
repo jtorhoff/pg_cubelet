@@ -310,6 +310,9 @@ AS $$MODULE_PATHNAME$$, $$install_opclasses_wrapper$$;
 -- be read.
 -- The WAL timeline `searches` was counted on: another
 -- after a failover, whose count is another server's.
+-- A `REINDEX CONCURRENTLY` of the worker's under way: the
+-- index's table and name, by which its copy is found if
+-- the schedule could not be moved at its end.
 -- `inserted_since_build` and the records in the lists at
 -- the last test, NULL before one.
 CREATE TABLE cubelet.index_maintenance (
@@ -334,6 +337,8 @@ CREATE TABLE cubelet.index_maintenance (
     real_queries boolean NOT NULL DEFAULT false,
     put_off boolean NOT NULL DEFAULT false,
     timeline bigint NOT NULL DEFAULT 0,
+    rebuild_table oid,
+    rebuild_name name,
     tested_inserted bigint,
     tested_records bigint
 );
@@ -444,6 +449,8 @@ AS $$
             v_schema name;
             v_index name;
             v_owner name;
+            v_lock_timeout text;
+            v_rebuilding boolean := FALSE;
         BEGIN
             due := FALSE;
             reindexed := FALSE;
@@ -481,13 +488,32 @@ AS $$
             due := COALESCE(p_flat_due, cubelet._settle_debt
                 (p_index_relid, p_rebuild));
             IF due AND p_rebuild THEN
+                v_rebuilding := TRUE;
+                -- The rebuild waits as the database is set to, not as
+                -- the worker is for the rest (`worker::join`).
+                v_lock_timeout := pg_catalog.current_setting(
+                    'lock_timeout');
+                PERFORM pg_catalog.set_config('lock_timeout',
+                    s.reset_val, TRUE)
+                FROM pg_catalog.pg_settings AS s
+                WHERE
+                    s.name = 'lock_timeout';
                 EXECUTE pg_catalog.format('SET ROLE %I', v_owner);
                 EXECUTE pg_catalog.format('REINDEX INDEX %I.%I',
                     v_schema, v_index);
                 RESET ROLE;
+                PERFORM pg_catalog.set_config('lock_timeout',
+                    v_lock_timeout, TRUE);
                 reindexed := TRUE;
             END IF;
         EXCEPTION
+            WHEN lock_not_available THEN
+                -- Outside the rebuild: passed over.
+                IF v_rebuilding THEN
+                    error := SQLERRM;
+                ELSE
+                    due := NULL;
+                END IF;
             -- OTHERS leaves a cancel out, and what the REINDEX runs
             -- of the table's owner may raise one: it would end the
             -- worker. A shutdown is no ERROR.

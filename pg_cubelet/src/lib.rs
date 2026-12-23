@@ -335,8 +335,8 @@ mod cubelet {
     /// than a fresh index's would (`cubelet.index_overread`):
     /// `CONCURRENTLY` unless `cubelet.maintain_concurrently` is off.
     /// `'infinity'`: never, but for a flat index, which is rebuilt
-    /// once it has outgrown its threshold. Re-running it updates
-    /// the threshold and clears any park (see `maintain`).
+    /// once it has outgrown its `small_n_threshold`. Re-running it
+    /// updates the threshold and clears any park (see `maintain`).
     #[pg_extern]
     fn schedule_maintenance(
         idx: PgRelation,
@@ -372,13 +372,13 @@ mod cubelet {
     /// Lists every index registered via
     /// `cubelet.schedule_maintenance`, with a fresh drift read per
     /// row, and the search `debt`, in rebuilds, and `overread` as of
-    /// the worker's last round. That is `index_overread`'s reading
-    /// less the one after the build, averaged over the tests: about
-    /// 0 for a fresh index, `NULL` before a reading and for a flat
-    /// index. Under 0.05 (0.10 where the tests ran on rows) it
-    /// adds no debt. An index
-    /// dropped since it was scheduled shows `index_name =
-    /// '<dropped:OID>'` and `NULL` drift columns.
+    /// the worker's last round: both `NULL` for a flat index and from
+    /// a rebuild of the index to the next round. `overread` is
+    /// `index_overread`'s reading less the one after the build,
+    /// averaged over the tests: about 0 for a fresh index, `NULL`
+    /// before a reading. Under 0.05 (0.10 where the tests ran on
+    /// rows) it adds no debt. An index dropped since it was scheduled
+    /// shows `index_name = '<dropped:OID>'` and `NULL` drift columns.
     #[pg_extern]
     #[allow(clippy::type_complexity)]
     fn maintenance_status() -> TableIterator<

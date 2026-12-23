@@ -5,7 +5,7 @@
 
 use pgrx::{prelude::*, spi::Spi};
 
-use super::outgrown::FlatVerdict;
+use super::{leftovers::move_schedule, outgrown::FlatVerdict};
 use crate::{guard, pg};
 
 extension_sql!(
@@ -58,6 +58,11 @@ extension_sql!(
             -- The WAL timeline `searches` was counted on: another
             -- after a failover, whose count is another server's.
             timeline BIGINT NOT NULL DEFAULT 0,
+            -- A `REINDEX CONCURRENTLY` of the worker's under way: the
+            -- index's table and name, by which its copy is found if
+            -- the schedule could not be moved at its end.
+            rebuild_table OID,
+            rebuild_name NAME,
             -- `inserted_since_build` and the records in the lists at
             -- the last test, NULL before one.
             tested_inserted BIGINT,
@@ -105,6 +110,8 @@ extension_sql!(
             v_schema name;
             v_index name;
             v_owner name;
+            v_lock_timeout text;
+            v_rebuilding boolean := FALSE;
         BEGIN
             due := FALSE;
             reindexed := FALSE;
@@ -142,13 +149,32 @@ extension_sql!(
             due := COALESCE(p_flat_due, cubelet._settle_debt
                 (p_index_relid, p_rebuild));
             IF due AND p_rebuild THEN
+                v_rebuilding := TRUE;
+                -- The rebuild waits as the database is set to, not as
+                -- the worker is for the rest (`worker::join`).
+                v_lock_timeout := pg_catalog.current_setting(
+                    'lock_timeout');
+                PERFORM pg_catalog.set_config('lock_timeout',
+                    s.reset_val, TRUE)
+                FROM pg_catalog.pg_settings AS s
+                WHERE
+                    s.name = 'lock_timeout';
                 EXECUTE pg_catalog.format('SET ROLE %I', v_owner);
                 EXECUTE pg_catalog.format('REINDEX INDEX %I.%I',
                     v_schema, v_index);
                 RESET ROLE;
+                PERFORM pg_catalog.set_config('lock_timeout',
+                    v_lock_timeout, TRUE);
                 reindexed := TRUE;
             END IF;
         EXCEPTION
+            WHEN lock_not_available THEN
+                -- Outside the rebuild: passed over.
+                IF v_rebuilding THEN
+                    error := SQLERRM;
+                ELSE
+                    due := NULL;
+                END IF;
             -- OTHERS leaves a cancel out, and what the REINDEX runs
             -- of the table's owner may raise one: it would end the
             -- worker. A shutdown is no ERROR.
@@ -175,6 +201,21 @@ pub(super) fn candidates() -> Vec<pg_sys::Oid> {
                     FROM cubelet.index_maintenance
                     WHERE
                         NOT queue_parked
+                        -- A dead copy: its schedule is to move
+                        -- (`leftovers::swapped_out`), and a rebuild
+                        -- would make it valid.
+                        AND NOT EXISTS (
+                                SELECT 1
+                                FROM pg_catalog.pg_index AS x
+                                JOIN
+                                    pg_catalog.pg_class AS c
+                                    ON c.oid = x.indexrelid
+                                WHERE
+                                    x.indexrelid = index_relid::OID
+                                    AND NOT x.indisvalid
+                                    AND c.relname
+                                    ~ '_cc(new|old)[0-9]{0,9}$'
+                            )
                     ORDER BY index_relid::OID
                 "#,
                 None,
@@ -296,10 +337,10 @@ fn concurrent_reindex_may_run() -> bool {
 }
 
 /// Whether another transaction holds the row of `index_relid`'s
-/// schedule (an open `cubelet.schedule_maintenance`). The worker
-/// serves every owner of the database and waits for none: the
-/// statements below skip such a row, and a round the index.
+/// schedule (an open `cubelet.schedule_maintenance`): asked before
+/// the work whose result could not be stored.
 pub(super) fn held_by_another(index_relid: pg_sys::Oid) -> bool {
+    // Rolled back, to drop the row lock it takes.
     let held = guard::rolled_back_caught_unless(
         || {
             Spi::get_one_with_args::<bool>(
@@ -312,17 +353,15 @@ pub(super) fn held_by_another(index_relid: pg_sys::Oid) -> bool {
                         FOR UPDATE SKIP LOCKED
                     )
 
-                    SELECT
-                        NOT EXISTS (
-                            SELECT 1
-                            FROM free
-                        )
-                        AND EXISTS (
-                            SELECT 1
-                            FROM cubelet.index_maintenance AS m
-                            WHERE
-                                m.index_relid::OID = $1
-                        )
+                    SELECT NOT EXISTS (
+                        SELECT 1
+                        FROM free
+                    ) AND EXISTS (
+                        SELECT 1
+                        FROM cubelet.index_maintenance AS m
+                        WHERE
+                            m.index_relid::OID = $1
+                    )
                 "#,
                 &[index_relid.into()],
             )
@@ -336,12 +375,118 @@ pub(super) fn held_by_another(index_relid: pg_sys::Oid) -> bool {
     held.unwrap_or(true)
 }
 
-/// Deletes a schedule whose index no longer exists (dropped between
+/// Notes on the schedule of `index_relid` that the worker rebuilds
+/// it (its table and name) or, with `None`, that it is done.
+pub(super) fn note_rebuild(
+    index_relid: pg_sys::Oid,
+    rebuild: Option<(pg_sys::Oid, &str)>,
+) {
+    Spi::run_with_args(
+        r#"
+            UPDATE cubelet.index_maintenance
+            SET
+                rebuild_table = $2,
+                rebuild_name = $3::NAME
+            WHERE
+                index_relid::OID = $1
+        "#,
+        &[
+            index_relid.into(),
+            rebuild.map(|(table, _)| table).into(),
+            rebuild.map(|(_, name)| name).into(),
+        ],
+    )
+    .expect("pg_cubelet: noting a rebuild failed");
+}
+
+/// Moves the schedule of `index_relid`, which is gone, to the copy
+/// the worker's rebuild left in its place, and returns that. The
+/// caller records the rebuild, which clears its note.
+pub(super) fn move_to_copy(
+    index_relid: pg_sys::Oid
+) -> Option<pg_sys::Oid> {
+    let copy = unmoved_copy(index_relid)?;
+    move_schedule(index_relid, copy);
+
+    Some(copy)
+}
+
+/// Whether `index` exists and is valid.
+pub(super) fn is_valid(index: pg_sys::Oid) -> bool {
+    Spi::get_one_with_args::<bool>(
+        r#"
+            SELECT EXISTS (
+                SELECT 1
+                FROM pg_catalog.pg_index
+                WHERE
+                    indexrelid = $1
+                    AND indisvalid
+            )
+        "#,
+        &[index.into()],
+    )
+    .expect("pg_cubelet: the index's lookup failed")
+    .expect("pg_cubelet: EXISTS is NULL")
+}
+
+/// The valid, unscheduled pg_cubelet index that this worker's rebuild
+/// built in place of `index_relid` or, if an earlier worker's did,
+/// that has the noted name and table ([`note_rebuild`]).
+fn unmoved_copy(index_relid: pg_sys::Oid) -> Option<pg_sys::Oid> {
+    Spi::get_one_with_args::<pg_sys::Oid>(
+        r#"
+            SELECT (
+                SELECT c.oid
+                FROM
+                    cubelet.index_maintenance AS m
+                JOIN
+                    pg_catalog.pg_class AS c
+                    ON c.oid = $2
+                    OR c.relname = m.rebuild_name
+                JOIN
+                    pg_catalog.pg_index AS x
+                    ON x.indexrelid = c.oid
+                    AND (
+                        c.oid = $2
+                        OR x.indrelid = m.rebuild_table
+                    )
+                JOIN
+                    pg_catalog.pg_am AS a
+                    ON a.oid = c.relam
+                WHERE
+                    m.index_relid::OID = $1
+                    AND x.indisvalid
+                    AND a.amname = 'cubelet'
+                    AND NOT EXISTS (
+                            SELECT 1
+                            FROM cubelet.index_maintenance AS o
+                            WHERE
+                                o.index_relid::OID = c.oid
+                        )
+                ORDER BY c.oid = $2 DESC
+                LIMIT 1
+            )
+        "#,
+        &[
+            index_relid.into(),
+            super::carry::kept_copy(index_relid).into(),
+        ],
+    )
+    .expect("pg_cubelet: the rebuilt index's lookup failed")
+}
+
+/// Moves a schedule whose index no longer exists to the copy the
+/// worker's rebuild left, or deletes it (dropped between
 /// `schedule_maintenance` and this round). Not while a `REINDEX
 /// CONCURRENTLY` may run: it drops the index it copied before its
 /// trigger moves the schedule (`super::carry`), in another
 /// transaction, and a later round asks again.
 pub(super) fn purge_gone(index_relid: pg_sys::Oid) {
+    if let Some(copy) = move_to_copy(index_relid) {
+        record_success(copy, true, 0.0);
+
+        return;
+    }
     if concurrent_reindex_may_run() {
         debug1!(
             "pg_cubelet: the schedule of index oid {index_relid}, \
@@ -356,13 +501,7 @@ pub(super) fn purge_gone(index_relid: pg_sys::Oid) {
             WITH d AS (
                 DELETE FROM cubelet.index_maintenance
                 WHERE
-                    index_relid = (
-                        SELECT m.index_relid
-                        FROM cubelet.index_maintenance AS m
-                        WHERE
-                            m.index_relid::OID = $1::OID
-                        FOR UPDATE SKIP LOCKED
-                    )
+                    index_relid::OID = $1::OID
                 RETURNING 1
             )
 
@@ -394,6 +533,16 @@ pub(crate) fn record_failure(
     index_relid: pg_sys::Oid,
     message: &str,
 ) {
+    // Whatever becomes of the record.
+    log!(
+        "pg_cubelet: maintenance of index {} failed: {message}",
+        pg::relation_name(index_relid).map_or_else(
+            || format!("oid {index_relid}"),
+            |(schema, name)| {
+                crate::errors::qualified(Some(&schema), &name)
+            }
+        )
+    );
     let attempts = Spi::get_one_with_args::<i32>(
         r#"
             WITH failed AS (
@@ -401,15 +550,11 @@ pub(crate) fn record_failure(
                 SET
                     attempts = attempts + 1,
                     last_error = $2,
-                    last_checked_at = NOW()
+                    last_checked_at = NOW(),
+                    rebuild_table = NULL,
+                    rebuild_name = NULL
                 WHERE
-                    index_relid = (
-                        SELECT m.index_relid
-                        FROM cubelet.index_maintenance AS m
-                        WHERE
-                            m.index_relid::OID = $1::OID
-                        FOR UPDATE SKIP LOCKED
-                    )
+                    index_relid::OID = $1::OID
                 RETURNING attempts
             )
 
@@ -421,8 +566,7 @@ pub(crate) fn record_failure(
         &[index_relid.into(), message.into()],
     )
     .expect("pg_cubelet: maintenance failure record update failed");
-    // Unscheduled meanwhile, or its row is held by another: nothing
-    // to record.
+    // Unscheduled meanwhile: nothing to record.
     let Some(attempts) = attempts else {
         return;
     };
@@ -435,13 +579,7 @@ pub(crate) fn record_failure(
                     queue_parked = TRUE,
                     parked_reason = $2
                 WHERE
-                    index_relid = (
-                        SELECT m.index_relid
-                        FROM cubelet.index_maintenance AS m
-                        WHERE
-                            m.index_relid::OID = $1::OID
-                        FOR UPDATE SKIP LOCKED
-                    )
+                    index_relid::OID = $1::OID
             "#,
             &[index_relid.into(), message.into()],
         )
@@ -450,8 +588,7 @@ pub(crate) fn record_failure(
 }
 
 /// A successful attempt (REINDEX or not): resets the failure count.
-/// A rebuild clears the debt, for `cubelet.maintenance_status()`: the
-/// next round opens the new file's ledger.
+/// After a rebuild the next round opens the new file's ledger.
 pub(super) fn record_success(
     index_relid: pg_sys::Oid,
     reindexed: bool,
@@ -473,15 +610,11 @@ pub(super) fn record_success(
                 last_maintained_at = CASE WHEN $3 THEN NOW()
                     ELSE last_maintained_at END,
                 debt = CASE WHEN $3 THEN 0 ELSE debt END,
-                overread = CASE WHEN $3 THEN 0 ELSE overread END
+                overread = CASE WHEN $3 THEN 0 ELSE overread END,
+                rebuild_table = NULL,
+                rebuild_name = NULL
             WHERE
-                index_relid = (
-                    SELECT m.index_relid
-                    FROM cubelet.index_maintenance AS m
-                    WHERE
-                        m.index_relid::OID = $1::OID
-                    FOR UPDATE SKIP LOCKED
-                )
+                index_relid::OID = $1::OID
         "#,
         &[index_relid.into(), drift.into(), reindexed.into()],
     )

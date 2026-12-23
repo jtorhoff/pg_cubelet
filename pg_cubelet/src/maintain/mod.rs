@@ -9,6 +9,16 @@
 //! `REINDEX CONCURRENTLY`, [`carry`] moves the schedule to the
 //! copy, and [`leftovers`] cleans up after a failed one.
 //!
+//! ## Locks
+//! One worker serves every owner of its database, so it waits for
+//! no one's transaction long. It asks for the locks of an index and
+//! its table without waiting, and for every other a second at most
+//! (`worker::join` sets `lock_timeout`): what another transaction
+//! has in the way is passed over ([`round::unless_held`]), said once
+//! in the log, and asked again the next round. Only a rebuild itself
+//! waits as its database is set to, and the drops of its copies a
+//! few seconds ([`concurrent`]).
+//!
 //! ## Flat indexes
 //! A flat index scores every row, and an insert cannot rebuild it
 //! (`engine::insert`). Once inserts have grown one to twice its
@@ -71,7 +81,7 @@ pub(crate) use self::{
     inspect::{
         index_calibration, index_drift, index_format, index_overread,
     },
-    round::{Checked, begin_round, check},
+    round::{Checked, begin_round, check, unless_held},
 };
 #[cfg(feature = "pg_test")]
 pub(crate) use self::{

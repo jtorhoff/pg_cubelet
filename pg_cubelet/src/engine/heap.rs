@@ -22,7 +22,10 @@ use pgrx::pg_sys;
 use super::buffer::{OpenIndex, corrupt};
 use super::filter::FilterKind;
 use super::metric::{Metric, exact_key, exact_key_fp16s};
-use crate::{opclass::VectorType, spi::format_sql, vector::Components};
+use crate::{
+    errors::AS_ITS_OWNER, opclass::VectorType, spi::format_sql,
+    vector::Components,
+};
 
 /// The indexed table, the index's OID and the scan's snapshot, for
 /// `'scan`.
@@ -624,11 +627,13 @@ impl Fetch<'_> {
         crate::errors::bad_data(message(&format!(
             "heap tuple ({block},{offset}) of {table}"
         )))
-        .hint(format_sql(
+        .hint(format!(
             "inspect the row (its ctid as of this statement; an \
-             update since moves it): SELECT * FROM %s WHERE ctid = \
-             %L",
-            &[&table, &format!("({block},{offset})")],
+             update since moves it). {AS_ITS_OWNER} {}",
+            format_sql(
+                "SELECT * FROM %s WHERE ctid = %L;",
+                &[&table, &format!("({block},{offset})")],
+            )
         ))
         .raise()
     }
@@ -888,10 +893,12 @@ fn bad_vector_at(
     crate::errors::bad_data(message(&format!(
         "heap tuple {tid} of {table}"
     )))
-    .hint(format_sql(
-        "inspect the row, then fix or delete it: SELECT * FROM %s \
-         WHERE ctid = %L",
-        &[&table, &tid],
+    .hint(format!(
+        "inspect the row, then fix or delete it. {AS_ITS_OWNER} {}",
+        format_sql(
+            "SELECT * FROM %s WHERE ctid = %L;",
+            &[&table, &tid],
+        )
     ))
     .raise()
 }

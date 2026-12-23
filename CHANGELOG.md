@@ -22,10 +22,11 @@ pg_pinecone's history.
     `cubelet.index_drift` stays, as a report.
   - `cubelet.doctor()` warns while an index is scheduled and `track_counts` is off, which leaves searches
     uncounted.
-- **Each index a maintenance round checks is a transaction of its own**, so a round holds no index's locks
-  while it checks another, and an open `cubelet.schedule_maintenance` holds up only its own index. The worker
-  runs without `transaction_timeout`, as autovacuum does. An index rebuilt or unscheduled while the rebuilds
-  before it ran is not rebuilt again.
+- **The maintenance worker waits for no other transaction long.** Each index is checked in a transaction of its
+  own, and what another one holds (the index, its table, its schedule) is passed over, said once in the server
+  log and asked again in a later round; only a rebuild waits, as the database's `lock_timeout` says. The worker
+  runs without `transaction_timeout`, as autovacuum does. An index that its owner rebuilt or unscheduled while
+  the rebuilds before it ran is left out. Each failed attempt is a line in the server log.
 - **`pg_stat_user_indexes.idx_scan` counts the searches of a pg_cubelet index.** It stayed 0.
 - **VACUUM splits grown lists.** A list past 1.5 times the average list at the build, times the square root
   of the table's growth since, is split in two by 2-means. With the automatic list count that is 1.5 times a

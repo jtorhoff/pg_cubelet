@@ -273,8 +273,6 @@ fn stored(index_relid: pg_sys::Oid) -> Option<Stored> {
     })
 }
 
-/// Nothing while another holds the schedule's row, for which the
-/// worker never waits: the searches are charged by a later round.
 fn store(
     index_relid: pg_sys::Oid,
     file: pg_sys::Oid,
@@ -296,13 +294,7 @@ fn store(
                 put_off = $11,
                 timeline = $12
             WHERE
-                index_relid = (
-                    SELECT m.index_relid
-                    FROM cubelet.index_maintenance AS m
-                    WHERE
-                        m.index_relid::OID = $1
-                    FOR UPDATE SKIP LOCKED
-                )
+                index_relid::OID = $1
         "#,
         &[
             index_relid.into(),

@@ -33,6 +33,7 @@ pub(crate) mod wake;
 use std::{
     collections::{HashMap, HashSet},
     ops::ControlFlow,
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 
@@ -50,7 +51,7 @@ use pgrx::{
 use crate::{
     catalog,
     gucs::{WORKER_DATABASES, WORKER_ENABLED, WORKER_NAPTIME_MS},
-    maintain::{self, Checked},
+    maintain::{self, Checked, begin_round},
 };
 
 /// First key of the per-database worker's advisory lock; the second
@@ -746,11 +747,28 @@ pub(crate) fn pin_session() {
         .expect("pg_cubelet: pinning the worker's timeout failed");
 }
 
+/// Whether this process is a pg_cubelet worker that has [`join`]ed:
+/// other extensions have background workers too.
+static JOINED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn is_this_process() -> bool {
+    JOINED.load(Ordering::Relaxed)
+}
+
+/// Has the worker wait for a lock a second at most: `maintain`,
+/// "Locks".
+pub(crate) fn limit_lock_waits() {
+    Spi::run("SET lock_timeout = '1s'")
+        .expect("pg_cubelet: pinning lock_timeout failed");
+}
+
 /// What a worker does first, in one transaction: pins its settings
 /// and takes its database's lock. False if another worker has it or
 /// the extension is not installed: there is nothing to do.
 fn join() -> bool {
     pin_session();
+    limit_lock_waits();
+    JOINED.store(true, Ordering::Relaxed);
 
     try_take_singleton_lock() && extension_ready()
 }
@@ -762,14 +780,19 @@ fn join() -> bool {
 fn round(version_guard: &mut VersionGuard) -> Option<u32> {
     let concurrently = crate::gucs::MAINTAIN_CONCURRENTLY.get();
     let scheduled =
-        guarded_transaction(version_guard, maintain::begin_round)?;
+        guarded_transaction(version_guard, None, begin_round)??;
     let mut due = Vec::new();
     let mut reindexed = 0;
     for index in scheduled {
-        let checked = guarded_transaction(version_guard, || {
-            maintain::check(index, !concurrently)
-        })?;
-        match checked {
+        let checked =
+            guarded_transaction(version_guard, Some(index), || {
+                maintain::check(index, !concurrently)
+            });
+        // Held: on to the next. Skipped by the guard: the round ends.
+        let Some(checked) = checked else {
+            continue;
+        };
+        match checked? {
             Checked::Nothing => {}
             Checked::Rebuilt => reindexed += 1,
             Checked::Due(due_index) => due.push(due_index),
@@ -781,13 +804,24 @@ fn round(version_guard: &mut VersionGuard) -> Option<u32> {
     Some(reindexed)
 }
 
-/// [`guarded`] `work` in a transaction of its own.
+/// [`guarded`] `work` on `index`, or on the round's own part, in a
+/// transaction of its own. `None` if another transaction was in its
+/// way ([`maintain::unless_held`]), `Some(None)` if the guard skips.
 fn guarded_transaction<T>(
     version_guard: &mut VersionGuard,
+    index: Option<pg_sys::Oid>,
     work: impl FnOnce() -> T,
-) -> Option<T> {
+) -> Option<Option<T>> {
     BackgroundWorker::transaction(std::panic::AssertUnwindSafe(
-        || guarded(version_guard, env!("CARGO_PKG_VERSION"), work),
+        || {
+            maintain::unless_held(index, || {
+                guarded(
+                    version_guard,
+                    env!("CARGO_PKG_VERSION"),
+                    work,
+                )
+            })
+        },
     ))
 }
 
@@ -859,9 +893,11 @@ pub extern "C-unwind" fn pg_cubelet_worker_main(arg: pg_sys::Datum) {
         }
         round_num += 1;
         if round_num.is_multiple_of(EXTENSION_CHECK_EVERY_ROUNDS)
-            && !BackgroundWorker::transaction(
-                std::panic::AssertUnwindSafe(extension_ready),
-            )
+            // A catalog that is locked says nothing: asked again.
+            && !BackgroundWorker::transaction(|| {
+                maintain::unless_held(None, extension_ready)
+            })
+            .unwrap_or(true)
         {
             break;
         }
@@ -890,9 +926,10 @@ pub extern "C-unwind" fn pg_cubelet_worker_main(arg: pg_sys::Datum) {
     }
 }
 
-/// One round in database `arg`, then exit: runs the worker's round,
+/// Rounds in a database, then exit (`arg`: its oid, and their number
+/// in the upper half): runs the worker's round,
 /// concurrent rebuilds included, while the test cluster keeps the
-/// launcher off ([`start_test_round`]).
+/// launcher off ([`start_test_rounds`]).
 #[cfg(feature = "pg_test")]
 #[unsafe(no_mangle)]
 #[pg_guard]
@@ -910,29 +947,42 @@ pub extern "C-unwind" fn pg_cubelet_test_round_main(
         return;
     }
 
-    match interruptible_round(&mut VersionGuard::new()) {
-        ControlFlow::Continue(Some(_)) => {}
-        ControlFlow::Continue(None) => warning!(
-            "pg_cubelet test round: the version guard skipped it"
-        ),
-        ControlFlow::Break(()) => warning!(
-            "pg_cubelet test round: SIGTERM before the round"
-        ),
+    let mut version_guard = VersionGuard::new();
+    for n in 0..arg.value() >> 32 {
+        if n > 0 && !pause(Duration::from_millis(100)) {
+            return;
+        }
+        match interruptible_round(&mut version_guard) {
+            ControlFlow::Continue(Some(_)) => {}
+            ControlFlow::Continue(None) => {
+                warning!("pg_cubelet test round: it was skipped")
+            }
+            ControlFlow::Break(()) => {
+                warning!(
+                    "pg_cubelet test round: SIGTERM before the round"
+                );
+
+                return;
+            }
+        }
     }
 }
 
-/// Starts [`pg_cubelet_test_round_main`] in `dboid`, reporting to
-/// this backend.
+/// Starts [`pg_cubelet_test_round_main`] for `rounds` in `dboid`,
+/// reporting to this backend.
 #[cfg(feature = "pg_test")]
-pub(crate) fn start_test_round(
-    dboid: pg_sys::Oid
+pub(crate) fn start_test_rounds(
+    dboid: pg_sys::Oid,
+    rounds: usize,
 ) -> DynamicBackgroundWorker {
+    let arg = rounds << 32 | dboid.to_u32() as usize;
+
     BackgroundWorkerBuilder::new("pg_cubelet test round")
         .set_function("pg_cubelet_test_round_main")
         .set_library("pg_cubelet")
         .enable_spi_access()
         .set_restart_time(None)
-        .set_argument(Some(pg_sys::Datum::from(dboid)))
+        .set_argument(Some(pg_sys::Datum::from(arg)))
         // SAFETY: a backend global, set at startup.
         .set_notify_pid(unsafe { pg_sys::MyProcPid })
         .load_dynamic()

@@ -2207,7 +2207,10 @@ fn a_scan_reads_no_column_of_another_type() {
     for dim in [4, 16] {
         let error = scan(2, halfvec, dim, 0).unwrap_err();
         assert!(
-            error.message.contains("a scheduled test reads every"),
+            error.message.contains(&format!(
+                "has 8 dimensions, the index has {dim}: a \
+                 scheduled test reads every"
+            )),
             "{error:?}"
         );
     }
@@ -2247,6 +2250,47 @@ fn a_scan_reads_no_column_of_another_type() {
     });
     assert_eq!(found, 60, "{hint}");
     assert!(hint.contains("not as a superuser"), "{hint}");
+
+    // A fixed-length type of the name, whose value is no pointer.
+    run_sql(
+        r#"
+            CREATE SCHEMA impostor;
+
+            CREATE TYPE impostor.vector;
+
+            CREATE FUNCTION impostor.vector_in(CSTRING)
+                RETURNS impostor.vector
+                LANGUAGE internal
+                IMMUTABLE STRICT
+                AS 'int4in';
+
+            CREATE FUNCTION impostor.vector_out(impostor.vector)
+                RETURNS CSTRING
+                LANGUAGE internal
+                IMMUTABLE STRICT
+                AS 'int4out';
+
+            CREATE TYPE impostor.vector (
+                INPUT = impostor.vector_in,
+                OUTPUT = impostor.vector_out,
+                LIKE = INTEGER
+            );
+
+            CREATE TABLE impostors AS
+            SELECT
+                1 AS id,
+                '7'::impostor.vector AS embedding
+        "#,
+    );
+    let error = scan_of(
+        oid("SELECT 'impostors'::REGCLASS::OID"),
+        2,
+        oid("SELECT 'impostor.vector'::REGTYPE::OID"),
+        8,
+        100,
+    )
+    .unwrap_err();
+    assert!(error.message.contains("changed type"), "{error:?}");
 
     // No table's storage behind it.
     let table = oid("SELECT 'reviewed'::REGCLASS::OID");
@@ -2448,9 +2492,23 @@ fn a_due_round_stores_the_debt() {
     assert_eq!(crate::maintain::due_round().len(), 1);
 
     let column = |name| schedule_column(index, name);
-    let debt: f64 = column("debt").unwrap().parse().unwrap();
-    assert!(debt >= 1.0, "{debt}");
+    let debt = || -> f64 { column("debt").unwrap().parse().unwrap() };
+    assert!(debt() >= 1.0, "{}", debt());
     assert_eq!(column("searches").as_deref(), Some("100000000"));
+
+    // After a failover the count is another server's.
+    run_sql(
+        r#"
+            UPDATE cubelet.index_maintenance
+            SET
+                debt = 0,
+                timeline = timeline + 1
+        "#,
+    );
+    searched(900_000_000);
+    assert!(crate::maintain::due_round().is_empty());
+    assert_eq!(debt(), 0.0);
+    assert_eq!(column("searches").as_deref(), Some("900000000"));
     crate::maintain::TEST_SEARCHES.set(None);
 }
 
@@ -2486,18 +2544,23 @@ fn the_status_forgets_the_debt_of_another_file() {
     run_sql("SELECT cubelet.schedule_maintenance('status_file_idx')");
     assert_eq!(crate::maintain::run_round(), 0);
     let shown = || {
-        Spi::get_one::<bool>(
-            r#"
-                SELECT debt IS NOT NULL AND overread IS NOT NULL
-                FROM cubelet.maintenance_status()
-            "#,
-        )
-        .expect("status")
-        .unwrap()
+        let count = |column: &str| {
+            Spi::get_one::<i64>(&format_sql(
+                r#"
+                    SELECT COUNT(%I)
+                    FROM cubelet.maintenance_status()
+                "#,
+                &[&column],
+            ))
+            .expect("status")
+            .unwrap()
+        };
+
+        (count("debt"), count("overread"))
     };
-    assert!(shown());
+    assert_eq!(shown(), (1, 1));
     run_sql("REINDEX INDEX status_file_idx");
-    assert!(!shown());
+    assert_eq!(shown(), (0, 0));
 }
 
 /// A schedule deleted while its index is checked has no failure to
