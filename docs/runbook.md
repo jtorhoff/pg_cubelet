@@ -21,9 +21,12 @@ The background worker runs scheduled maintenance, and schedules a flat index tha
 threshold; it does nothing else. So it matters only while an index is scheduled or a flat index waits to
 be (grown to twice its threshold, its table's statistics showing the threshold's worth of vectors), and
 `cubelet.auto_maintain` is on (the default) ([Index maintenance](#index-maintenance)).
-**Symptom**: `cubelet.maintenance_status()` shows an index past its `drift_threshold` that is never
-rebuilt, or `cubelet.doctor()` warns on `worker`. (A scheduled flat index past its `drift_threshold` is
-no symptom: the worker rebuilds it only into lists, see [Index maintenance](#index-maintenance).)
+**Symptom**: `cubelet.maintenance_status()` shows an index whose `debt` is past its threshold that is never
+rebuilt, or whose `debt` stands still though it is searched and its `overread` is at least 0.05 (0.10
+where the tests ran on table rows), or whose `overread` stays NULL (it cannot be tested: the server log
+says why), or `cubelet.doctor()` warns on `worker` or `maintenance` (`track_counts` off: no search is counted). (A scheduled flat index that has
+not grown to twice its threshold is no symptom: the worker rebuilds it only into lists, see
+[Index maintenance](#index-maintenance).)
 Checklist, in order:
 
 1. **Preloaded?** `SHOW shared_preload_libraries;` must include `pg_cubelet`. Not there → add it and
@@ -109,7 +112,7 @@ SELECT * FROM cubelet.index_calibration('items_idx');
 - By default the sample is rows of the table (each left out of its own search), so the numbers describe queries that look like the rows; for a query set unlike the data, [calibrate on real queries](#calibrate-with-real-queries) instead. A query set unlike the data (question embeddings against passage embeddings, queries concentrated on a few tenants) can land below the target: on wiki_dpr rows read 0.01 to 0.04 above held-out queries, and the build's 0.01 offset covers a part of that. Measure recall@10 of real queries against the exact answers (the same query with `SET cubelet.am_enabled = off`), sweep `cubelet.scan_fraction` and `cubelet.rescore_multiplier` with `SET`, then pin the pool in the index with `ALTER INDEX items_idx SET (rescore_multiplier = 5)` and `REINDEX` (the build calibrates the probe count for that pool), or raise `target_recall` until the measured recall is where you want it.
 - A query the first batch cannot fill (a `LIMIT` above the pool, a selective `WHERE` the index cannot push) goes on under `cubelet.iterative_scan = auto`, up to `cubelet.max_scan_tuples` rescored rows: watch `capped` in `cubelet.last_scan_stats()`; `SET cubelet.iterative_scan = off` returns the whole rescored pool and nothing more (the early stop, `cubelet.scan_prune`, is `auto`'s first batch only).
 - **Capacity.** Behind a selective residual `WHERE`, the `auto` default fetches up to `cubelet.max_scan_tuples` rows (20,000, about 4 µs each when warm) for one query, and every client can do that at once. Lower it for roles whose queries carry such filters (`ALTER ROLE app SET cubelet.max_scan_tuples = 2000`) or set a `statement_timeout`.
-- Inserts do not recalibrate: the pair stays what the build found. When `cubelet.index_drift` shows the data has moved, `REINDEX` recalibrates (scheduled maintenance does too).
+- Inserts do not recalibrate: the pair stays what the build found. When `cubelet.index_overread` has risen well above what it read after the build, `REINDEX` recalibrates (scheduled maintenance does too).
 - Calibration costs the build 200 sample queries of exact distances over the table (fewer above a million rows) and a scan per probe count: 1.7 s for a million 768-d rows with eight workers (0.5 s for 300,000, 0.04 s for 20,000), small next to the k-means it follows. [Reference](reference.md#native-engine-calibrated-defaults) has the method and its limits.
 
 <a id="calibrate-with-real-queries"></a>
@@ -119,13 +122,13 @@ SELECT * FROM cubelet.index_calibration('items_idx');
 CREATE TABLE real_queries (id serial PRIMARY KEY, embedding vector(768));
 -- load 200 to 1,000 recent queries, embedded with the model of items.embedding
 ALTER INDEX items_idx SET (calibration_queries = 'public.real_queries');  -- or WITH (...) at CREATE INDEX
-REINDEX INDEX items_idx;                                                  -- the table is read at the next build
+REINDEX INDEX items_idx;                                                  -- calibrates on it; tests of the overread read it already
 SELECT queries_source, queries_count, calib_nprobe, calib_recall FROM cubelet.index_calibration('items_idx');
 -- queries_source | queries_count | calib_nprobe | calib_recall
 -- table          |           200 |           15 |       0.9715
 ```
 
-- **Which queries.** 200 to 1,000 real queries, embedded with the same model as the indexed column, and never the queries you evaluate recall with: the build tunes to them, so recall measured on the same set reads too well. Up to 200 distinct queries are drawn (by `seed`; repeats count once; a table below 200 is used whole); fewer than 50 distinct is an error. The build reads the table once (0.03 s for 1,000 768-d rows, 1.8 s for 100,000), so a few thousand rows are plenty (above 100,000 the build refuses the table: name a view over a sample); they must not be rows of the indexed table.
+- **Which queries.** 200 to 1,000 real queries, embedded with the same model as the indexed column, and never the queries you evaluate recall with: the build tunes to them, so recall measured on the same set reads too well. Up to 200 distinct queries are drawn (by `seed`; repeats count once; a table below 200 is used whole); fewer than 50 distinct is an error. The build reads the table once (0.03 s for 1,000 768-d rows, 1.8 s for 100,000), so a few thousand rows are plenty (above 100,000 the build refuses the table: name a materialized view of a sample); they must not be rows of the indexed table.
 - **When.** Question/passage workloads, and tenants whose queries concentrate in a few regions of the space. Not needed when the queries look like the rows. On wiki_dpr 1M x 768-d six builds (seeds 42, 1, 2, 3, 4 and 5) read fresh recall@10 0.913 to 0.958 on 500 held-out queries calibrated on rows (two of six below 0.95), and 0.965 to 0.981 calibrated on 200 held-out vectors (six of six), at 15 to 22 probed lists instead of 8 to 14: about 0.01 ms of p50 per extra list (13 to 15 lists 0.54 to 0.55 ms, 8 to 15 lists 0.46 to 0.55 ms with recall 0.913 to 0.965; interleaved builds on one laptop, M4 Max, release build).
 - **Privileges.** The table is read as the owner of the indexed table (`USAGE` on its schema, `SELECT` on the column), whoever runs the statement: a superuser's `REINDEX` and the maintenance worker never read a table the owner cannot.
 - **Keep the table.** At `CREATE INDEX` a table that cannot be used (missing, wrong type or dimension, fewer than 50 distinct queries, no privilege, locked by another transaction) is an error that names the problem. At a rebuild it is a WARNING and the build calibrates on table rows, so a dropped, renamed, emptied or unreadable table never fails a `REINDEX` or the worker; `queries_source` then reads `fallback`. `ALTER INDEX items_idx RESET (calibration_queries)` drops the setting. `ALTER TABLE .. ALTER COLUMN .. TYPE` on the indexed column re-creates the index like `CREATE INDEX`, so an unusable table fails that statement.
@@ -142,48 +145,123 @@ Autovacuum's insert threshold sets the pace; a manual `VACUUM` splits at once (`
 splits at INFO, other VACUUMs in the server log). The default probe count grows with the square root of the
 list count. Simulated on SIFT1M and wiki_dpr up to 4x growth, and with topics the build never saw, the split
 index scanned within -4..+10% of a fresh build at the same recall, the unsplit one +6..+50%. A REINDEX still
-recalibrates; `cubelet.schedule_maintenance` schedules one at `drift_threshold` inserts (default `0.2`, see
-below). Deletes never trigger a recompute.
+recalibrates; `cubelet.schedule_maintenance` has the worker run one once it pays (below).
 
-**The drift model.** `aminsert` appends new rows in place (nearest-centroid, 1-2 pages/record) —
-cheap, but every append leaves the index's IVF clustering (its centroids and lists) a little
-more stale relative to what a fresh build would produce. `cubelet.index_drift(idx)` reports exactly
-how stale:
+**What makes a rebuild pay.** A rebuild costs the work of reading and encoding every row, and saves what
+searches read in excess of a fresh index's. Measured on wiki_dpr (768d, 50,000 to 400,000 rows) and SIFT
+(128d, 100,000 to 800,000) with VACUUM splitting lists as the table grows, as the work a search does to
+reach recall@10 0.95 against a fresh build of the same rows (two such builds differ by up to 8%):
+
+- **Rows like the built ones** cost next to nothing: -1 to 6% up to 8 times the built rows. In place of
+  built rows (updates, deletes and inserts at a steady size) they cost nothing.
+- **Rows unlike the built ones** (a new topic, a new embedding model's rows) cost 4 to 22%, from the first
+  tenth of them on, and no more as they go on (13% on wiki_dpr and 8% on SIFT on average).
+- **Every built row replaced by rows of new topics** cost 7 to 12% on wiki_dpr and 41 to 62% on SIFT, more
+  than half of whose test queries still asked for the topics gone.
+
+So how much was written says little about whether a rebuild pays; how often the index is searched matters
+as much. The worker therefore keeps a **search debt**: the searches since the last build (`idx_scan`) times
+what each reads in excess. It rebuilds once the debt has reached a rebuild's own work. An index nobody
+searches is never rebuilt, nor one that reads no more than a fresh one.
+
+**The excess is tested, not guessed.** `cubelet.index_overread(idx)` clusters a small sample of the rows as
+a rebuild would (16 rows a list) and has the same queries search the index and this shadow of it:
 
 ```sql
-SELECT * FROM cubelet.index_drift('docs_idx');
--- inserted_since_build | total | drift_fraction
--- ------------------- +------+---------------
---                  300 | 1300 |          0.23
+SELECT * FROM cubelet.index_overread('docs_idx');
+-- records | queries | queries_source | codes | shadow_codes | overread
+-- --------+---------+----------------+-------+--------------+----------
+--  200000 |     300 | table          |  6530 |         4700 |     0.12
 ```
 
-`inserted_since_build` is rows appended via `aminsert` since the last build/REINDEX;
-`total` is the current effective row count; `drift_fraction = inserted_since_build / total`. It
-works on any pg_cubelet index whether or not maintenance is scheduled on it — call it ad hoc
-any time.
+`codes` and `shadow_codes` are the records a search reads there to reach 95% of its true ten nearest;
+`overread` compares them with the rescore of the index's pool added to both. The sample's lists are worse
+than a build's, so **a fresh index reads about -0.1, not 0** (-0.02 to -0.16 in the builds measured, nearest
+0 with small lists): compare with a reading taken right after a rebuild, as the worker does. Against the
+excess measured with a real rebuild, a reading less that zero was off by 0.05 (one standard deviation) and
+correlated at 0.83; on eight states it was not tuned on (wiki_dpr by cosine, questions for queries, 83,000
+to 300,000 rows) by 0.03 at most. That is with **real queries, so set `calibration_queries`** (they are read
+as the table's owner, as a rebuild reads them): with rows of the table for queries it sees less of a shift
+(correlation about 0.5), and the worker ignores an excess below 10% instead of 5%.
+
+A test reads every list page, as a VACUUM's pass over the index does, and 16 rows a list from the table
+(16,000 at a million rows), at most the 100,000 a build trains on at once. They are held in memory: as many as
+fit in `cubelet.build_work_mem`, but at least 4 a list (about 370 MB for 100M rows at 1536 dimensions); past
+four times the setting the index is not tested. A test took a tenth of a rebuild's CPU at 75,000 rows and a
+twentieth at 300,000 (768d).
 
 **Scheduling maintenance:**
 
 ```sql
-SELECT cubelet.schedule_maintenance('docs_idx', drift_threshold => 0.2);  -- default 0.2
-SELECT * FROM cubelet.maintenance_status();  -- per-scheduled-index drift, cheap
+SELECT cubelet.schedule_maintenance('docs_idx');   -- debt_threshold 1: one rebuild's work
+SELECT * FROM cubelet.maintenance_status();       -- the debt, in rebuilds, and the overread
 ```
 
+`overread` there is not `index_overread`'s: it is that reading less the one after the build, averaged over the
+tests, so a fresh index shows about 0. It is `NULL` before a reading and, as
+`debt` is, from a rebuild to the next round. Below 0.05 it is taken for
+noise and adds no debt; below 0.10 where the tests ran on table rows: without `calibration_queries`, or with
+one the worker cannot use.
+
 `schedule_maintenance` only registers a policy — it never runs a REINDEX by itself. The
-background worker evaluates every scheduled index each round and REINDEXes it once
-`drift_fraction >= drift_threshold` (a flat index only once it has grown to twice its threshold, see
-below), **while `cubelet.auto_maintain` is `on`** (the default). Turn it
-off to keep scheduled indexes reporting drift without rebuilding them:
+background worker brings every scheduled index's debt up to date each round and REINDEXes it once `debt`
+reaches `debt_threshold` (a flat index only once it has grown to twice its `small_n_threshold`, see below),
+**while `cubelet.auto_maintain` is `on`** (the default). `'infinity'` never tests or rebuilds an index with
+lists (a flat one is still rebuilt once it has outgrown its `small_n_threshold`). To stop its tests and
+rebuilds:
 
 ```sql
 ALTER SYSTEM SET cubelet.auto_maintain = off;   -- or per database: ALTER DATABASE .. SET
 SELECT pg_reload_conf();
 ```
 
+With it off `debt` and `overread` stand still; `cubelet.index_overread` and `cubelet.index_drift` still
+report, and the first round after charges the searches made meanwhile. What the worker does:
+
+- **After each build** it tests the index once: that reading stands for no excess. An index scheduled when
+  more than 5% of its rows are newer than its build has no such reading, and is held to -0.1.
+- **It tests again** once searches have done two rebuilds' work since the last test and a tenth of the rows
+  are new, and averages the reading with the ones before.
+- **It counts this server's searches only.** Those on a standby are not in `idx_scan` here: an index searched
+  mostly there needs a lower threshold. `pg_stat_reset()` loses the searches since the last round, not the debt.
+  With `track_counts` off, for the server, a database or a role, those searches are not counted and prompt no
+  rebuild: `cubelet.doctor()` warns, and so does the worker unless only another role has it off.
+- **It counts every search alike**, also those a selective filter on the index's filter column has read every
+  list for ([`cubelet.last_scan_mode()`](reference.md) says `L`), which a rebuild does not speed up. An index
+  searched mostly like that is rebuilt more often than it pays: schedule it with a higher threshold, or with
+  `'infinity'`.
+- **A round tests for a minute at most**, or for one test if that takes longer: the indexes left wait for the
+  next round and come first there.
+- **It runs no code of the table's owner to test an index**, since that could hold up or end the worker for
+  every table. So `calibration_queries` must be a table or a populated **materialized view**, every query in it
+  of the index's dimension. For a plain view, for a table with row security, partitions or child tables, over
+  800 MB, or with one vector of another dimension, it tests on rows of the indexed table and warns in the
+  server log. (`cubelet.index_overread` and a build read a plain view and such tables too, and notice only a
+  vector they draw.)
+- **Known limitation: its rebuilds do run that code.** A rebuild reads whatever `calibration_queries` names, as
+  the table's owner and with no time limit, so a view that is slow, never ends or ends the session holds up or
+  stops maintenance of every index in the database. Name a table or a materialized view. To get out of it, set
+  `cubelet.auto_maintain = off` (a respawned worker would start over), end the worker with
+  `pg_terminate_backend`, `ALTER INDEX .. RESET (calibration_queries)`, and turn it on again.
+- **If queries that its earlier tests read cannot be read**, it keeps the last reading and tests again after as
+  many searches; the second time in a row it tests on rows of the table. Queries it never read it replaces with
+  rows at once.
+- **It waits for no other transaction long.** It passes over an index that is locked, or whose table or schedule
+  is (an open `ALTER TABLE`, `REINDEX` or `schedule_maintenance`), says so once in the server log, and checks it
+  in a later round. A schedule held while its index is rebuilt is moved to the new index in a later round. Only
+  the rebuild itself waits for the transactions in its way, for as long as the database's `lock_timeout` says,
+  and a drop of a dead copy, for 5 s at most.
+- **After a failover** it counts searches from its first round on the promoted server: the debt run up is kept,
+  and the searches before that round are not charged.
+- **An index it cannot test** keeps its last reading, or has none and runs up no debt; the server log says why
+  (an `n_lists` far past what the table's rows call for, say). `REINDEX` it after the fix: that has it
+  tested again.
+- **Deletes alone** prompt no test. Lists that VACUUM emptied still take up probes until a `REINDEX`.
+
 **A flat index that outgrows its threshold is scheduled for you.** A flat index (a table below
 `small_n_threshold` at its build) scores every row for a query, which stops paying as the table grows. Once
 inserts have grown it to twice the threshold, the insert that gets there warns, and the worker schedules
-the index as `cubelet.schedule_maintenance(idx)` would (`drift_threshold` 0.2, `scheduled_by` the worker's
+the index as `cubelet.schedule_maintenance(idx)` would (the default threshold, `scheduled_by` the worker's
 role; the server log says so) and rebuilds it into lists, as soon as the table's statistics show the
 threshold's worth of vectors too: `pg_class.reltuples` less the vector column's share of NULLs, which
 autovacuum and `ANALYZE` keep (a column that keeps no statistics, `SET STATISTICS 0`, counts as all
@@ -193,18 +271,18 @@ insert that warns also wakes the worker (the launcher spawns one if none runs), 
 once. A database gets one such round per `cubelet.worker_naptime_ms`: an insert that asks sooner waits for
 the nap, as it does where the statistics are not there yet (the worker then finds the index in the round
 after they catch up). From then on it is a scheduled index like any other: it shows in
-`cubelet.maintenance_status()` and is rebuilt again at each 20% of drift, until its row is deleted from
+`cubelet.maintenance_status()` and is rebuilt again once its debt is due, until its row is deleted from
 `cubelet.index_maintenance` (by default a superuser's to do).
 `cubelet.auto_maintain = off` stops the scheduling too: then, and where no worker runs (`cubelet.doctor()`
 warns on `worker`), `REINDEX` the index yourself. Where nothing refreshes the statistics, `ANALYZE` the
 table and the worker goes on. The warning repeats at each doubling. To keep an index flat, raise its
 `small_n_threshold` (`ALTER INDEX .. SET`): the worker goes by the threshold a rebuild would build under.
 
-A rebuild that leaves a flat index flat changes nothing, and a flat index's drift says nothing about its
-answers, which are exact. So the worker rebuilds a scheduled flat index, past its `drift_threshold`, by the
-same two counts: only once inserts have grown it to twice its threshold, and not while the table's
+A rebuild that leaves a flat index flat changes nothing, and a flat index runs up no debt: it reads every
+row whatever its age. So the worker rebuilds a scheduled flat index, whatever its `debt_threshold`, by the
+same two counts: only once inserts have grown it to twice its `small_n_threshold`, and not while the table's
 statistics say the rebuild would stay flat (a table without statistics goes by the index's own count).
-Until then `cubelet.maintenance_status()` shows its drift past the threshold.
+`cubelet.maintenance_status()` shows no debt for it.
 
 A scheduled index of a format this build does not read (a development build's, or a newer release's after a
 downgrade) fails its attempt each round until it parks; the worker does not rebuild it, so `REINDEX INDEX` it
@@ -239,16 +317,18 @@ With `cubelet.maintain_concurrently = off` the worker runs a plain `REINDEX INDE
 this index for the whole rebuild, unattended, on the worker's naptime cadence. Use it only inside a
 maintenance window.
 
-**Recommended thresholds.** In the churn benchmark (1M x 768d), pgvector's own
-maintenance cost ~2400-2450s per cycle as an in-place VACUUM, or ~97-145s as a full REINDEX of its
-HNSW index. Those are pgvector's figures, not the native engine's: no native rebuild time has been
-re-measured since the parallel build landed, so time a `REINDEX` on your own table before you
-count on a number. A rebuild is a whole-index operation either way, so batching several points of
-drift into one rebuild, rather than reindexing on every small increment of churn, is the right
-default trade. A 20-30% drift threshold is the recommended default band: roughly an order of
-magnitude fewer REINDEX cycles than rebuilding on every couple of percent of churn (rough figure
-carried from those measurements, ~14x). Lower it if query latency/recall visibly degrades before
-drift reaches that band; there's no evidence in that benchmark that it does.
+**Choosing the threshold.** At 1, the default, searches and rebuilds together cost at most about twice what
+rebuilding at the best moments, known ahead, would (the rent-or-buy rule). The worker's price of a rebuild is
+CPU time, measured on an Apple M1 at 9,100 to 10,400 scanned records a row at 768 dimensions and 4,100 to 4,800
+at 128. Raise the threshold where a rebuild costs you more than its CPU (room for a second copy of the index,
+a busy window, WAL to a standby), lower it where recall matters more: an index in excess also misses a little
+recall at its default probe count, up to 0.06 in the measurements.
+
+In a simulation from the measured excesses (a million rows; growth, shifts and replacement; 1, 10 and 100
+searches per inserted row) this rule rebuilt 19 times where a fifth of new rows as the trigger rebuilt 114,
+and searches with rebuilds and tests did 7% more work than on an always-fresh index, against 42%. Its weak
+case is a table whose topics never stop changing: each rebuild is soon stale again, and at 10 searches per
+inserted row never rebuilding did less (10% against 15%). Set `'infinity'` there.
 
 **Who may schedule, and who the REINDEX runs as.** `cubelet.schedule_maintenance` requires the
 caller to own the index's table (same rule as `REINDEX` itself; superuser bypasses), and records
@@ -280,7 +360,7 @@ scheduling and the attempt). A split shows up as a repeated `must be owner of in
 
 **What this does NOT do.** No merge of shrunken lists: VACUUM's list splits (above) are the only in-place
 re-cluster, and they do not recalibrate. A scheduled REINDEX rebuilds the whole index from the live heap. No
-adaptive threshold: `drift_threshold` is whatever you set it to until you reschedule, and nothing reclusters
+self-tuning threshold: `debt_threshold` is whatever you set it to until you reschedule, and nothing reclusters
 below it but those splits.
 
 **Build-path memory.** `ambuild`/a maintenance `REINDEX` holds at most `cubelet.build_work_mem`

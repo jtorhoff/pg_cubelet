@@ -964,7 +964,7 @@ fn native_calib_queries_a_rebuild_falls_back_to_rows_with_a_warning()
         Some("public.calq_fb_view"),
     ));
     assert_sql_error(&error, "P0001", &["SECRET-TEXT-FROM-VIEW"]);
-    assert_sql_hint(&error, "Make the table readable");
+    assert_sql_hint(&error, "Fix the table by that message");
 
     // An interruption (here a deadlock) is not about the table:
     // raised as caught, without the hint, at a rebuild too.
@@ -1070,7 +1070,7 @@ fn native_calib_queries_a_rebuild_falls_back_to_rows_with_a_warning()
         Some("public.calq_fb_locked"),
     ));
     assert_sql_error(&error, "55P03", &["calq 55P03"]);
-    assert_sql_hint(&error, "Make the table readable");
+    assert_sql_hint(&error, "Fix the table by that message");
 }
 
 #[pg_test]
@@ -1293,10 +1293,9 @@ fn native_calib_queries_are_read_as_the_table_owner_and_never_as_the_session()
     run_fmt("REVOKE SELECT ON public.calq_acl_q FROM %I", &[&owner]);
     let more = tk::mixture(&calq_spec(8), 400, 0, 0xC9).vectors;
     rq_load("calq_own.t", 701, &more, None);
-    Spi::run(
-        "SELECT cubelet.schedule_maintenance('calq_own.t_idx', 0.1)",
-    )
-    .expect("schedule");
+    Spi::run("SELECT cubelet.schedule_maintenance('calq_own.t_idx')")
+        .expect("schedule");
+    owe("calq_own.t_idx");
     Spi::run("SET cubelet.auto_maintain = on")
         .expect("enable auto_maintain");
     assert_eq!(
@@ -1361,7 +1360,7 @@ fn native_calib_queries_are_read_as_the_table_owner_and_never_as_the_session()
 #[pg_test]
 fn native_calib_queries_draw_checks_the_owner_and_not_the_current_user()
  {
-    use crate::engine::calibration_queries::{Draw, draw};
+    use crate::engine::calibration_queries::{Draw, Purpose, draw};
     install_am_opclasses();
     Spi::run("CREATE ROLE calq_lonely").expect("create role");
     let data = tk::mixture(&calq_spec(8), 700, 80, 0xCA);
@@ -1381,12 +1380,12 @@ fn native_calib_queries_draw_checks_the_owner_and_not_the_current_user()
     )
     .expect("heap");
     let owner = table_owner(heap.oid());
-    let call = |raw: Option<&str>, rebuild: bool| {
-        draw(raw, heap.oid(), owner, 2, 8, 7, 200, rebuild)
+    let call = |raw: Option<&str>, purpose: Purpose| {
+        draw(raw, heap.oid(), owner, 2, 8, 7, 200, purpose)
     };
     let (fell_back, warnings) = capture_warnings(|| {
         matches!(
-            call(Some("public.calq_lonely_q"), true),
+            call(Some("public.calq_lonely_q"), Purpose::Rebuild),
             Draw::Fallback
         )
     });
@@ -1402,7 +1401,7 @@ fn native_calib_queries_draw_checks_the_owner_and_not_the_current_user()
         "{warnings:?}"
     );
     let error = error_of(std::panic::AssertUnwindSafe(|| {
-        call(Some("public.calq_lonely_q"), false);
+        call(Some("public.calq_lonely_q"), Purpose::Create);
     }));
     assert_sql_error(
         &error,
@@ -1412,7 +1411,7 @@ fn native_calib_queries_draw_checks_the_owner_and_not_the_current_user()
 
     Spi::run("GRANT SELECT ON calq_lonely_q TO calq_lonely")
         .expect("grant");
-    match call(Some("public.calq_lonely_q"), false) {
+    match call(Some("public.calq_lonely_q"), Purpose::Create) {
         Draw::Drawn(drawn) => {
             assert_eq!(
                 drawn.vectors().len(),
@@ -1423,8 +1422,8 @@ fn native_calib_queries_draw_checks_the_owner_and_not_the_current_user()
         }
         _ => panic!("expected the table's queries"),
     }
-    assert!(matches!(call(None, false), Draw::Unset));
-    assert!(matches!(call(Some("  "), false), Draw::Unset));
+    assert!(matches!(call(None, Purpose::Create), Draw::Unset));
+    assert!(matches!(call(Some("  "), Purpose::Create), Draw::Unset));
 }
 
 /// A column whose type is only called `vector` (a domain in
@@ -1597,7 +1596,7 @@ fn native_calib_queries_repeated_queries_count_once() {
 #[pg_test]
 fn native_calib_queries_vectors_arrive_intact_and_the_lock_ends_with_the_read()
  {
-    use crate::engine::calibration_queries::{Draw, draw};
+    use crate::engine::calibration_queries::{Draw, Purpose, draw};
     let dim = 1_024;
     let data = tk::mixture(&calq_spec(dim), 10, 120, 0xCD);
     rq_table("calq_wide", dim, "");
@@ -1655,7 +1654,7 @@ fn native_calib_queries_vectors_arrive_intact_and_the_lock_ends_with_the_read()
         dim as u32,
         7,
         200,
-        false,
+        Purpose::Create,
     ) {
         Draw::Drawn(drawn) => drawn,
         _ => panic!("expected the table's queries"),

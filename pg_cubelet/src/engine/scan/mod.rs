@@ -100,6 +100,7 @@ pub(crate) mod plan;
 
 pub(crate) use self::{
     directory::{cached_directory, cached_rotation},
+    ivf::nearest,
     last_scan::{last_scan_mode_name, last_scan_stats},
 };
 #[cfg(feature = "pg_test")]
@@ -164,6 +165,11 @@ impl ScanState {
 
     pub(crate) fn reset(&mut self) {
         *self = ScanState::new();
+    }
+
+    /// Whether the next call computes the scan's first batch.
+    pub(crate) fn starts(&self) -> bool {
+        self.results.is_none()
     }
 
     /// Whether the executor must recheck returned rows: a text-hash

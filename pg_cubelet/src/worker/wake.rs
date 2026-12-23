@@ -27,8 +27,63 @@ const SLOTS: usize = 32;
 struct Requests {
     /// The launcher's pid; 0 before its first start.
     launcher: AtomicI32,
-    /// The oids of the databases that want a round; 0: free.
-    wanted: [AtomicU32; SLOTS],
+    /// The databases that want a round.
+    wanted: Marks,
+    /// The databases whose log says that `track_counts` is off: kept
+    /// here, as an idle worker exits and another takes its place.
+    uncounted: Marks,
+}
+
+/// The oids of databases; 0: free.
+type Marks = [AtomicU32; SLOTS];
+
+const fn no_marks() -> Marks {
+    [const { AtomicU32::new(0) }; SLOTS]
+}
+
+/// Marks `database`: whether that is new, `None` if no slot is free.
+fn mark(
+    marks: &Marks,
+    database: pg_sys::Oid,
+) -> Option<bool> {
+    let database = database.to_u32();
+    let marked =
+        |slot: &AtomicU32| slot.load(Ordering::Acquire) == database;
+    if marks.iter().any(marked) {
+        return Some(false);
+    }
+
+    for slot in marks {
+        match slot.compare_exchange(
+            0,
+            database,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return Some(true),
+            // Another backend marked it meanwhile.
+            Err(held) if held == database => return Some(false),
+            Err(_) => {}
+        }
+    }
+
+    None
+}
+
+/// Clears `database`'s mark; whether there was one.
+fn unmark(
+    marks: &Marks,
+    database: pg_sys::Oid,
+) -> bool {
+    marks.iter().any(|slot| {
+        slot.compare_exchange(
+            database.to_u32(),
+            0,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        )
+        .is_ok()
+    })
 }
 
 // SAFETY: atomics only, no pointer: the same in every process.
@@ -38,7 +93,8 @@ impl Requests {
     const fn new() -> Self {
         Self {
             launcher: AtomicI32::new(0),
-            wanted: [const { AtomicU32::new(0) }; SLOTS],
+            wanted: no_marks(),
+            uncounted: no_marks(),
         }
     }
 
@@ -48,29 +104,7 @@ impl Requests {
         &self,
         database: pg_sys::Oid,
     ) -> bool {
-        let database = database.to_u32();
-        let marked = |slot: &AtomicU32| {
-            slot.load(Ordering::Acquire) == database
-        };
-        if self.wanted.iter().any(marked) {
-            return false;
-        }
-
-        for slot in &self.wanted {
-            match slot.compare_exchange(
-                0,
-                database,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return true,
-                // Another backend marked it meanwhile.
-                Err(held) if held == database => return false,
-                Err(_) => {}
-            }
-        }
-
-        false
+        mark(&self.wanted, database) == Some(true)
     }
 
     /// The marked databases, their marks cleared. Those to `keep`
@@ -142,6 +176,34 @@ pub(crate) fn request_round() {
     }
 }
 
+/// Whether to say that this database's searches are not `counted`:
+/// they are not, and it was not said since they last were.
+pub(crate) fn newly_uncounted(counted: bool) -> bool {
+    // Without the preload no worker runs, and a process of its own
+    // remembers for itself.
+    static HERE: Marks = no_marks();
+    let marks = requests().map_or(&HERE, |r| &r.uncounted);
+
+    newly(marks, crate::pg::current_database(), counted)
+}
+
+/// [`newly_uncounted`] of `database` by `marks`. With no slot free
+/// (a dropped database keeps its own) it is said each time: better
+/// than not at all.
+fn newly(
+    marks: &Marks,
+    database: pg_sys::Oid,
+    counted: bool,
+) -> bool {
+    if counted {
+        unmark(marks, database);
+
+        return false;
+    }
+
+    mark(marks, database).unwrap_or(true)
+}
+
 /// The launcher has started: [`request_round`] wakes this process.
 pub(crate) fn launcher_started() {
     if let Some(requests) = requests() {
@@ -177,7 +239,7 @@ mod tests {
 
     use pgrx::pg_sys::Oid;
 
-    use super::{Requests, SLOTS};
+    use super::{Requests, SLOTS, newly, no_marks};
 
     fn db(oid: u32) -> Oid {
         Oid::from(oid)
@@ -214,6 +276,26 @@ mod tests {
             requests.take(|_| false),
             HashSet::from([db(5), db(6)])
         );
+    }
+
+    /// Said once a database, whichever worker asks, until its
+    /// searches count again.
+    #[test]
+    fn uncounted_searches_are_said_once() {
+        let marks = no_marks();
+        assert!(!newly(&marks, db(5), true), "counted");
+        assert!(newly(&marks, db(5), false));
+        assert!(!newly(&marks, db(5), false), "said");
+        assert!(newly(&marks, db(6), false), "another database");
+        assert!(!newly(&marks, db(5), true));
+        assert!(newly(&marks, db(5), false), "off again");
+        assert!(!newly(&marks, db(6), false), "untouched");
+
+        for database in 7..=SLOTS as u32 + 4 {
+            assert!(newly(&marks, db(database), false));
+        }
+        assert!(newly(&marks, db(99), false));
+        assert!(newly(&marks, db(99), false), "no slot: each time");
     }
 
     #[test]

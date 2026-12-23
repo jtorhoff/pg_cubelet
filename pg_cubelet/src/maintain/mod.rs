@@ -9,45 +9,51 @@
 //! `REINDEX CONCURRENTLY`, [`carry`] moves the schedule to the
 //! copy, and [`leftovers`] cleans up after a failed one.
 //!
+//! ## Locks
+//! One worker serves every owner of its database, so it waits for
+//! no one's transaction long. It asks for the locks of an index and
+//! its table without waiting, and for every other a second at most
+//! (`worker::join` sets `lock_timeout`): what another transaction
+//! has in the way is passed over ([`round::unless_held`]), said once
+//! in the log, and asked again the next round. Only a rebuild itself
+//! waits as its database is set to, and the drops of its copies a
+//! few seconds ([`concurrent`]).
+//!
 //! ## Flat indexes
 //! A flat index scores every row, and an insert cannot rebuild it
 //! (`engine::insert`). Once inserts have grown one to twice its
-//! `small_n_threshold`, a round schedules it at the default drift
-//! threshold, which its drift is past by then: the same round
-//! rebuilds it into lists, and it stays scheduled.
+//! `small_n_threshold`, a round schedules it at the default
+//! threshold and the same round rebuilds it into lists, and it
+//! stays scheduled.
 //!
 //! Only where the table's statistics say that the rebuild makes
 //! lists ([`FlatGrowth`]): the insert counter also counts rows
 //! deleted or rolled back since, so a small table can reach it,
 //! and a rebuild that leaves the index flat changes nothing. For
 //! the same reason a round rebuilds a scheduled flat index, whose
-//! drift says nothing, only from twice its threshold and not
-//! against the statistics.
+//! scans are exact and run up no debt, only from twice its
+//! threshold, and not against the statistics.
 //!
 //! ## Schedule
 //! `cubelet.index_maintenance` is keyed by the index oid. Each round
-//! the worker calls [`due_round`] and rebuilds what it returns
-//! `CONCURRENTLY` ([`concurrent`]); with
-//! `cubelet.maintain_concurrently` off it calls [`run_round`], whose
-//! plain REINDEX runs in a function, where CONCURRENTLY cannot, so
-//! it blocks writes. Then it drops the dead copies of scheduled
+//! the worker checks each schedule ([`begin_round`], [`check`]) and
+//! rebuilds the due indexes `CONCURRENTLY` ([`concurrent`]); with
+//! `cubelet.maintain_concurrently` off the check itself runs a plain
+//! REINDEX, in a function, where CONCURRENTLY cannot run, so it
+//! blocks writes. Then it drops the dead copies of scheduled
 //! indexes a failed or cut-short `REINDEX CONCURRENTLY` left
 //! ([`drop_dead_copies`]).
 //!
-//! ## Drift
-//! [`index_drift`] works on any pg_cubelet index:
-//! `inserted_since_build / (total_vectors + inserted_since_build)`,
-//! the counter read fresh (`metapage::read_inserted_count_fresh`:
-//! inserts never invalidate the cached metapage).
-//!
-//! The counter can overcount (an aborted insert's bump survives, see
-//! `engine::insert`). That errs towards maintaining sooner, and the
-//! REINDEX it triggers resets it, so no separate recount is kept.
+//! ## Trigger
+//! A clustered index is due once its searches have read as much in
+//! excess of a fresh index's as a rebuild costs ([`debt`]).
+//! [`index_drift`] is reported, not a trigger: writes alone cost
+//! nothing.
 //!
 //! ## Failure handling
 //! Each attempt runs in `cubelet._maintenance_attempt`, whose
 //! plpgsql `EXCEPTION` block is a subtransaction: a Rust-level
-//! `PgTryBuilder` catch would leave the round's transaction unusable
+//! `PgTryBuilder` catch would leave the check's transaction unusable
 //! for its own bookkeeping (see `error_of` in `tests/support.rs`).
 //! A concurrent rebuild runs in transactions of its own, so its
 //! failure is recorded in the next one.
@@ -60,6 +66,7 @@
 mod api;
 mod carry;
 mod concurrent;
+mod debt;
 mod inspect;
 mod leftovers;
 mod outgrown;
@@ -70,11 +77,18 @@ pub(crate) use self::{
     api::{maintenance_status, schedule_maintenance},
     carry::{note_concurrent_copy, take_concurrent_copies},
     concurrent::{drop_dead_copies, rebuild_all},
-    inspect::{index_calibration, index_drift, index_format},
-    round::{due_round, run_round},
+    debt::settle_debt,
+    inspect::{
+        index_calibration, index_drift, index_format, index_overread,
+    },
+    round::{Checked, begin_round, check, unless_held},
 };
 #[cfg(feature = "pg_test")]
-pub(crate) use self::table::schedule_by_worker;
+pub(crate) use self::{
+    debt::{TEST_SEARCHES, TEST_TESTS_PER_ROUND},
+    round::{due_round, run_round},
+    table::{record_failure, schedule_by_worker},
+};
 
 use pgrx::{PgRelation, prelude::*};
 
@@ -159,8 +173,25 @@ impl FlatGrowth {
     }
 }
 
+#[cfg(feature = "pg_test")]
+thread_local! {
+    /// TEST-ONLY: whether the next [`flat_growth`] fails, for a
+    /// reason that passes.
+    pub(crate) static TEST_FAIL_ONCE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
 /// `None` unless `index` is a flat index this build reads.
 pub(crate) fn flat_growth(index: Index) -> Option<FlatGrowth> {
+    #[cfg(feature = "pg_test")]
+    if TEST_FAIL_ONCE.take() {
+        errors::SqlError::new(
+            PgSqlErrorCode::ERRCODE_IO_ERROR,
+            "a read that fails once",
+        )
+        .raise()
+    }
+
     metapage::peek_flat_rows(index).map(|rows| growth_of(index, rows))
 }
 

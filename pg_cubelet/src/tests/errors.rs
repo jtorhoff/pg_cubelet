@@ -114,13 +114,15 @@ fn maintain_errors_carry_sqlstate_and_hint() {
     );
     assert_sql_hint(&error, "USING cubelet");
 
-    let error = sql_error(
-        "SELECT \
-         cubelet.schedule_maintenance('err_maint_idx'::REGCLASS, \
-         drift_threshold => 2)",
-    );
-    assert_sql_error(&error, "22023", &["drift_threshold"]);
-    assert_sql_hint(&error, "between 0");
+    for sql in [
+        "SELECT cubelet.schedule_maintenance('err_maint_idx', 0)",
+        "SELECT cubelet.schedule_maintenance('err_maint_idx', -1)",
+        "SELECT cubelet.schedule_maintenance('err_maint_idx', 'NaN')",
+    ] {
+        let error = sql_error(sql);
+        assert_sql_error(&error, "22023", &["debt_threshold"]);
+        assert_sql_hint(&error, "err_maint_idx', 1)");
+    }
 }
 
 /// A `vector` datum whose dimension its length does not hold is

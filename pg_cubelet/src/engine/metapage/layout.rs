@@ -49,7 +49,8 @@ pub(super) struct MetaPageRaw {
     /// (unfiltered, or an unlogged index's reset image).
     pub(super) stats_start: u32,
     /// Rows appended by `aminsert` since the build, the drift
-    /// counter. Updated in place ([`bump_inserted_on_page`](
+    /// counter, which also paces the maintenance worker's reads of
+    /// the lists. Updated in place ([`bump_inserted_on_page`](
     /// super::bump_inserted_on_page)) and read fresh
     /// ([`read_inserted_count_fresh`](super::read_inserted_count_fresh)):
     /// the cached copy goes stale at the first insert.

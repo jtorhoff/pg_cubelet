@@ -13,7 +13,7 @@
 //! [`FilterKind`]. A column's type cannot change under an index
 //! without rebuilding it.
 
-use std::marker::PhantomData;
+use std::{marker::PhantomData, ops::ControlFlow};
 #[cfg(feature = "pg_test")]
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -22,7 +22,10 @@ use pgrx::pg_sys;
 use super::buffer::{OpenIndex, corrupt};
 use super::filter::FilterKind;
 use super::metric::{Metric, exact_key, exact_key_fp16s};
-use crate::{spi::format_sql, vector::Components};
+use crate::{
+    errors::AS_ITS_OWNER, opclass::VectorType, spi::format_sql,
+    vector::Components,
+};
 
 /// The indexed table, the index's OID and the scan's snapshot, for
 /// `'scan`.
@@ -32,6 +35,163 @@ pub(crate) struct Heap<'scan> {
     index: pg_sys::Oid,
     snapshot: pg_sys::Snapshot,
     _scan: PhantomData<&'scan pg_sys::RelationData>,
+}
+
+const ACCESS_SHARE: pg_sys::LOCKMODE =
+    pg_sys::AccessShareLock as pg_sys::LOCKMODE;
+
+/// The table of a `cubelet` index, opened under `AccessShareLock` to
+/// be read by the active snapshot; closed, the lock released, on
+/// drop.
+pub(crate) struct OpenTable {
+    rel: pg_sys::Relation,
+    index: pg_sys::Oid,
+}
+
+impl OpenTable {
+    /// Opens the table of index `index`, or `None`: while another's
+    /// lock on it would make this wait, or if either is gone. DDL
+    /// locks the table before the index.
+    pub(crate) fn of_index_if_free(
+        index: pg_sys::Oid
+    ) -> Option<Self> {
+        let table = crate::pg::find_index_table(index)?;
+        if !crate::pg::try_lock_relation(table, ACCESS_SHARE) {
+            return None;
+        }
+        // SAFETY: `try_table_open` takes any OID; the lock is taken,
+        // and `drop` releases it.
+        let rel = unsafe {
+            pg_sys::try_table_open(
+                table,
+                pg_sys::NoLock as pg_sys::LOCKMODE,
+            )
+        };
+
+        (!rel.is_null()).then_some(OpenTable { rel, index })
+    }
+
+    pub(crate) fn owner(&self) -> pg_sys::Oid {
+        // SAFETY: an open relation's `rd_rel`.
+        unsafe { (*(*self.rel).rd_rel).relowner }
+    }
+
+    pub(crate) fn heap(&self) -> Heap<'_> {
+        // SAFETY: the index's table, open and locked while `self` is
+        // borrowed; the active snapshot is the statement's, which
+        // outlives the borrow.
+        unsafe {
+            Heap::from_raw(
+                self.rel,
+                self.index,
+                pg_sys::GetActiveSnapshot(),
+            )
+        }
+    }
+}
+
+impl Drop for OpenTable {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            // The abort closes it.
+            return;
+        }
+
+        // SAFETY: opened by `of_index_if_free`.
+        unsafe { pg_sys::table_close(self.rel, ACCESS_SHARE) }
+    }
+}
+
+/// Hands `each` the vectors in column `attnum` of the rows of `table`
+/// the active snapshot sees, NULLs left out, until it breaks. A plain
+/// scan: no planner and no function but pgvector's own type `ty`, a
+/// `vector` or `halfvec`. False, and nothing read, unless `table` is
+/// a table or materialized view and its column is of `ty` or a domain
+/// over it: checked here, under a lock of the scan's own, as the
+/// bytes are parsed by it. Panics without an active snapshot.
+pub(crate) fn scan_vectors(
+    table: pg_sys::Oid,
+    attnum: i16,
+    ty: pg_sys::Oid,
+    mut each: impl FnMut(
+        Result<Components<'_>, crate::vector::Malformed>,
+    ) -> ControlFlow<()>,
+) -> bool {
+    let Some(vector_type) = VectorType::of_column(ty) else {
+        return false;
+    };
+    // `of_column` goes by the name: what is parsed is a varlena.
+    // SAFETY: a syscache lookup by OID.
+    if unsafe { pg_sys::get_typlen(ty) } != -1 {
+        return false;
+    }
+    let half = vector_type == VectorType::Halfvec;
+    // SAFETY: reads backend state.
+    assert!(unsafe { pg_sys::ActiveSnapshotSet() }); // internal
+    // SAFETY: `try_table_open` takes any OID.
+    let rel = unsafe { pg_sys::try_table_open(table, ACCESS_SHARE) };
+    if rel.is_null() {
+        return false;
+    }
+    // SAFETY: an open relation's `rd_rel`.
+    let kind =
+        unsafe { crate::pg::char_byte((*(*rel).rd_rel).relkind) };
+    let column = crate::pg::column_type(table, attnum);
+    // A dropped column has no type.
+    let scannable = matches!(kind, b'r' | b'm')
+        && column != pg_sys::InvalidOid
+        && crate::pg::base_type(column) == ty;
+    if scannable {
+        // SAFETY: a relation with a table's storage, open and locked,
+        // and its column's type, checked above under that lock; the
+        // scan and the slot are ended below, or by the abort after an
+        // ERROR.
+        unsafe {
+            let scan = pg_sys::table_beginscan(
+                rel,
+                pg_sys::GetActiveSnapshot(),
+                0,
+                std::ptr::null_mut(),
+                pg_sys::ScanOptions::SO_NONE,
+            );
+            let slot =
+                pg_sys::table_slot_create(rel, std::ptr::null_mut());
+            while pg_sys::table_scan_getnextslot(
+                scan,
+                pg_sys::ScanDirection::ForwardScanDirection,
+                slot,
+            ) {
+                pgrx::check_for_interrupts();
+                let mut null = true;
+                let datum = pg_sys::slot_getattr(
+                    slot,
+                    attnum as i32,
+                    &mut null,
+                );
+                if null {
+                    continue;
+                }
+                // `Err` before `each` has run, so it runs once.
+                let flow = match crate::vector::with_components(
+                    datum,
+                    half,
+                    |v| each(Ok(v)),
+                ) {
+                    Ok(flow) => flow,
+                    Err(malformed) => each(Err(malformed)),
+                };
+                if flow.is_break() {
+                    break;
+                }
+            }
+            pg_sys::ExecDropSingleTupleTableSlot(slot);
+            pg_sys::table_endscan(scan);
+        }
+    }
+    // SAFETY: opened above.
+    unsafe { pg_sys::table_close(rel, ACCESS_SHARE) };
+
+    scannable
 }
 
 impl<'scan> Heap<'scan> {
@@ -305,6 +465,26 @@ impl Fetch<'_> {
         Some(key)
     }
 
+    /// The vector (`attnum`) of the row at `tid`, its version visible
+    /// to the snapshot: `None` as [`exact_key`](Self::exact_key).
+    pub(crate) fn visible(
+        &mut self,
+        tid: pg_sys::ItemPointerData,
+        attnum: i16,
+        dim: usize,
+    ) -> Option<Vec<f32>> {
+        let mut found = self.heap.checked(tid);
+        let snapshot = self.heap.snapshot;
+        if !self.version(&mut found, snapshot, &mut false) {
+            return None;
+        }
+
+        match self.split_vector(found, attnum, dim) {
+            SplitRead::Vector(vector) => Some(vector),
+            SplitRead::Gone => None,
+        }
+    }
+
     /// The vector (`attnum`) a split (`engine::split`) encodes anew
     /// for the record of `tid`: of the version live now, else (an
     /// insert in progress, a row deleted since a snapshot still open)
@@ -358,18 +538,18 @@ impl Fetch<'_> {
     }
 
     /// Puts the next version of the HOT chain at `tid`, a
-    /// [`Heap::checked`] one, that `snapshot`, a static one, sees in
-    /// the slot, `tid` its place.
+    /// [`Heap::checked`] one, that `snapshot` sees in the slot, `tid`
+    /// its place.
     /// `again` is false for the first and Postgres's to keep between
-    /// calls. (An MVCC snapshot would start over each time.)
+    /// calls. (An MVCC snapshot starts over each time: call once.)
     fn version(
         &mut self,
         tid: &mut pg_sys::ItemPointerData,
         snapshot: pg_sys::Snapshot,
         again: &mut bool,
     ) -> bool {
-        // SAFETY: a live fetch and slot (`Heap::fetch`), a static
-        // snapshot and a TID of a valid block (above).
+        // SAFETY: a live fetch and slot (`Heap::fetch`), the heap's
+        // or a static snapshot and a TID of a valid block (above).
         unsafe {
             pg_sys::table_index_fetch_tuple(
                 self.fetch,
@@ -447,11 +627,13 @@ impl Fetch<'_> {
         crate::errors::bad_data(message(&format!(
             "heap tuple ({block},{offset}) of {table}"
         )))
-        .hint(format_sql(
+        .hint(format!(
             "inspect the row (its ctid as of this statement; an \
-             update since moves it): SELECT * FROM %s WHERE ctid = \
-             %L",
-            &[&table, &format!("({block},{offset})")],
+             update since moves it). {AS_ITS_OWNER} {}",
+            format_sql(
+                "SELECT * FROM %s WHERE ctid = %L;",
+                &[&table, &format!("({block},{offset})")],
+            )
         ))
         .raise()
     }
@@ -711,10 +893,12 @@ fn bad_vector_at(
     crate::errors::bad_data(message(&format!(
         "heap tuple {tid} of {table}"
     )))
-    .hint(format_sql(
-        "inspect the row, then fix or delete it: SELECT * FROM %s \
-         WHERE ctid = %L",
-        &[&table, &tid],
+    .hint(format!(
+        "inspect the row, then fix or delete it. {AS_ITS_OWNER} {}",
+        format_sql(
+            "SELECT * FROM %s WHERE ctid = %L;",
+            &[&table, &tid],
+        )
     ))
     .raise()
 }

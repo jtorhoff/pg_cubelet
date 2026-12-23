@@ -19,6 +19,29 @@ pub(crate) fn current_database() -> pg_sys::Oid {
     unsafe { pg_sys::MyDatabaseId }
 }
 
+/// This database's name.
+pub(crate) fn database_name() -> String {
+    // SAFETY: a catalog lookup by OID returning a palloc'd copy or
+    // null.
+    unsafe {
+        take_cstring(pg_sys::get_database_name(current_database()))
+    }
+    .unwrap_or_default()
+}
+
+/// The WAL timeline this server writes, another one after a
+/// failover; 0 on a standby, which writes none.
+pub(crate) fn timeline() -> i64 {
+    // SAFETY: read shared state; past recovery, as Postgres asserts.
+    unsafe {
+        if pg_sys::RecoveryInProgress() {
+            0
+        } else {
+            i64::from(pg_sys::GetWALInsertionTimeLine())
+        }
+    }
+}
+
 /// This process's pid (`MyProcPid`).
 pub(crate) fn my_pid() -> i32 {
     // SAFETY: reads a backend global.
@@ -79,6 +102,16 @@ pub(crate) fn index_table(index: pg_sys::Oid) -> pg_sys::Oid {
     unsafe { pg_sys::IndexGetRelation(index, false) }
 }
 
+/// [`index_table`], `None` if the index is gone.
+pub(crate) fn find_index_table(
+    index: pg_sys::Oid
+) -> Option<pg_sys::Oid> {
+    // SAFETY: a syscache lookup by OID.
+    let table = unsafe { pg_sys::IndexGetRelation(index, true) };
+
+    (table != pg_sys::InvalidOid).then_some(table)
+}
+
 /// Whether `reindex_index` is rebuilding `index` (REINDEX, VACUUM
 /// FULL, CLUSTER, TRUNCATE).
 pub(crate) fn reindex_is_processing(index: pg_sys::Oid) -> bool {
@@ -112,6 +145,78 @@ pub(crate) fn reports_create_index_concurrently() -> bool {
             && (*entry).st_progress_param[COMMAND as usize]
                 == i64::from(CIC)
     }
+}
+
+/// Counts a search of the open relation `index`
+/// (`pg_stat_all_indexes.idx_scan`): what `pgstat_count_index_scan`,
+/// a macro, does.
+///
+/// # Safety
+/// `index` is an open index.
+pub(crate) unsafe fn count_index_scan(index: pg_sys::Relation) {
+    // SAFETY: the caller's open index; `pgstat_info` is null or this
+    // backend's own pending counts.
+    unsafe {
+        if (*index).pgstat_info.is_null() {
+            if !(*index).pgstat_enabled {
+                return;
+            }
+            pg_sys::pgstat_assoc_relation(index);
+        }
+        (*(*index).pgstat_info).counts.numscans += 1;
+    }
+}
+
+/// Runs `body` as `owner` under the restrictions a build puts on
+/// what it calls (`index_build`): the worker is a superuser, and
+/// `body` may run a view's functions.
+pub(crate) fn as_table_owner<T>(
+    owner: pg_sys::Oid,
+    body: impl FnOnce() -> T,
+) -> T {
+    let (mut user, mut context) = (pg_sys::InvalidOid, 0);
+    // SAFETY: backend state, set back below; an error in `body` has
+    // the (sub)transaction's abort set it back.
+    let nest = unsafe {
+        pg_sys::GetUserIdAndSecContext(&mut user, &mut context);
+        pg_sys::SetUserIdAndSecContext(
+            owner,
+            context | pg_sys::SECURITY_RESTRICTED_OPERATION as i32,
+        );
+        let nest = pg_sys::NewGUCNestLevel();
+        pg_sys::RestrictSearchPath();
+
+        nest
+    };
+    let out = body();
+    // SAFETY: as above.
+    unsafe {
+        pg_sys::AtEOXact_GUC(false, nest);
+        pg_sys::SetUserIdAndSecContext(user, context);
+    }
+
+    out
+}
+
+/// Whether this backend sees searches counted (`track_counts`).
+pub(crate) fn counts_searches() -> bool {
+    // SAFETY: reads a GUC's variable.
+    unsafe { pg_sys::pgstat_track_counts }
+}
+
+/// Runs `body` under a snapshot taken now: what it reads of a
+/// relation locked just before is no older than the lock. After an
+/// ERROR the (sub)transaction's abort drops the snapshot.
+pub(crate) fn with_latest_snapshot<T>(body: impl FnOnce() -> T) -> T {
+    // SAFETY: pushed and popped in pairs.
+    unsafe {
+        pg_sys::PushActiveSnapshot(pg_sys::GetLatestSnapshot())
+    };
+    let out = body();
+    // SAFETY: as above.
+    unsafe { pg_sys::PopActiveSnapshot() };
+
+    out
 }
 
 /// This backend's command progress report (`pg_stat_progress_*`), to

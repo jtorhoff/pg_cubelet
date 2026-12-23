@@ -1,5 +1,5 @@
 //! What a failed or cut-short `REINDEX CONCURRENTLY` leaves: a
-//! schedule on the swapped-out original ([`rekey_swapped_out`]),
+//! schedule on the swapped-out original ([`swapped_out`]),
 //! its rebuild's copies ([`leftovers`]) and any other dead copy of
 //! a scheduled index ([`dead_copies`]).
 
@@ -9,17 +9,16 @@ use pgrx::{prelude::*, spi::Spi};
 
 use super::round::Due;
 
-/// Moves each schedule left on an invalid `<index>_ccold` to the
-/// index that took its name: a `REINDEX CONCURRENTLY` that failed
-/// after its swap keeps the schedule on the swapped-out original,
-/// and dropping that would purge it. Only to the one valid,
-/// unscheduled index of the same table and definition that has the
-/// original name (a prefix of it, the name clipped, when long); with
-/// none or several, it stays.
-pub(super) fn rekey_swapped_out() {
-    Spi::connect_mut(|client| {
-        let moved = client
-            .update(
+/// Each schedule left on an invalid `<index>_ccold`, with the index
+/// that took its name: a `REINDEX CONCURRENTLY` that failed after its
+/// swap keeps the schedule on the swapped-out original, and dropping
+/// that would purge it. Only the one valid, unscheduled index of the
+/// same table and definition that has the original name (a prefix of
+/// it, the name clipped, when long); with none or several, it stays.
+pub(super) fn swapped_out() -> Vec<(pg_sys::Oid, pg_sys::Oid)> {
+    Spi::connect(|client| {
+        client
+            .select(
                 r#"
                     WITH old AS (
                         SELECT
@@ -91,41 +90,65 @@ pub(super) fn rekey_swapped_out() {
                         HAVING
                             COUNT(*) = 1
                     )
-                    UPDATE cubelet.index_maintenance AS m
-                    SET
-                        index_relid = p.new_relid::REGCLASS
+
+                    SELECT
+                        p.old_relid,
+                        p.new_relid
                     FROM pair AS p
                     WHERE
-                        m.index_relid::OID = p.old_relid
-                        AND NOT EXISTS (
+                        NOT EXISTS (
                                 SELECT 1
                                 FROM pair AS q
                                 WHERE
                                     q.new_relid = p.new_relid
                                     AND q.old_relid <> p.old_relid
                             )
-                    RETURNING p.old_relid::REGCLASS::TEXT,
-                        p.new_relid::REGCLASS::TEXT
                 "#,
                 None,
                 &[],
             )
-            .expect("pg_cubelet: swapped-out schedule move failed");
-        for row in moved {
-            let name = |i| {
-                row.get::<String>(i)
-                    .expect("pg_cubelet: moved schedule name")
-                    .expect("pg_cubelet: moved schedule name is NULL")
-            };
-            log!(
-                "pg_cubelet: maintenance schedule moved from {} to \
-                 {}, which replaced it in a failed REINDEX \
-                 CONCURRENTLY",
-                name(1),
-                name(2)
-            );
-        }
-    });
+            .expect("pg_cubelet: swapped-out schedule lookup failed")
+            .map(|row| {
+                (
+                    crate::spi::col(&row, "old_relid"),
+                    crate::spi::col(&row, "new_relid"),
+                )
+            })
+            .collect()
+    })
+}
+
+/// Moves the schedule of `old` to `new`, which replaced it in a
+/// `REINDEX CONCURRENTLY` ([`swapped_out`], `table::move_to_copy`).
+pub(super) fn move_schedule(
+    old: pg_sys::Oid,
+    new: pg_sys::Oid,
+) {
+    Spi::run_with_args(
+        r#"
+            UPDATE cubelet.index_maintenance
+            SET
+                index_relid = $2::OID::REGCLASS
+            WHERE
+                index_relid::OID = $1
+        "#,
+        &[old.into(), new.into()],
+    )
+    .expect("pg_cubelet: swapped-out schedule move failed");
+    let name = |index| {
+        crate::pg::relation_name(index).map_or_else(
+            || format!("oid {index}"),
+            |(schema, name)| {
+                crate::errors::qualified(Some(&schema), &name)
+            },
+        )
+    };
+    log!(
+        "pg_cubelet: maintenance schedule moved from {} to {}, which \
+         replaced it in a REINDEX CONCURRENTLY",
+        name(old),
+        name(new)
+    );
 }
 
 /// `DROP INDEX CONCURRENTLY` for each copy a failed rebuild of
@@ -137,7 +160,7 @@ pub(super) fn leftovers(due: &Due) -> Vec<String> {
         client
             .select(
                 r#"
-                    SELECT
+                    SELECT DISTINCT
                         pg_catalog.format(
                             'DROP INDEX CONCURRENTLY %I.%I',
                             ln.nspname,
@@ -166,7 +189,11 @@ pub(super) fn leftovers(due: &Due) -> Vec<String> {
                             ) AS base
                     ) AS b
                     WHERE
-                        n.indexrelid = pg_catalog.to_regclass($1)
+                        -- The index and its copy by oid too: a
+                        -- rename since leaves neither the name.
+                        n.indexrelid IN (
+                            pg_catalog.to_regclass($1)::OID, $5, $6
+                        )
                         AND n.indrelid = $2
                         AND NOT l.indisvalid
                         AND l.indexrelid <> ALL ($3)
@@ -194,6 +221,8 @@ pub(super) fn leftovers(due: &Due) -> Vec<String> {
                     due.table_relid.into(),
                     due.invalid_before.clone().into(),
                     due.name.as_str().into(),
+                    due.index_relid.into(),
+                    super::carry::kept_copy(due.index_relid).into(),
                 ],
             )
             .expect("pg_cubelet: rebuild leftover lookup failed")

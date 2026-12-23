@@ -960,6 +960,9 @@ struct Schedules {
     /// `None`: the role cannot read the table.
     count: Option<i64>,
     parked: Vec<String>,
+    /// Whether `track_counts` is off, here or by the setting of a
+    /// database or role: searches run up no debt.
+    uncounted: bool,
 }
 
 impl Schedules {
@@ -1010,7 +1013,55 @@ impl Schedules {
                 .unwrap_or_default()
         });
 
-        Schedules { count, parked }
+        // A setting is stored as it was typed: `off`, `0`, `no`.
+        let uncounted = Spi::get_one::<bool>(
+            r#"
+                SELECT
+                    NOT pg_catalog.current_setting('track_counts')
+                    ::BOOLEAN
+                    OR EXISTS (
+                        SELECT 1
+                        FROM
+                            pg_catalog.pg_db_role_setting AS s
+                        CROSS JOIN
+                            LATERAL pg_catalog.unnest(
+                                s.setconfig
+                            ) AS c(setting)
+                        WHERE
+                            s.setdatabase IN (
+                                0::OID,
+                                (
+                                    SELECT d.oid
+                                    FROM pg_catalog.pg_database AS d
+                                    WHERE
+                                        d.datname
+                                        = CURRENT_CATALOG
+                                )
+                            )
+                            AND CASE
+                                WHEN pg_catalog.starts_with(
+                                    c.setting,
+                                    'track_counts='
+                                )
+                                    THEN NOT pg_catalog.split_part(
+                                        c.setting,
+                                        '=',
+                                        2
+                                    )::BOOLEAN
+                                ELSE FALSE
+                            END
+                    )
+            "#,
+        )
+        .ok()
+        .flatten()
+        .unwrap_or(false);
+
+        Schedules {
+            count,
+            parked,
+            uncounted,
+        }
     }
 }
 
@@ -1036,6 +1087,19 @@ fn maintenance_check(
             "cubelet.maintenance_status() shows last_error; fix the \
              cause, then run cubelet.schedule_maintenance(idx) \
              again to clear the park",
+        );
+    }
+    if schedules.uncounted && count > 0 {
+        return warn(
+            "maintenance",
+            format!(
+                "{count} index(es) scheduled, but track_counts is \
+                 off, for all or for some role: searches it leaves \
+                 uncounted prompt no rebuild"
+            ),
+            "ALTER SYSTEM SET track_counts = on, then SELECT \
+             pg_reload_conf(); where pg_db_role_setting has it off, \
+             ALTER ROLE or ALTER DATABASE ... RESET track_counts",
         );
     }
     let auto = if auto_maintain {
@@ -1788,6 +1852,7 @@ mod tests {
         let parked = Schedules {
             count: Some(2),
             parked: vec!["public.idx".into()],
+            uncounted: false,
         };
         let row = maintenance_check(&parked, true);
         assert_eq!(status_of(&row), "fail");
@@ -1801,12 +1866,25 @@ mod tests {
         );
         let healthy = Schedules {
             count: Some(0),
-            parked: vec![],
+            ..Schedules::default()
         };
         assert!(
             maintenance_check(&healthy, false)
                 .2
                 .contains("auto_maintain is off")
         );
+    }
+
+    #[test]
+    fn uncounted_searches_warn_once_an_index_is_scheduled() {
+        for (count, status) in [(0, "ok"), (1, "warn")] {
+            let schedules = Schedules {
+                count: Some(count),
+                uncounted: true,
+                ..Schedules::default()
+            };
+            let row = maintenance_check(&schedules, true);
+            assert_eq!(status_of(&row), status, "{row:?}");
+        }
     }
 }

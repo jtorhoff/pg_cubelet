@@ -258,7 +258,7 @@ pub(crate) struct MetaPage {
     /// [`Fallback::None`].
     pub(crate) calib_fallback: Fallback,
     pub(crate) target_recall: f32,
-    /// Rows at build time: the drift base, reported by the flat
+    /// Rows at build time: the drift base, and reported by the flat
     /// VACUUM.
     pub(crate) total_vectors: u32,
     pub(crate) seed: u64,

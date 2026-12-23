@@ -41,6 +41,12 @@ extension_sql!(
         'SELECT * FROM '
         'cubelet.index_drift(''items_embedding_cubelet_idx'')';
 
+        COMMENT ON FUNCTION cubelet.index_overread (regclass) IS
+            'How much more a scan of a native index reads than '
+        'after a rebuild, tested on a small sample; a fresh '
+        'index reads about -0.1. Example: SELECT * FROM '
+        'cubelet.index_overread(''items_embedding_cubelet_idx'')';
+
         COMMENT ON FUNCTION cubelet.index_format (regclass) IS
             'The on-disk format version of a cubelet index and '
         'whether this build reads it. Example: SELECT * FROM '
@@ -56,17 +62,19 @@ extension_sql!(
         COMMENT ON FUNCTION cubelet.schedule_maintenance (regclass,
             double precision) IS
             'Registers a native index for automatic REINDEX by the '
-        'worker once its drift reaches drift_threshold (needs '
-        'cubelet.auto_maintain = on; a flat index only once it '
-        'has grown to twice its small_n_threshold). Example: '
-        'SELECT cubelet.schedule_maintenance(''items_embedding_'
-        'cubelet_idx'')';
+        'worker once its searches have read debt_threshold '
+        'rebuilds'' worth of records more than a fresh index''s '
+        '(needs cubelet.auto_maintain = on; a flat index only '
+        'once it has grown to twice its small_n_threshold). '
+        'Example: SELECT cubelet.schedule_maintenance('
+        '''items_embedding_cubelet_idx'')';
 
         COMMENT ON FUNCTION cubelet.maintenance_status () IS
             'One row per index scheduled for maintenance (with '
         'cubelet.schedule_maintenance, or by the worker for a '
         'flat index that outgrew its small_n_threshold), with '
-        'its current drift and last error. Example: SELECT * '
+        'its drift, search debt and overread, and last error. '
+        'Example: SELECT * '
         'FROM cubelet.maintenance_status()';
 
         COMMENT ON FUNCTION cubelet.last_scan_mode () IS
@@ -85,7 +93,7 @@ extension_sql!(
             'The native indexes scheduled for maintenance (with '
         'cubelet.schedule_maintenance, or by the worker for a '
         'flat index that outgrew its small_n_threshold) and '
-        'their drift threshold. Read it through '
+        'their debt thresholds. Read it through '
         'cubelet.maintenance_status().';
     "#,
     name = "pg_cubelet_comments",

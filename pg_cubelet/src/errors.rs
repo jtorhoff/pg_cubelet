@@ -78,6 +78,11 @@ shorthand! {
     corrupt_index => ERRCODE_INDEX_CORRUPTED,
 }
 
+/// Before a hint's SQL that reads a user's table: its owner may have
+/// put a view in its place, whose functions run as the reader.
+pub(crate) const AS_ITS_OWNER: &str =
+    "Connect as the table's owner, not as a superuser, and run:";
+
 /// `REINDEX INDEX` of `name`, qualified unless the schema is gone.
 pub(crate) fn reindex_command(
     schema: Option<&str>,

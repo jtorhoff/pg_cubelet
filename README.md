@@ -14,9 +14,9 @@ them in Postgres, with no account or network access.
 - **pgvector compatible**: index existing `vector` and `halfvec` columns as they are, with pgvector's
   `vector_cosine_ops`, `vector_l2_ops` and `vector_ip_ops` operator classes (`halfvec_..._ops` for
   `halfvec`) and its distance operators.
-- **Maintenance built in**: `cubelet.index_drift()` measures how far inserts have moved the index
-  from its build, and an optional background worker rebuilds scheduled indexes past a threshold, and a
-  flat index that outgrew its own.
+- **Maintenance built in**: `cubelet.index_overread()` tests how much more a search reads than it would
+  after a rebuild, and an optional background worker rebuilds a scheduled index once its searches have
+  wasted a rebuild's worth of work, and a flat index that outgrew its threshold.
 
 ## Quickstart
 

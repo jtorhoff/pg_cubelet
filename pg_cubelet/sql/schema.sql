@@ -27,6 +27,14 @@ COMMENT ON FUNCTION cubelet.index_drift(
     'count and a fraction of the total. Example: SELECT * FROM '
     'cubelet.index_drift(''items_embedding_cubelet_idx'')';
 
+COMMENT ON FUNCTION cubelet.index_overread(
+    regclass
+) IS
+    'How much more a scan of a native index reads than after a '
+    'rebuild, tested on a small sample; a fresh index reads about '
+    '-0.1. Example: SELECT * FROM '
+    'cubelet.index_overread(''items_embedding_cubelet_idx'')';
+
 COMMENT ON FUNCTION cubelet.index_format(
     regclass
 ) IS
@@ -45,16 +53,18 @@ COMMENT ON FUNCTION cubelet.schedule_maintenance(
     regclass, double precision
 ) IS
     'Registers a native index for automatic REINDEX by the worker '
-    'once its drift reaches drift_threshold (needs '
-    'cubelet.auto_maintain = on; a flat index only once it has grown '
-    'to twice its small_n_threshold). Example: SELECT '
+    'once its searches have read debt_threshold rebuilds'' worth of '
+    'records more than a fresh index''s (needs cubelet.auto_maintain '
+    '= on; a flat index only once it has grown to twice its '
+    'small_n_threshold). Example: SELECT '
     'cubelet.schedule_maintenance(''items_embedding_cubelet_idx'')';
 
 COMMENT ON FUNCTION cubelet.maintenance_status() IS
     'One row per index scheduled for maintenance (with '
     'cubelet.schedule_maintenance, or by the worker for a flat index '
-    'that outgrew its small_n_threshold), with its current drift and '
-    'last error. Example: SELECT * FROM cubelet.maintenance_status()';
+    'that outgrew its small_n_threshold), with its drift, search '
+    'debt and overread, and last error. Example: SELECT * FROM '
+    'cubelet.maintenance_status()';
 
 COMMENT ON FUNCTION cubelet.last_scan_mode() IS
     'Which scan path the last pg_cubelet index scan of this session '
@@ -69,7 +79,7 @@ COMMENT ON FUNCTION cubelet.last_scan_stats() IS
 COMMENT ON TABLE cubelet.index_maintenance IS
     'The native indexes scheduled for maintenance (with '
     'cubelet.schedule_maintenance, or by the worker for a flat index '
-    'that outgrew its small_n_threshold) and their drift threshold. '
+    'that outgrew its small_n_threshold) and their debt thresholds. '
     'Read it through cubelet.maintenance_status().';
 
 -- pg_cubelet::am::am_handler
@@ -97,6 +107,16 @@ RETURNS TABLE (
 RETURNS NULL ON NULL INPUT
 LANGUAGE c /* Rust */
 AS $$MODULE_PATHNAME$$, $$_debug_list_pages_wrapper$$;
+
+-- pg_cubelet::cubelet::_settle_debt
+CREATE FUNCTION cubelet._settle_debt(
+    index oid,   /* pg_sys :: Oid */
+    rebuild bool /* bool */
+)
+RETURNS bool /* Option < bool > */
+RETURNS NULL ON NULL INPUT
+LANGUAGE c /* Rust */
+AS $$MODULE_PATHNAME$$, $$_settle_debt_wrapper$$;
 
 -- pg_cubelet::cubelet::_take_concurrent_copies
 CREATE FUNCTION cubelet._take_concurrent_copies()
@@ -179,6 +199,22 @@ RETURNS NULL ON NULL INPUT STABLE
 LANGUAGE c /* Rust */
 AS $$MODULE_PATHNAME$$, $$index_format_wrapper$$;
 
+-- pg_cubelet::cubelet::index_overread
+CREATE FUNCTION cubelet.index_overread(
+    idx regclass                   /* PgRelation */
+)
+RETURNS TABLE (
+    records bigint,                /* Option < i64 > */
+    queries int,                   /* Option < i32 > */
+    queries_source text,           /* Option < String > */
+    codes double precision,        /* Option < f64 > */
+    shadow_codes double precision, /* Option < f64 > */
+    overread double precision      /* Option < f64 > */
+)
+RETURNS NULL ON NULL INPUT
+LANGUAGE c /* Rust */
+AS $$MODULE_PATHNAME$$, $$index_overread_wrapper$$;
+
 -- pg_cubelet::cubelet::last_scan_mode
 CREATE FUNCTION cubelet.last_scan_mode()
 RETURNS text /* String */
@@ -206,10 +242,12 @@ AS $$MODULE_PATHNAME$$, $$last_scan_stats_wrapper$$;
 CREATE FUNCTION cubelet.maintenance_status()
 RETURNS TABLE (
     index_name text,                            /* String */
-    drift_threshold double precision,           /* f64 */
+    debt_threshold double precision,            /* f64 */
     inserted_since_build bigint,                /* Option < i64 > */
     total bigint,                               /* Option < i64 > */
     drift_fraction double precision,            /* Option < f64 > */
+    debt double precision,                      /* Option < f64 > */
+    overread double precision,                  /* Option < f64 > */
     queue_parked bool,                          /* bool */
     last_error text,                            /* Option < String > */
     last_maintained_at timestamp with time zone /* Option < TimestampWithTimeZone > */
@@ -220,8 +258,8 @@ AS $$MODULE_PATHNAME$$, $$maintenance_status_wrapper$$;
 
 -- pg_cubelet::cubelet::schedule_maintenance
 CREATE FUNCTION cubelet.schedule_maintenance(
-    idx regclass,                          /* PgRelation */
-    drift_threshold double precision = 0.2 /* f64 */
+    idx regclass,                         /* PgRelation */
+    debt_threshold double precision = 1.0 /* f64 */
 )
 RETURNS void
 RETURNS NULL ON NULL INPUT
@@ -247,6 +285,8 @@ AS $$MODULE_PATHNAME$$, $$install_opclasses_wrapper$$;
 
 -- requires:
 --   cubelet
+-- The search debt to rebuild at, in rebuilds
+-- (`maintain::debt`).
 -- The role `cubelet.schedule_maintenance` verified as
 -- owning (or being superuser over) the index's table at
 -- scheduling time, or the worker's own for a flat index
@@ -257,10 +297,28 @@ AS $$MODULE_PATHNAME$$, $$install_opclasses_wrapper$$;
 -- rustdoc: it re-resolves the CURRENT table owner fresh,
 -- every round, rather than trusting this column not to
 -- have gone stale).
+-- The ledger of the index file (`relfilenode`) it was
+-- opened for: a rebuild starts another. Work is in
+-- rebuilds.
+-- `idx_scan` at the last round.
+-- Read in excess since the build.
+-- Read since the last shadow test.
+-- The reading that stands for no excess, and the excess
+-- averaged over the tests.
+-- Whether they ran on `calibration_queries`.
+-- Whether the last test was put off, as they could not
+-- be read.
+-- The WAL timeline `searches` was counted on: another
+-- after a failover, whose count is another server's.
+-- A `REINDEX CONCURRENTLY` of the worker's under way: the
+-- index's table and name, by which its copy is found if
+-- the schedule could not be moved at its end.
+-- `inserted_since_build` and the records in the lists at
+-- the last test, NULL before one.
 CREATE TABLE cubelet.index_maintenance (
     index_relid regclass PRIMARY KEY,
-    drift_threshold double precision NOT NULL DEFAULT 0.2
-        CHECK (drift_threshold > 0 AND drift_threshold <= 1),
+    debt_threshold double precision NOT NULL DEFAULT 1
+        CHECK (debt_threshold > 0),
     scheduled_by regrole NOT NULL,
     queue_parked boolean NOT NULL DEFAULT false,
     parked_reason text,
@@ -269,7 +327,20 @@ CREATE TABLE cubelet.index_maintenance (
     last_checked_at timestamp with time zone,
     last_maintained_at timestamp with time zone,
     last_drift_fraction double precision,
-    created_at timestamp with time zone NOT NULL DEFAULT now()
+    created_at timestamp with time zone NOT NULL DEFAULT now(),
+    ledger_file oid,
+    searches bigint NOT NULL DEFAULT 0,
+    debt double precision NOT NULL DEFAULT 0,
+    untested double precision NOT NULL DEFAULT 0,
+    zero_reading double precision,
+    overread double precision NOT NULL DEFAULT 0,
+    real_queries boolean NOT NULL DEFAULT false,
+    put_off boolean NOT NULL DEFAULT false,
+    timeline bigint NOT NULL DEFAULT 0,
+    rebuild_table oid,
+    rebuild_name name,
+    tested_inserted bigint,
+    tested_records bigint
 );
 
 REVOKE ALL ON cubelet.index_maintenance FROM public;
@@ -285,6 +356,13 @@ SELECT pg_catalog.pg_extension_config_dump(
 --   _debug_list_pages
 REVOKE execute ON FUNCTION cubelet._debug_list_pages(
     regclass
+) FROM public;
+
+-- requires:
+--   cubelet
+--   _settle_debt
+REVOKE execute ON FUNCTION cubelet._settle_debt(
+    oid, boolean
 ) FROM public;
 
 -- requires:
@@ -347,6 +425,109 @@ CREATE EVENT TRIGGER pg_cubelet_on_create_vector
     ON ddl_command_end WHEN tag IN ('CREATE EXTENSION',
         'ALTER EXTENSION')
     EXECUTE FUNCTION cubelet._on_create_vector();
+
+-- requires:
+--   cubelet
+--   pg_cubelet_index_maintenance
+--   _settle_debt
+CREATE FUNCTION cubelet._maintenance_attempt(
+    p_index_relid oid,
+    -- Whether to REINDEX an index found due, blocking writes:
+    -- only with `cubelet.maintain_concurrently` off. A
+    -- function cannot run REINDEX CONCURRENTLY: by default
+    -- the worker does, after this has found the index due.
+    p_rebuild boolean,
+    -- A flat index's verdict (`maintain`, "Flat indexes"),
+    -- NULL for one its search debt decides.
+    p_flat_due boolean,
+    -- NULL: passed over, a lock it needs is held; `error`
+    -- says which, if a wait for it ran out.
+    OUT due boolean,
+    OUT reindexed boolean,
+    OUT gone boolean,
+    OUT error text
+)
+LANGUAGE plpgsql SET search_path TO pg_catalog, pg_temp
+AS $$
+        DECLARE
+            v_schema name;
+            v_index name;
+            v_owner name;
+            v_lock_timeout text;
+            v_rebuilding boolean := FALSE;
+        BEGIN
+            due := FALSE;
+            reindexed := FALSE;
+            gone := FALSE;
+            error := NULL;
+            -- Resolves the CURRENT schema-qualified name AND the
+            -- underlying table's CURRENT owner straight from the
+            -- catalogs rather than `p_index_relid::regclass::text`
+            -- (whose rendering depends on the CALLER's `search_path`,
+            -- unqualified whenever the index's schema happens to be
+            -- on it) or the `scheduled_by` column (which can go stale
+            -- if ownership changes after scheduling) — `%I.%I`/`%I`
+            -- below are always unambiguous, and this doubles as the
+            -- existence check `_maintenance_attempt` needs anyway.
+            SELECT
+                n.nspname,
+                c.relname,
+                pg_catalog.pg_get_userbyid(t.relowner)
+            INTO
+                v_schema,
+                v_index,
+                v_owner
+            FROM
+                pg_catalog.pg_class c
+                JOIN pg_catalog.pg_namespace n ON n.oid =
+                    c.relnamespace
+                JOIN pg_catalog.pg_index x ON x.indexrelid = c.oid
+                JOIN pg_catalog.pg_class t ON t.oid = x.indrelid
+            WHERE
+                c.oid = p_index_relid;
+            IF v_schema IS NULL THEN
+                gone := TRUE;
+                RETURN;
+            END IF;
+            due := COALESCE(p_flat_due, cubelet._settle_debt
+                (p_index_relid, p_rebuild));
+            IF due AND p_rebuild THEN
+                v_rebuilding := TRUE;
+                -- The rebuild waits as the database is set to, not as
+                -- the worker is for the rest (`worker::join`).
+                v_lock_timeout := pg_catalog.current_setting(
+                    'lock_timeout');
+                PERFORM pg_catalog.set_config('lock_timeout',
+                    s.reset_val, TRUE)
+                FROM pg_catalog.pg_settings AS s
+                WHERE
+                    s.name = 'lock_timeout';
+                EXECUTE pg_catalog.format('SET ROLE %I', v_owner);
+                EXECUTE pg_catalog.format('REINDEX INDEX %I.%I',
+                    v_schema, v_index);
+                RESET ROLE;
+                PERFORM pg_catalog.set_config('lock_timeout',
+                    v_lock_timeout, TRUE);
+                reindexed := TRUE;
+            END IF;
+        EXCEPTION
+            WHEN lock_not_available OR deadlock_detected THEN
+                error := SQLERRM;
+                -- Outside the rebuild: passed over.
+                IF NOT v_rebuilding THEN
+                    due := NULL;
+                END IF;
+            -- OTHERS leaves a cancel out, and what the REINDEX runs
+            -- of the table's owner may raise one: it would end the
+            -- worker. A shutdown is no ERROR.
+            WHEN OTHERS OR query_canceled THEN
+                error := SQLERRM;
+        END;
+        $$;
+
+REVOKE execute ON FUNCTION cubelet._maintenance_attempt(
+    oid, boolean, boolean
+) FROM public;
 
 -- requires:
 --   cubelet
@@ -416,7 +597,7 @@ AS $$
             FOR v_rebuilt, v_threshold IN
                 SELECT
                     ARRAY_AGG(DISTINCT c.new_relid::REGCLASS::TEXT),
-                    m.drift_threshold
+                    m.debt_threshold
                 FROM
                     UNNEST(v_old, v_new, v_ambiguous)
                         AS c(old_relid, new_relid, ambiguous)
@@ -434,7 +615,9 @@ AS $$
                         WHERE
                             oid = c.old_relid
                     )
-                GROUP BY c.old_relid, m.drift_threshold
+                GROUP BY
+                    c.old_relid,
+                    m.debt_threshold
             LOOP
                 RAISE NOTICE USING
                     MESSAGE = 'pg_cubelet: the table has another '
@@ -470,83 +653,6 @@ REVOKE execute ON FUNCTION cubelet._take_concurrent_copies() FROM public;
 CREATE EVENT TRIGGER pg_cubelet_on_reindex
     ON ddl_command_end WHEN tag IN ('REINDEX')
     EXECUTE FUNCTION cubelet._carry_schedules();
-
--- requires:
---   cubelet
---   pg_cubelet_index_maintenance
---   index_drift
-CREATE FUNCTION cubelet._maintenance_attempt(
-    p_index_relid oid,
-    p_drift_threshold double precision,
-    OUT reindexed boolean,
-    OUT drift_fraction double precision,
-    OUT gone boolean,
-    OUT error text
-)
-LANGUAGE plpgsql SET search_path TO pg_catalog, pg_temp
-AS $$
-        DECLARE
-            d record;
-            v_schema name;
-            v_index name;
-            v_owner name;
-        BEGIN
-            reindexed := FALSE;
-            gone := FALSE;
-            error := NULL;
-            drift_fraction := NULL;
-            -- Resolves the CURRENT schema-qualified name AND the
-            -- underlying table's CURRENT owner straight from the
-            -- catalogs rather than `p_index_relid::regclass::text`
-            -- (whose rendering depends on the CALLER's `search_path`,
-            -- unqualified whenever the index's schema happens to be
-            -- on it) or the `scheduled_by` column (which can go stale
-            -- if ownership changes after scheduling) — `%I.%I`/`%I`
-            -- below are always unambiguous, and this doubles as the
-            -- existence check `_maintenance_attempt` needs anyway.
-            SELECT
-                n.nspname,
-                c.relname,
-                pg_catalog.pg_get_userbyid(t.relowner)
-            INTO
-                v_schema,
-                v_index,
-                v_owner
-            FROM
-                pg_catalog.pg_class c
-                JOIN pg_catalog.pg_namespace n ON n.oid =
-                    c.relnamespace
-                JOIN pg_catalog.pg_index x ON x.indexrelid = c.oid
-                JOIN pg_catalog.pg_class t ON t.oid = x.indrelid
-            WHERE
-                c.oid = p_index_relid;
-            IF v_schema IS NULL THEN
-                gone := TRUE;
-                RETURN;
-            END IF;
-            SELECT
-                *
-            INTO
-                d
-            FROM
-                cubelet.index_drift (p_index_relid::regclass);
-            drift_fraction := d.drift_fraction;
-            IF drift_fraction >= p_drift_threshold THEN
-                EXECUTE pg_catalog.format('SET ROLE %I', v_owner);
-                EXECUTE pg_catalog.format('REINDEX INDEX %I.%I',
-                    v_schema, v_index);
-                RESET ROLE;
-                reindexed := TRUE;
-            END IF;
-        EXCEPTION
-            WHEN OTHERS THEN
-                error := SQLERRM;
-        END;
-        $$;
-
-REVOKE execute ON FUNCTION cubelet._maintenance_attempt(
-    oid, double precision
-) FROM public;
 
 CREATE SCHEMA IF NOT EXISTS cubelet;
 

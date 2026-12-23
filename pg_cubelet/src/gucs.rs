@@ -34,9 +34,9 @@ pub(crate) static WORKER_NAPTIME_MS: GucSetting<i32> =
 pub(crate) static WORKER_DATABASES: GucSetting<Option<CString>> =
     GucSetting::<Option<CString>>::new(Some(c""));
 
-/// Whether the worker REINDEXes an index whose drift reached its
-/// schedule's threshold. On by default: scheduling an index is the
-/// opt-in.
+/// Whether the worker REINDEXes an index whose search debt reached
+/// its schedule's threshold. On by default: scheduling an index is
+/// the opt-in.
 pub(crate) static AUTO_MAINTAIN: GucSetting<bool> =
     GucSetting::<bool>::new(true);
 
@@ -214,13 +214,13 @@ pub(crate) fn init() {
     GucRegistry::define_bool_guc(
         c"cubelet.auto_maintain",
         c"Whether the pg_cubelet background worker automatically \
-          REINDEXes a pg_cubelet index once \
-          cubelet.schedule_maintenance's drift threshold is reached, \
+          REINDEXes a pg_cubelet index once its search debt \
+          reaches cubelet.schedule_maintenance's threshold, \
           and schedules (and so rebuilds) a flat index that inserts \
           grew to twice its small_n_threshold, once its table's \
           statistics show small_n_threshold vectors. Off, \
-          schedule_maintenance/index_drift/maintenance_status still \
-          report drift.",
+          index_overread, index_drift and maintenance_status \
+          still report.",
         c"",
         &AUTO_MAINTAIN,
         GucContext::Userset,

@@ -1,57 +1,326 @@
-//! One worker round: [`run_round`] with a plain REINDEX, or
-//! [`due_round`] and [`settle`] around the worker's `REINDEX
-//! CONCURRENTLY` (`super::concurrent`).
+//! One worker round: [`begin_round`], then a [`check`] of each
+//! scheduled index in a transaction of its own, so none holds the
+//! locks of another. A check runs a plain REINDEX itself; the
+//! worker's `REINDEX CONCURRENTLY` (`super::concurrent`) follows the
+//! checks, and [`settle`] records it.
 
 #![forbid(unsafe_code)]
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::panic::AssertUnwindSafe;
 
 use pgrx::{prelude::*, spi::Spi};
 
 use super::{
-    leftovers::rekey_swapped_out,
-    outgrown::{rebuild_waits, schedule_outgrown},
+    carry::kept_copy,
+    debt::begin_tests,
+    leftovers::{move_schedule, swapped_out},
+    outgrown::{
+        FlatVerdict, Found, WAITS_PER_ROUND, schedule_outgrown,
+        verdict,
+    },
     table::{
-        Attempt, attempt, candidates, purge_gone, record_failure,
-        record_success,
+        Attempt, Outcome, attempt, candidates, count_failure,
+        held_by_another, log_failure, move_to_copy, note_rebuild,
+        purge_gone, record_failure, record_success,
     },
 };
+use crate::{guard, spi::format_sql, worker::wake};
 
-/// One worker round; only [`rekey_swapped_out`] while
-/// `cubelet.auto_maintain` is off.
-/// Returns how many indexes were REINDEXed.
-pub(crate) fn run_round() -> u32 {
-    // Even with maintenance off: a schedule left on `_ccold` is
-    // purged once that is dropped.
-    rekey_swapped_out();
-    if !crate::gucs::AUTO_MAINTAIN.get() {
-        return 0;
-    }
-    schedule_outgrown();
-    let mut reindexed = 0u32;
-    for c in candidates() {
-        let reindex_at = (!rebuild_waits(c.index_relid))
-            .then_some(c.drift_threshold);
-        match attempt(c.index_relid, reindex_at) {
-            Attempt::Gone => purge_gone(c.index_relid),
-            Attempt::Failed(message) => {
-                record_failure(c.index_relid, &message)
-            }
-            Attempt::Checked {
-                reindexed: rebuilt,
-                drift,
-            } => {
-                record_success(c.index_relid, rebuilt, drift);
-                reindexed += u32::from(rebuilt);
-            }
-        }
-    }
-
-    reindexed
+thread_local! {
+    /// The indexes (`None`: the round itself) passed over because
+    /// another transaction held what they need, each with when it
+    /// last was, counted by [`TIMES`]: said once.
+    static HELD: RefCell<HashMap<Option<pg_sys::Oid>, u64>> =
+        RefCell::new(HashMap::new());
+    static TIMES: Cell<u64> = const { Cell::new(0) };
 }
 
-/// An index whose drift reached its threshold, for a `REINDEX
-/// CONCURRENTLY` after the round commits (`super::concurrent`).
-pub(crate) struct Due {
+/// Whether another transaction is in the way: the worker waits a
+/// second for a lock (`worker::join`), or the other one scheduled the
+/// index first. A later round finds it out of the way.
+pub(super) fn is_contention(code: PgSqlErrorCode) -> bool {
+    matches!(
+        code,
+        PgSqlErrorCode::ERRCODE_LOCK_NOT_AVAILABLE
+            | PgSqlErrorCode::ERRCODE_T_R_DEADLOCK_DETECTED
+            | PgSqlErrorCode::ERRCODE_UNIQUE_VIOLATION
+    )
+}
+
+/// Runs `body`, which works on `index` or on a round's own part:
+/// rolled back and `None` if another transaction is in the way
+/// ([`is_contention`]). One worker serves every owner of the
+/// database, so it goes on with the rest.
+pub(crate) fn unless_held<T>(
+    index: Option<pg_sys::Oid>,
+    body: impl FnOnce() -> T,
+) -> Option<T> {
+    let done =
+        guard::isolated_unless(AssertUnwindSafe(body), |caught| {
+            !is_contention(caught.code)
+        });
+    match &done {
+        Err(caught) => note_held(index, &caught.message),
+        // An index is freed where its check got through.
+        Ok(_) if index.is_none() => {
+            HELD.with_borrow_mut(|held| held.remove(&None));
+        }
+        Ok(_) => {}
+    }
+
+    done.ok()
+}
+
+/// Logs once that `index` is passed over, until it is [`freed`].
+pub(super) fn note_held(
+    index: Option<pg_sys::Oid>,
+    why: &str,
+) {
+    TIMES.set(TIMES.get() + 1);
+    let said =
+        HELD.with_borrow_mut(|held| held.insert(index, TIMES.get()));
+    if said.is_some() {
+        return;
+    }
+    let what = index.map_or_else(
+        || "a maintenance round".to_string(),
+        |index| {
+            let name = crate::pg::relation_name(index).map_or_else(
+                || format!("oid {index}"),
+                |(schema, name)| {
+                    crate::errors::qualified(Some(&schema), &name)
+                },
+            );
+
+            format!("maintenance of index {name}")
+        },
+    );
+    log!(
+        "pg_cubelet: {what} is passed over while another transaction \
+         is in its way: {why}. The oldest ones: SELECT pid, \
+         xact_start, state, query FROM pg_catalog.pg_stat_activity \
+         WHERE xact_start IS NOT NULL ORDER BY xact_start; and \
+         the prepared ones: SELECT * FROM \
+         pg_catalog.pg_prepared_xacts ORDER BY prepared;"
+    );
+}
+
+/// When `index` was last passed over, 0 if it is not.
+pub(super) fn last_held(index: pg_sys::Oid) -> u64 {
+    HELD.with_borrow(|held| {
+        held.get(&Some(index)).copied().unwrap_or(0)
+    })
+}
+
+pub(super) fn freed(index: pg_sys::Oid) {
+    HELD.with_borrow_mut(|held| held.remove(&Some(index)));
+}
+
+/// What a round does first: the indexes for it to [`check`], each in
+/// a transaction of its own. None while `cubelet.auto_maintain` is
+/// off, but for the schedules of [`swapped_out`] indexes.
+pub(crate) fn begin_round() -> Vec<pg_sys::Oid> {
+    // Even with maintenance off: a schedule left on `_ccold` is
+    // purged once that is dropped.
+    move_swapped_out();
+    if !crate::gucs::AUTO_MAINTAIN.get() {
+        return Vec::new();
+    }
+    schedule_outgrown();
+    let mut scheduled = candidates();
+    begin_tests(&mut scheduled);
+    if !scheduled.is_empty() {
+        warn_uncounted();
+    }
+
+    scheduled
+}
+
+/// Moves the schedules of [`swapped_out`] indexes, each by itself:
+/// one that is held keeps no other, and costs no wait. What still
+/// waits (a lock taken in between, the copy scheduled in an open
+/// transaction) does so a few times a round, like
+/// [`schedule_outgrown`].
+fn move_swapped_out() {
+    let mut swapped = swapped_out();
+    swapped.sort_by_key(|&(old, _)| last_held(old));
+    let mut waits = 0;
+    for (old, new) in swapped {
+        if held_by_another(old) {
+            note_held(Some(old), "its schedule is locked");
+            continue;
+        }
+        if unless_held(Some(old), || move_schedule(old, new))
+            .is_some()
+        {
+            freed(old);
+            continue;
+        }
+        waits += 1;
+        if waits >= WAITS_PER_ROUND {
+            break;
+        }
+    }
+}
+
+/// Once per database, until it is back on: a WARNING that
+/// `track_counts` is off, so that no search runs up a debt. A role's
+/// own setting does not show here (`cubelet.doctor()` warns of it).
+fn warn_uncounted() {
+    if !wake::newly_uncounted(crate::pg::counts_searches()) {
+        return;
+    }
+    crate::errors::Notice::new(
+        "pg_cubelet: track_counts is off: searches are not counted, \
+         so scheduled maintenance rebuilds no index for them",
+    )
+    .hint(format!(
+        "{} Where a role's own setting has it off: ALTER ROLE ... \
+         RESET track_counts.",
+        format_sql(
+            "ALTER SYSTEM SET track_counts = on; SELECT \
+             pg_reload_conf(); ALTER DATABASE %I RESET \
+             track_counts; SELECT * FROM cubelet.doctor();",
+            &[&crate::pg::database_name()],
+        )
+    ))
+    .warning();
+}
+
+/// What [`check`] leaves to do for an index.
+pub(crate) enum Checked {
+    Nothing,
+    /// Rebuilt by the check.
+    Rebuilt,
+    /// Due, for [`super::rebuild_all`] once the check's transaction
+    /// has committed.
+    Due(Due),
+}
+
+/// Checks one scheduled index and records how that went, a
+/// concurrent rebuild apart ([`settle`]). A plain REINDEX of a due
+/// one if `rebuild`.
+pub(crate) fn check(
     index_relid: pg_sys::Oid,
+    rebuild: bool,
+) -> Checked {
+    if held_by_another(index_relid) {
+        note_held(Some(index_relid), "its schedule is locked");
+
+        return Checked::Nothing;
+    }
+    let (flat, drift) = match verdict(index_relid) {
+        Ok(Found::Read(read)) => read,
+        // Passed over: a later round asks again.
+        Ok(Found::Locked) => {
+            note_held(Some(index_relid), "the index is locked");
+
+            return Checked::Nothing;
+        }
+        Ok(Found::NotOurs) => {
+            match crate::pg::relation_name(index_relid) {
+                None => purge_gone(index_relid),
+                Some((schema, name)) => {
+                    let name = crate::errors::qualified(
+                        Some(&schema),
+                        &name,
+                    );
+                    record_failure(
+                        index_relid,
+                        &format_sql(
+                            "pg_cubelet: %s is not a pg_cubelet \
+                             index (schedules are restored by name): \
+                             DELETE FROM cubelet.index_maintenance \
+                             WHERE index_relid = \
+                             %L::pg_catalog.regclass;",
+                            &[&name, &name],
+                        ),
+                    );
+                }
+            }
+
+            return Checked::Nothing;
+        }
+        Err(message) => {
+            record_failure(index_relid, &message);
+
+            return Checked::Nothing;
+        }
+    };
+    match attempt(index_relid, rebuild, flat) {
+        Attempt::Gone => purge_gone(index_relid),
+        Attempt::Failed(message) => {
+            record_failure(index_relid, &message)
+        }
+        Attempt::PassedOver(why) => {
+            note_held(Some(index_relid), &why);
+
+            return Checked::Nothing;
+        }
+        Attempt::Checked(outcome) => match outcome {
+            Outcome::NotDue => {
+                record_success(index_relid, false, drift)
+            }
+            Outcome::Rebuilt => {
+                // Held by now: the rebuild stands, unrecorded, and
+                // the next round opens the new file's ledger.
+                let recorded = unless_held(Some(index_relid), || {
+                    record_success(index_relid, true, drift)
+                });
+                if recorded.is_some() {
+                    freed(index_relid);
+                } else {
+                    log!(
+                        "pg_cubelet: that index was rebuilt; only \
+                         its last_maintained_at is not updated"
+                    );
+                }
+
+                return Checked::Rebuilt;
+            }
+            Outcome::Due => match due(index_relid, flat) {
+                Some(due) => return Checked::Due(due),
+                None => purge_gone(index_relid),
+            },
+        },
+    }
+
+    freed(index_relid);
+
+    Checked::Nothing
+}
+
+/// TEST-ONLY: the checks of a concurrent round, in the test's own
+/// transaction: the indexes due.
+#[cfg(feature = "pg_test")]
+pub(crate) fn due_round() -> Vec<Due> {
+    begin_round()
+        .into_iter()
+        .filter_map(|index| match check(index, false) {
+            Checked::Due(due) => Some(due),
+            Checked::Nothing | Checked::Rebuilt => None,
+        })
+        .collect()
+}
+
+/// TEST-ONLY: a round of plain REINDEXes in the test's own
+/// transaction; how many it ran.
+#[cfg(feature = "pg_test")]
+pub(crate) fn run_round() -> u32 {
+    begin_round()
+        .into_iter()
+        .map(|index| {
+            u32::from(matches!(check(index, true), Checked::Rebuilt))
+        })
+        .sum()
+}
+
+/// An index that is due, for a `REINDEX CONCURRENTLY` once its
+/// check has committed (`super::concurrent`).
+pub(crate) struct Due {
+    pub(super) index_relid: pg_sys::Oid,
     /// `schema.index`, quoted.
     pub(super) qualified: String,
     /// Its `REINDEX INDEX CONCURRENTLY`.
@@ -61,7 +330,10 @@ pub(crate) struct Due {
     /// The table's owner, as whom the rebuild runs.
     owner: pg_sys::Oid,
     pub(super) table_relid: pg_sys::Oid,
-    relam: pg_sys::Oid,
+    /// Its file when it was found due, and whether by its debt (else
+    /// a flat index's growth): [`still_due`].
+    file: pg_sys::Oid,
+    by_debt: bool,
     /// The table's invalid indexes before the rebuild: none of them
     /// is its leftover.
     pub(super) invalid_before: Vec<pg_sys::Oid>,
@@ -78,7 +350,10 @@ impl Due {
 }
 
 /// Reads what [`Due`] needs of `index_relid`; `None` if it is gone.
-fn due(index_relid: pg_sys::Oid) -> Option<Due> {
+fn due(
+    index_relid: pg_sys::Oid,
+    flat: FlatVerdict,
+) -> Option<Due> {
     Spi::connect(|client| {
         let row = client
             .select(
@@ -97,7 +372,7 @@ fn due(index_relid: pg_sys::Oid) -> Option<Due> {
                         c.relname::TEXT AS name,
                         t.relowner AS owner,
                         x.indrelid AS table_relid,
-                        c.relam,
+                        c.relfilenode,
                         ARRAY (
                         SELECT i.indexrelid
                         FROM pg_catalog.pg_index AS i
@@ -131,7 +406,8 @@ fn due(index_relid: pg_sys::Oid) -> Option<Due> {
             index_relid,
             owner: get("owner"),
             table_relid: get("table_relid"),
-            relam: get("relam"),
+            file: get("relfilenode"),
+            by_debt: flat == FlatVerdict::Lists,
             qualified: crate::spi::col(&row, "qualified"),
             statement: crate::spi::col(&row, "statement"),
             name: crate::spi::col(&row, "name"),
@@ -140,112 +416,74 @@ fn due(index_relid: pg_sys::Oid) -> Option<Due> {
     })
 }
 
-/// [`run_round`] for `cubelet.maintain_concurrently`: records the
-/// checks that found nothing due and returns the indexes due, which
-/// [`settle`] records after their rebuild.
-pub(crate) fn due_round() -> Vec<Due> {
-    rekey_swapped_out();
-    if !crate::gucs::AUTO_MAINTAIN.get() {
-        return Vec::new();
-    }
-    schedule_outgrown();
-    let mut due_now = Vec::new();
-    for c in candidates() {
-        match attempt(c.index_relid, None) {
-            Attempt::Gone => purge_gone(c.index_relid),
-            Attempt::Failed(message) => {
-                record_failure(c.index_relid, &message)
-            }
-            Attempt::Checked { drift, .. }
-                if drift < c.drift_threshold
-                    || rebuild_waits(c.index_relid) =>
-            {
-                record_success(c.index_relid, false, drift)
-            }
-            Attempt::Checked { .. } => match due(c.index_relid) {
-                Some(d) => due_now.push(d),
-                None => purge_gone(c.index_relid),
-            },
-        }
+/// Whether `due` is to be rebuilt still, when its turn comes: the
+/// rebuilds before it can take hours, in which its owner may have
+/// rebuilt it, raised the `debt_threshold` of one with lists or ended
+/// its schedule. Not either while another transaction holds that, in
+/// which the rebuild could not be recorded.
+pub(super) fn still_due(due: &Due) -> bool {
+    if held_by_another(due.index_relid) {
+        note_held(Some(due.index_relid), "its schedule is locked");
+
+        return false;
     }
 
-    due_now
+    Spi::get_one_with_args::<bool>(
+        r#"
+            SELECT EXISTS (
+                SELECT 1
+                FROM
+                    cubelet.index_maintenance AS m
+                JOIN
+                    pg_catalog.pg_class AS c
+                    ON c.oid = m.index_relid::OID
+                WHERE
+                    c.oid = $1
+                    AND c.relfilenode = $2
+                    AND NOT m.queue_parked
+                    AND (NOT $3 OR m.debt >= m.debt_threshold)
+            )
+        "#,
+        &[
+            due.index_relid.into(),
+            due.file.into(),
+            due.by_debt.into(),
+        ],
+    )
+    .expect("pg_cubelet: the due index's schedule lookup failed")
+    .expect("pg_cubelet: EXISTS is NULL")
 }
 
-/// Records how `due`'s rebuild ended (`failure`: its message). A
-/// rebuild that swapped the copy in moves the schedule to it, unless
-/// the REINDEX trigger already did (`super::carry`).
+/// Records how `due`'s rebuild ended (`failure`: its message), on
+/// the copy if that replaced the index.
 pub(super) fn settle(
     due: &Due,
     failure: Option<&str>,
 ) {
-    let current = Spi::get_one_with_args::<pg_sys::Oid>(
-        "SELECT pg_catalog.to_regclass($1)::OID",
-        &[due.qualified.as_str().into()],
-    )
-    .expect("pg_cubelet: rebuilt index lookup failed")
-    .unwrap_or(due.index_relid);
-    Spi::run_with_args(
-        r#"
-            UPDATE cubelet.index_maintenance
-            SET
-                index_relid = $2::OID::REGCLASS
-            WHERE
-                index_relid::OID = $1
-                AND NOT EXISTS (
-                        SELECT 1
-                        FROM pg_catalog.pg_class
-                        WHERE
-                            oid = $1
-                    )
-                AND NOT EXISTS (
-                        SELECT 1
-                        FROM cubelet.index_maintenance
-                        WHERE
-                            index_relid::OID = $2
-                    )
-                -- The copy, not a stranger that took its name.
-                AND EXISTS (
-                    SELECT 1
-                    FROM
-                        pg_catalog.pg_class AS c
-                    JOIN
-                        pg_catalog.pg_index AS x
-                        ON x.indexrelid = c.oid
-                    WHERE
-                        c.oid = $2
-                        AND x.indrelid = $3
-                        AND c.relam = $4
-                )
-        "#,
-        &[
-            due.index_relid.into(),
-            current.into(),
-            due.table_relid.into(),
-            due.relam.into(),
-        ],
-    )
-    .expect("pg_cubelet: rebuilt schedule move failed");
-    // Unscheduled meanwhile: nothing to record.
-    let Some(keyed) = Spi::get_one_with_args::<pg_sys::Oid>(
-        r#"
-            SELECT (
-                SELECT index_relid::OID
-                FROM cubelet.index_maintenance
-                WHERE
-                    index_relid::OID IN ($1, $2)
-                ORDER BY index_relid::OID = $2 DESC
-                LIMIT 1
-            )
-        "#,
-        &[due.index_relid.into(), current.into()],
-    )
-    .expect("pg_cubelet: rebuilt schedule lookup failed") else {
-        return;
-    };
+    // Before anything that may wait: a held schedule rolls back the
+    // record, and the log is then all there is of the failure.
+    if let Some(message) = failure {
+        log_failure(due.index_relid, message);
+    }
+    let copy = move_to_copy(due.index_relid, false);
+    let keyed = copy.unwrap_or(due.index_relid);
+    if crate::pg::relation_name(keyed).is_none() {
+        // For `purge_gone`. Dropped and not replaced, its note goes:
+        // an index that has its name now is another.
+        if failure.is_some() || kept_copy(keyed).is_none() {
+            note_rebuild(keyed, None);
+        }
 
-    match failure {
-        None => record_success(keyed, true, 0.0),
-        Some(message) => record_failure(keyed, message),
+        return;
+    }
+
+    match (failure, copy) {
+        (Some(message), _) => count_failure(keyed, message),
+        (None, Some(copy)) => record_success(copy, true, 0.0),
+        (None, None) => record_failure(
+            keyed,
+            "another index had taken its name and was rebuilt in its \
+             place",
+        ),
     }
 }

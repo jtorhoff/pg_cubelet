@@ -237,6 +237,35 @@ fn maintenance_index_drift_succeeds_with_select_privilege() {
     assert_eq!(drift_fraction, 0.0);
 }
 
+/// `index_overread` reads the table and `calibration_queries` as the
+/// table's owner: for the owner alone, `SELECT` does not do.
+#[pg_test]
+fn index_overread_requires_table_ownership() {
+    install_am_opclasses();
+    build_index_with_drift("over_acl", 45, 1000, 0);
+    Spi::run(
+        r#"
+            CREATE ROLE over_reader;
+
+            GRANT USAGE ON SCHEMA cubelet TO over_reader;
+
+            GRANT SELECT ON over_acl TO over_reader;
+
+            SET ROLE over_reader
+        "#,
+    )
+    .expect("a role that may read the table");
+    let error = sql_error(
+        "SELECT * FROM cubelet.index_overread('over_acl_idx')",
+    );
+    assert_sql_error(&error, "42501", &["must own"]);
+    let error = sql_error(
+        "SELECT cubelet._settle_debt('over_acl_idx'::REGCLASS, \
+         FALSE)",
+    );
+    assert_sql_error(&error, "42501", &["_settle_debt"]);
+}
+
 /// A table gone between opening the index and the `SELECT` check
 /// (here: `pg_index` pointed at no table) is 42P01 naming the
 /// index, not an internal error about an OID.

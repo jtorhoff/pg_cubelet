@@ -617,6 +617,21 @@ impl OpenIndex {
         }
     }
 
+    /// [`Self::open`] under `AccessShareLock`, and `None` too while
+    /// another's lock would make it wait.
+    pub(crate) fn open_if_free(oid: pg_sys::Oid) -> Option<Self> {
+        let lock = pg_sys::AccessShareLock as pg_sys::LOCKMODE;
+        if !crate::pg::try_lock_relation(oid, lock) {
+            return None;
+        }
+        let mut open =
+            Self::open(oid, pg_sys::NoLock as pg_sys::LOCKMODE)?;
+        // Taken above: `drop` releases it.
+        open.lock = lock;
+
+        Some(open)
+    }
+
     pub(crate) fn index(&self) -> Index<'_> {
         // SAFETY: a `cubelet` index, open while `self` is borrowed.
         unsafe { Index::from_raw(self.rel) }

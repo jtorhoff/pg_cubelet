@@ -15,7 +15,7 @@
 //!
 //! Per-database worker: takes the database's singleton advisory lock
 //! (exits if held), checks `pg_cubelet` is installed, then loops
-//! [`crate::maintain::run_round`] with a commit per round and a
+//! rounds ([`round`]), with a commit per index checked and a
 //! `naptime` wait. It exits when `cubelet.worker_enabled` goes off,
 //! the extension is dropped, or after [`IDLE_EXIT_ROUNDS`] idle
 //! rounds (freeing its `max_worker_processes` slot; the launcher
@@ -33,6 +33,7 @@ pub(crate) mod wake;
 use std::{
     collections::{HashMap, HashSet},
     ops::ControlFlow,
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 
@@ -50,6 +51,7 @@ use pgrx::{
 use crate::{
     catalog,
     gucs::{WORKER_DATABASES, WORKER_ENABLED, WORKER_NAPTIME_MS},
+    maintain::{self, Checked, begin_round},
 };
 
 /// First key of the per-database worker's advisory lock; the second
@@ -209,9 +211,8 @@ impl DiscoveryCache {
 
 /// Per-database respawn cooldown after a worker exits. Without it an
 /// idle-exited worker is respawned on the next tick, which defeats
-/// the idle exit. Drift is then re-checked about once per window,
-/// enough for a threshold of 20-30 %. A database asked for (`wake`)
-/// does not wait for it.
+/// the idle exit. Search debt is then brought up to date about once
+/// per window. A database asked for (`wake`) does not wait for it.
 struct RespawnCooldown {
     exited_at: HashMap<pg_sys::Oid, Instant>,
 }
@@ -315,6 +316,27 @@ const fn step(
         (false, false) if cooling => Step::Leave,
         (false, _) => Step::Spawn,
     }
+}
+
+/// [`step`] for each of `databases`.
+fn steps(
+    databases: Vec<pg_sys::Oid>,
+    asked: &HashSet<pg_sys::Oid>,
+    tracked: impl Fn(pg_sys::Oid) -> bool,
+    cooling: impl Fn(pg_sys::Oid) -> bool,
+) -> Vec<(pg_sys::Oid, Step)> {
+    databases
+        .into_iter()
+        .map(|dboid| {
+            let step = step(
+                tracked(dboid),
+                asked.contains(&dboid),
+                cooling(dboid),
+            );
+
+            (dboid, step)
+        })
+        .collect()
 }
 
 /// The databases to serve: `cubelet.databases` if set, else every
@@ -470,8 +492,8 @@ impl VersionGuard {
     }
 }
 
-/// Runs `work` unless the guard skips the round (`None`). Reads the
-/// installed version in the round's own transaction.
+/// Runs `work` unless the guard skips it (`None`, which ends the
+/// round). Reads the installed version in the caller's transaction.
 pub(crate) fn guarded<T>(
     guard: &mut VersionGuard,
     compiled: &str,
@@ -575,16 +597,19 @@ impl Launcher {
         });
         self.served.record(&asked, now, naptime);
 
-        for dboid in discover_databases(&mut self.discovery, naptime)
-        {
-            let worker = self.workers.get(&dboid);
-            match step(
-                worker.is_some(),
-                asked.contains(&dboid),
-                self.respawn_cooldown.should_skip(dboid, naptime),
-            ) {
+        let databases =
+            discover_databases(&mut self.discovery, naptime);
+        let steps = steps(
+            databases,
+            &asked,
+            |dboid| self.workers.contains_key(&dboid),
+            |dboid| self.respawn_cooldown.should_skip(dboid, naptime),
+        );
+        for (dboid, step) in steps {
+            match step {
                 Step::Leave => {}
                 Step::Wake => {
+                    let worker = self.workers.get(&dboid);
                     // One not started yet begins with a round.
                     if let Some(Ok(pid)) = worker.map(|w| w.pid()) {
                         crate::pg::set_latch(pid);
@@ -631,7 +656,7 @@ pub extern "C-unwind" fn pg_cubelet_launcher_main(
     // SPI needs a database (module docs).
     BackgroundWorker::connect_worker_to_spi(Some("postgres"), None);
     // The owner of `postgres` must not redirect its queries.
-    BackgroundWorker::transaction(pin_search_path);
+    BackgroundWorker::transaction(pin_session);
     wake::launcher_started();
 
     let mut launcher = Launcher::new();
@@ -706,44 +731,98 @@ fn pause(duration: Duration) -> bool {
     true
 }
 
-/// Pins the session's `search_path`: statements run as a table's
-/// owner ([`top_level`]) fire event triggers, which must not
-/// resolve names in a schema that owner controls.
-fn pin_search_path() {
+/// Pins three settings a database's owner could set for its
+/// sessions: the `search_path`, as statements run as a table's owner
+/// ([`top_level`]) fire event triggers, which must not resolve names
+/// in a schema that owner controls; the isolation level, as a check
+/// under a lock must see what was committed before it; and no
+/// `transaction_timeout`, as autovacuum has none: it would end the
+/// worker in a long check or rebuild, and the next one in the same.
+pub(crate) fn pin_session() {
     Spi::run("SET search_path = pg_catalog, pg_temp")
         .expect("pg_cubelet: pinning the worker's search_path");
+    Spi::run("SET default_transaction_isolation = 'read committed'")
+        .expect("pg_cubelet: pinning the worker's isolation level");
+    Spi::run("SET transaction_timeout = 0")
+        .expect("pg_cubelet: pinning the worker's timeout failed");
 }
 
-/// One round, `None` if the guard skipped it. Concurrent rebuilds
-/// (`cubelet.maintain_concurrently`) run after its transaction,
-/// then, in both modes, the drops of dead copies.
+/// Whether this process is a pg_cubelet worker that has [`join`]ed:
+/// other extensions have background workers too.
+static JOINED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn is_this_process() -> bool {
+    JOINED.load(Ordering::Relaxed)
+}
+
+/// Has the worker wait for a lock a second at most: `maintain`,
+/// "Locks".
+pub(crate) fn limit_lock_waits() {
+    Spi::run("SET lock_timeout = '1s'")
+        .expect("pg_cubelet: pinning lock_timeout failed");
+}
+
+/// What a worker does first, in one transaction: pins its settings
+/// and takes its database's lock. False if another worker has it or
+/// the extension is not installed: there is nothing to do.
+fn join() -> bool {
+    pin_session();
+    limit_lock_waits();
+    JOINED.store(true, Ordering::Relaxed);
+
+    try_take_singleton_lock() && extension_ready()
+}
+
+/// One round, `None` if the guard skipped it. Each check is a
+/// transaction of its own, the guard asked again in each. Concurrent
+/// rebuilds (`cubelet.maintain_concurrently`) run after them, then,
+/// in both modes, the drops of dead copies.
 fn round(version_guard: &mut VersionGuard) -> Option<u32> {
     let concurrently = crate::gucs::MAINTAIN_CONCURRENTLY.get();
-    let reindexed = if concurrently {
-        let due = BackgroundWorker::transaction(
-            std::panic::AssertUnwindSafe(|| {
-                guarded(
-                    version_guard,
-                    env!("CARGO_PKG_VERSION"),
-                    crate::maintain::due_round,
-                )
-            }),
-        )?;
-        crate::maintain::rebuild_all(due)
-    } else {
-        BackgroundWorker::transaction(std::panic::AssertUnwindSafe(
-            || {
-                guarded(
-                    version_guard,
-                    env!("CARGO_PKG_VERSION"),
-                    crate::maintain::run_round,
-                )
-            },
-        ))?
-    };
-    crate::maintain::drop_dead_copies();
+    let scheduled =
+        guarded_transaction(version_guard, None, begin_round)??;
+    let mut due = Vec::new();
+    let mut reindexed = 0;
+    for index in scheduled {
+        let checked =
+            guarded_transaction(version_guard, Some(index), || {
+                maintain::check(index, !concurrently)
+            });
+        // Held: on to the next. Skipped by the guard: the round ends.
+        let Some(checked) = checked else {
+            continue;
+        };
+        match checked? {
+            Checked::Nothing => {}
+            Checked::Rebuilt => reindexed += 1,
+            Checked::Due(due_index) => due.push(due_index),
+        }
+    }
+    reindexed += maintain::rebuild_all(due);
+    maintain::drop_dead_copies();
 
     Some(reindexed)
+}
+
+/// [`guarded`] `work` on `index`, or on the round's own part, in a
+/// transaction of its own. `None` if another transaction was in its
+/// way ([`maintain::unless_held`]), `Some(None)` if the guard skips.
+fn guarded_transaction<T>(
+    version_guard: &mut VersionGuard,
+    index: Option<pg_sys::Oid>,
+    work: impl FnOnce() -> T,
+) -> Option<Option<T>> {
+    BackgroundWorker::transaction(std::panic::AssertUnwindSafe(
+        || {
+            maintain::unless_held(index, || {
+                guarded(
+                    version_guard,
+                    env!("CARGO_PKG_VERSION"),
+                    work,
+                )
+            })
+        },
+    ))
 }
 
 unsafe extern "C-unwind" {
@@ -794,13 +873,7 @@ pub extern "C-unwind" fn pg_cubelet_worker_main(arg: pg_sys::Datum) {
     );
     BackgroundWorker::connect_worker_to_spi_by_oid(Some(dboid), None);
 
-    let ready = BackgroundWorker::transaction(
-        std::panic::AssertUnwindSafe(|| {
-            pin_search_path();
-            try_take_singleton_lock() && extension_ready()
-        }),
-    );
-    if !ready {
+    if !BackgroundWorker::transaction(join) {
         return;
     }
 
@@ -820,9 +893,11 @@ pub extern "C-unwind" fn pg_cubelet_worker_main(arg: pg_sys::Datum) {
         }
         round_num += 1;
         if round_num.is_multiple_of(EXTENSION_CHECK_EVERY_ROUNDS)
-            && !BackgroundWorker::transaction(
-                std::panic::AssertUnwindSafe(extension_ready),
-            )
+            // A catalog that is locked says nothing: asked again.
+            && !BackgroundWorker::transaction(|| {
+                maintain::unless_held(None, extension_ready)
+            })
+            .unwrap_or(true)
         {
             break;
         }
@@ -851,9 +926,10 @@ pub extern "C-unwind" fn pg_cubelet_worker_main(arg: pg_sys::Datum) {
     }
 }
 
-/// One round in database `arg`, then exit: runs the worker's round,
+/// Rounds in a database, then exit (`arg`: its oid, and their number
+/// in the upper half): runs the worker's round,
 /// concurrent rebuilds included, while the test cluster keeps the
-/// launcher off ([`start_test_round`]).
+/// launcher off ([`start_test_rounds`]).
 #[cfg(feature = "pg_test")]
 #[unsafe(no_mangle)]
 #[pg_guard]
@@ -865,31 +941,48 @@ pub extern "C-unwind" fn pg_cubelet_test_round_main(
         SignalWakeFlags::SIGHUP | SignalWakeFlags::SIGTERM,
     );
     BackgroundWorker::connect_worker_to_spi_by_oid(Some(dboid), None);
-    BackgroundWorker::transaction(pin_search_path);
+    if !BackgroundWorker::transaction(join) {
+        warning!("pg_cubelet test round: another worker is there");
 
-    match interruptible_round(&mut VersionGuard::new()) {
-        ControlFlow::Continue(Some(_)) => {}
-        ControlFlow::Continue(None) => warning!(
-            "pg_cubelet test round: the version guard skipped it"
-        ),
-        ControlFlow::Break(()) => warning!(
-            "pg_cubelet test round: SIGTERM before the round"
-        ),
+        return;
+    }
+
+    let mut version_guard = VersionGuard::new();
+    for n in 0..arg.value() >> 32 {
+        if n > 0 && !pause(Duration::from_millis(100)) {
+            return;
+        }
+        match interruptible_round(&mut version_guard) {
+            ControlFlow::Continue(Some(_)) => {}
+            ControlFlow::Continue(None) => {
+                warning!("pg_cubelet test round: it was skipped")
+            }
+            ControlFlow::Break(()) => {
+                warning!(
+                    "pg_cubelet test round: SIGTERM before the round"
+                );
+
+                return;
+            }
+        }
     }
 }
 
-/// Starts [`pg_cubelet_test_round_main`] in `dboid`, reporting to
-/// this backend.
+/// Starts [`pg_cubelet_test_round_main`] for `rounds` in `dboid`,
+/// reporting to this backend.
 #[cfg(feature = "pg_test")]
-pub(crate) fn start_test_round(
-    dboid: pg_sys::Oid
+pub(crate) fn start_test_rounds(
+    dboid: pg_sys::Oid,
+    rounds: usize,
 ) -> DynamicBackgroundWorker {
+    let arg = rounds << 32 | dboid.to_u32() as usize;
+
     BackgroundWorkerBuilder::new("pg_cubelet test round")
         .set_function("pg_cubelet_test_round_main")
         .set_library("pg_cubelet")
         .enable_spi_access()
         .set_restart_time(None)
-        .set_argument(Some(pg_sys::Datum::from(dboid)))
+        .set_argument(Some(pg_sys::Datum::from(arg)))
         // SAFETY: a backend global, set at startup.
         .set_notify_pid(unsafe { pg_sys::MyProcPid })
         .load_dynamic()
@@ -899,6 +992,29 @@ pub(crate) fn start_test_round(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only a database asked for is woken, or spawned while its
+    /// cooldown runs.
+    #[test]
+    fn a_tick_serves_the_databases_asked_for() {
+        let db = |oid: u32| pg_sys::Oid::from(oid);
+        let steps = steps(
+            (1..=5).map(db).collect(),
+            &HashSet::from([db(1), db(3)]),
+            |dboid| dboid == db(1) || dboid == db(2),
+            |dboid| dboid == db(3) || dboid == db(4),
+        );
+        assert_eq!(
+            steps,
+            [
+                (db(1), Step::Wake),
+                (db(2), Step::Leave),
+                (db(3), Step::Spawn),
+                (db(4), Step::Leave),
+                (db(5), Step::Spawn),
+            ]
+        );
+    }
 
     #[test]
     fn parse_databases_list_trims_and_skips_empty_entries() {

@@ -133,10 +133,11 @@ fn worker_version_guard_skips_maintenance_while_the_versions_differ()
     build_index_with_drift(table, 1, 1000, 300);
     let index = format!("{table}_idx");
     Spi::run_with_args(
-        "SELECT cubelet.schedule_maintenance($1::REGCLASS, 0.1)",
+        "SELECT cubelet.schedule_maintenance($1::REGCLASS)",
         &[index.as_str().into()],
     )
     .expect("schedule_maintenance");
+    owe(&index);
     Spi::run("SET cubelet.auto_maintain = on")
         .expect("enable auto_maintain");
 

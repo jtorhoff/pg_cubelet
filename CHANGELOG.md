@@ -5,6 +5,32 @@
 pg_cubelet's first release. Entries are relative to pg_pinecone 0.13.0; the ones below this section are
 pg_pinecone's history.
 
+- **Scheduled maintenance rebuilds an index once that pays, not by what was written.** The worker counts an
+  index's searches since its last build and what each reads in excess of a fresh index's, and rebuilds once
+  that search debt has reached a rebuild's own work. An index nobody searches is never rebuilt, nor one that
+  reads no more than a fresh one. `cubelet.schedule_maintenance(idx, debt_threshold => 1)` replaces
+  `drift_threshold`; the debt is in rebuilds. In a simulation from excesses measured on wiki_dpr (768d) and SIFT
+  (128d), it rebuilt 19 times where the old 0.2 rebuilt 114.
+  - `cubelet.index_overread(idx)` tests the excess without a rebuild: a small sample of the rows is
+    clustered as a rebuild would, and the same queries search both. Against real rebuilds it was off by
+    0.05 (one standard deviation) with held-out queries, and by 0.03 at most on eight states it was not
+    tuned on; set `calibration_queries`, since rows of the table see less of a shift.
+  - The worker runs none of the table's owner's code to test an index: it reads `calibration_queries` only from
+    a table or a populated materialized view of at most 800 MB, every query in it of the index's dimension,
+    without row security, partitions or child tables, and else tests on table rows.
+  - `maintenance_status()` shows `debt_threshold`, `debt` and `overread` in place of `drift_threshold`.
+    `cubelet.index_drift` stays, as a report.
+  - `cubelet.doctor()` warns while an index is scheduled and `track_counts` is off, which leaves searches
+    uncounted.
+- **The maintenance worker waits for no other transaction long.** Each index is checked in a transaction of its
+  own, and what another one holds (the index, its table, its schedule) is passed over, said once in the server
+  log and asked again in a later round; only a rebuild waits, as the database's `lock_timeout` says, and a drop
+  of a dead copy, 5 s at most. The worker runs without `transaction_timeout`, as autovacuum does. An index that
+  its owner rebuilt or unscheduled while the rebuilds before it ran is left out. Each failed attempt is a line
+  in the server log.
+- **Hints that show a query of your table say to run it as the table's owner**, not as a superuser: a view put
+  in the table's place would run its functions as whoever reads it.
+- **`pg_stat_user_indexes.idx_scan` counts the searches of a pg_cubelet index.** It stayed 0.
 - **VACUUM splits grown lists.** A list past 1.5 times the average list at the build, times the square root
   of the table's growth since, is split in two by 2-means. With the automatic list count that is 1.5 times a
   fresh build's list, so an index that takes inserts keeps lists near that size between REINDEXes; one built
@@ -50,7 +76,7 @@ pg_pinecone's history.
   suggests, comes from Postgres's `format()`, as do the statements pg_cubelet runs; values go in as
   parameters. A name that needs quoting is quoted as `quote_ident` would. The HINT after a `REINDEX
   CONCURRENTLY` whose schedule did not follow quotes its threshold too (`schedule_maintenance('idx',
-  '0.2')`).
+  '1')`).
 - **The planner prices a key it cannot see in the forced scan mode.** Under `cubelet.force_scan_mode =
   l`, a filtered scan whose key is a generic plan's parameter was priced as a mode-H scan while it ran in
   mode L, which rescores every matching row; it is now priced as mode L over every row. Plans without a
@@ -179,7 +205,7 @@ pg_pinecone's history.
   threshold's worth of vectors (`pg_class.reltuples` less the vector column's share of NULLs, which
   autovacuum and `ANALYZE` keep), the background worker schedules it as `cubelet.schedule_maintenance(idx)`
   would, with its own role as `scheduled_by`, and its `REINDEX CONCURRENTLY` makes it lists; the index then
-  stays scheduled at the default 0.2 drift. Before, it stayed flat until someone ran `REINDEX`. The
+  stays scheduled at the default threshold. Before, it stayed flat until someone ran `REINDEX`. The
   statistics keep out a small table whose inserts were deleted or rolled back since: the index counts those
   too, and a rebuild would leave it flat. Where they hold already, the insert that warns wakes the worker,
   so the rebuild starts at once and not after the worker's nap or respawn (up to about 20 s at the default
@@ -191,11 +217,11 @@ pg_pinecone's history.
   doubling after (4,000, 8,000 rows), no longer at every multiple: an index made on an empty table warned
   99 times through a load of a million rows, and would 999 times under the new default. An index built
   before the new default keeps its threshold until rebuilt.
-- **The worker rebuilds a scheduled flat index only into lists.** A flat index's drift says nothing about
-  its answers, and a rebuild that leaves it flat changes nothing; on a small table the next few inserts
-  made it due again. Past its `drift_threshold`, a round now rebuilds a flat index only once inserts have
-  grown it to twice its `small_n_threshold`, and not while the table's statistics say the rebuild would
-  stay flat. Until then `cubelet.maintenance_status()` shows its drift past the threshold.
+- **The worker rebuilds a scheduled flat index only into lists.** A flat index's answers are exact, and a
+  rebuild that leaves it flat changes nothing; on a small table the next few inserts made it due again.
+  Whatever its threshold, a round now rebuilds a flat index only once inserts have grown it to twice its
+  `small_n_threshold`, and not while the table's statistics say the rebuild would stay flat.
+  `cubelet.maintenance_status()` shows no debt for it.
 - **A NaN distance sorts last in exact scans and inserts.** A row or centroid so large its products
   overflow could come first from a flat index or a selective filter's exact scan, or win an insert's list, when
   the NaN had its sign bit set (as x86_64 makes it).
@@ -218,8 +244,8 @@ pg_pinecone's history.
   schedule of a dropped index: the one the REINDEX is about to move stays. A cancel or a termination while
   the copy looks up the index it copies ends the REINDEX.
 - **`cubelet.auto_maintain` is on by default**: the worker now rebuilds an index scheduled with
-  `cubelet.schedule_maintenance` once its drift reaches the threshold, without a separate opt-in; an
-  unscheduled index is never rebuilt. To keep scheduled indexes reporting drift only, `ALTER SYSTEM SET
+  `cubelet.schedule_maintenance` once it reaches its threshold, without a separate opt-in; an
+  unscheduled index is never rebuilt. To keep scheduled indexes reporting only, `ALTER SYSTEM SET
   cubelet.auto_maintain = off` (or `ALTER DATABASE .. SET`) before upgrading.
 - **The worker's scheduled REINDEX is `CONCURRENTLY`**, so writes go on during it; a failed one drops the
   copy it left. `cubelet.maintain_concurrently = off` (superuser only) restores the plain, blocking

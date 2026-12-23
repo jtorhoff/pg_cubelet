@@ -11,9 +11,16 @@ use std::{
 
 use pgrx::{prelude::*, spi::Spi};
 
-use super::{ACCESS_SHARE, flat_growth, table::schedule_by_worker};
+use super::{
+    ACCESS_SHARE, compute_drift, flat_growth,
+    round::{freed, is_contention, last_held, unless_held},
+    table::schedule_by_worker,
+};
 use crate::{
-    engine::buffer::{Index, OpenIndex},
+    engine::{
+        buffer::{Index, OpenIndex},
+        metapage,
+    },
     guard, pg,
 };
 
@@ -66,28 +73,39 @@ fn unscheduled() -> Vec<(pg_sys::Oid, pg_sys::Oid)> {
     })
 }
 
-/// What `ask` reads of the pg_cubelet index `index_relid`. `None`
-/// while a lock on it would make the read wait (a `REINDEX` holds
-/// its to the end), or if it is gone: the next round asks again.
+/// What [`asked`] found of an index.
+pub(super) enum Found<T> {
+    /// A lock on it would make the read wait (a `REINDEX` holds its
+    /// to the end): the next round asks again.
+    Locked,
+    /// Gone, or no pg_cubelet index.
+    NotOurs,
+    Read(T),
+}
+
+/// What `ask` reads of the pg_cubelet index `index_relid`.
 /// The rollback gives the lock back, so a round holds one at a
 /// time, and an ERROR stays this index's.
 fn asked<T>(
     index_relid: pg_sys::Oid,
+    raise: impl Fn(&guard::Caught) -> bool,
     ask: impl FnOnce(Index) -> T + UnwindSafe,
-) -> Result<Option<T>, guard::Caught> {
+) -> Result<Found<T>, guard::Caught> {
     const NO_LOCK: pg_sys::LOCKMODE =
         pg_sys::NoLock as pg_sys::LOCKMODE;
 
     guard::rolled_back_caught_unless(
         move || {
             if !pg::try_lock_relation(index_relid, ACCESS_SHARE) {
-                return None;
+                return Found::Locked;
             }
 
             OpenIndex::open(index_relid, NO_LOCK)
-                .map(|open| ask(open.index()))
+                .map_or(Found::NotOurs, |open| {
+                    Found::Read(ask(open.index()))
+                })
         },
-        guard::Caught::ends_the_call,
+        raise,
     )
 }
 
@@ -129,15 +147,18 @@ fn outgrown(
         });
     };
 
-    match asked(index_relid, flat_growth) {
-        // Busy or gone.
-        Ok(None) => false,
-        Ok(Some(None)) => {
+    match asked(
+        index_relid,
+        guard::Caught::ends_the_call,
+        flat_growth,
+    ) {
+        Ok(Found::Locked | Found::NotOurs) => false,
+        Ok(Found::Read(None)) => {
             answer(Some(Asked::Settled(file)));
 
             false
         }
-        Ok(Some(Some(growth))) => {
+        Ok(Found::Read(Some(growth))) => {
             answer(None);
 
             growth.schedules()
@@ -170,13 +191,15 @@ fn outgrown(
     }
 }
 
+/// Schedules a round waits for (`worker::join`'s `lock_timeout`
+/// each), at most.
+pub(super) const WAITS_PER_ROUND: u32 = 3;
+
 /// Schedules each unscheduled flat index that inserts grew to twice
 /// its `small_n_threshold`, where an insert first warns, if its
-/// table holds lists by its statistics: at the default drift
-/// threshold, in the name of the round's role. Built below its
-/// threshold, its drift is past half by then: this round finds it
-/// due. (One built of dead rows alone can be larger: it waits for
-/// its drift.)
+/// table holds lists by its statistics: at the default threshold,
+/// in the name of the round's role. This round finds it due
+/// ([`verdict`]).
 pub(super) fn schedule_outgrown() {
     let unscheduled = unscheduled();
     ASKED.with_borrow_mut(|asked| {
@@ -184,34 +207,83 @@ pub(super) fn schedule_outgrown() {
             unscheduled.iter().map(|(index, _)| *index).collect();
         asked.retain(|index, _| listed.contains(index));
     });
+    // Those another transaction was scheduling come last, the one
+    // tried longest ago first: a round waits for a few only, which
+    // must not be the same each time.
+    let mut unscheduled = unscheduled;
+    unscheduled.sort_by_key(|&(index, _)| last_held(index));
+    let mut waits = 0;
     for (index_relid, file) in unscheduled {
         if !outgrown(index_relid, file) {
             continue;
         }
-        if let Some(name) = schedule_by_worker(index_relid) {
+        let Some(scheduled) = unless_held(Some(index_relid), || {
+            schedule_by_worker(index_relid)
+        }) else {
+            waits += 1;
+            if waits >= WAITS_PER_ROUND {
+                break;
+            }
+            continue;
+        };
+        freed(index_relid);
+        if let Some(name) = scheduled {
             log!(
                 "pg_cubelet: flat index {name} has grown to twice \
                  its small_n_threshold: scheduled for maintenance \
-                 at the default drift threshold, as \
-                 cubelet.schedule_maintenance would, which \
-                 rebuilds it into lists once it is due"
+                 at the default threshold, as \
+                 cubelet.schedule_maintenance would, and rebuilt \
+                 into lists"
             );
         }
     }
 }
 
-/// Whether a round leaves `index_relid` as it is, whatever its
-/// drift: a flat index it does not rebuild yet
-/// ([`super::FlatGrowth::rebuilds`]), since a rebuild that leaves
-/// it flat changes nothing; or one it cannot ask now, whose lock
-/// may be an `ALTER INDEX` that keeps it flat: the next round asks
-/// again. Not one whose read raises: its attempt says why.
-pub(super) fn rebuild_waits(index_relid: pg_sys::Oid) -> bool {
-    match asked(index_relid, flat_growth) {
-        Ok(Some(growth)) => {
-            growth.is_some_and(|growth| !growth.rebuilds())
+/// What a round tells an attempt of an index
+/// (`_maintenance_attempt`'s `p_flat_due`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FlatVerdict {
+    /// It holds lists: its search debt decides.
+    Lists,
+    /// A flat index to rebuild
+    /// ([`super::FlatGrowth::rebuilds`]).
+    Rebuild,
+    /// A flat index left as it is: a rebuild that leaves it flat
+    /// changes nothing.
+    Leave,
+}
+
+impl FlatVerdict {
+    /// As `p_flat_due` takes it: `NULL` for one with lists.
+    pub(super) fn flat_due(self) -> Option<bool> {
+        match self {
+            FlatVerdict::Lists => None,
+            FlatVerdict::Rebuild => Some(true),
+            FlatVerdict::Leave => Some(false),
         }
-        Ok(None) => true,
-        Err(_) => false,
     }
+}
+
+/// [`FlatVerdict`] of `index_relid` and its drift, read under one
+/// lock it does not wait for; or the message of a read that raised,
+/// for the round to record as a failed attempt. Raises it if another
+/// transaction was in the way ([`unless_held`]).
+pub(super) fn verdict(
+    index_relid: pg_sys::Oid
+) -> Result<Found<(FlatVerdict, f64)>, String> {
+    let raise = |caught: &guard::Caught| {
+        caught.ends_the_call() || is_contention(caught.code)
+    };
+
+    asked(index_relid, raise, |index| {
+        let drift = compute_drift(index, &metapage::read(index));
+        let verdict = match flat_growth(index) {
+            None => FlatVerdict::Lists,
+            Some(growth) if growth.rebuilds() => FlatVerdict::Rebuild,
+            Some(_) => FlatVerdict::Leave,
+        };
+
+        (verdict, drift.fraction)
+    })
+    .map_err(|caught| caught.message)
 }

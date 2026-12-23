@@ -9,6 +9,7 @@ use super::{ACCESS_SHARE, Drift, compute_drift, require_native_index};
 use crate::{
     engine::{buffer::OpenIndex, metapage},
     errors, pg,
+    spi::format_sql,
 };
 
 /// Requires the caller to own `idx`'s table (or be a member of the
@@ -16,7 +17,7 @@ use crate::{
 /// caller with `EXECUTE` (PUBLIC) could schedule someone else's index
 /// for a worker REINDEX. `_maintenance_attempt`'s `SET ROLE` keeps
 /// the REINDEX itself from running with the worker's privilege.
-fn require_table_owner(
+pub(super) fn require_table_owner(
     idx: &PgRelation,
     func: &str,
 ) {
@@ -25,7 +26,7 @@ fn require_table_owner(
     if !pg::owns_relation(table_relid, pg::current_user()) {
         errors::no_privilege(format!(
             "{func}: must own \"{}\"'s underlying table (or be \
-             superuser) to schedule maintenance on it",
+             superuser)",
             idx.name()
         ))
         .hint("run it as the table's owner or a superuser")
@@ -36,39 +37,42 @@ fn require_table_owner(
 /// Implements `cubelet.schedule_maintenance`: upserts the schedule
 /// and clears a park (the only way to retry one). Requires table
 /// ownership (see [`require_table_owner`]); `scheduled_by` records
-/// the caller.
+/// the caller. A new threshold keeps the debt run up so far.
 pub(crate) fn schedule_maintenance(
     idx: PgRelation,
-    drift_threshold: f64,
+    debt_threshold: f64,
 ) {
     // 55000 for an index this build cannot read.
     let _ =
         require_native_index(&idx, "cubelet.schedule_maintenance");
     require_table_owner(&idx, "cubelet.schedule_maintenance");
-    if !(drift_threshold > 0.0 && drift_threshold <= 1.0) {
+    // `infinity` passes: never. NaN does not.
+    if debt_threshold.is_nan() || debt_threshold <= 0.0 {
         errors::invalid(format!(
-            "cubelet.schedule_maintenance: drift_threshold must be \
-             in the range (0, 1], got {drift_threshold}"
+            "cubelet.schedule_maintenance: debt_threshold must be \
+             above 0, got {debt_threshold}"
         ))
-        .hint(
-            "pass a drift_threshold between 0 (exclusive) and 1, \
-             e.g. 0.2",
-        )
+        .hint(format_sql(
+            "pass the search debt to rebuild at, in rebuilds, or \
+             'infinity' for never: SELECT \
+             cubelet.schedule_maintenance(%L, 1)",
+            &[&format_sql("%I.%I", &[&idx.namespace(), &idx.name()])],
+        ))
         .raise();
     }
     Spi::run_with_args(
         r#"
             INSERT INTO cubelet.index_maintenance (index_relid,
-                drift_threshold, scheduled_by)
+                debt_threshold, scheduled_by)
             VALUES
                 ($1::OID::REGCLASS, $2, CURRENT_USER::REGROLE)
-            ON CONFLICT (index_relid) DO UPDATE SET drift_threshold
-                = EXCLUDED.drift_threshold,
+            ON CONFLICT (index_relid) DO UPDATE SET debt_threshold
+                = EXCLUDED.debt_threshold,
                 scheduled_by = EXCLUDED.scheduled_by,
                 queue_parked = FALSE, parked_reason = NULL,
                 attempts = 0, last_error = NULL
         "#,
-        &[idx.oid().into(), drift_threshold.into()],
+        &[idx.oid().into(), debt_threshold.into()],
     )
     .expect("pg_cubelet: schedule_maintenance upsert failed");
 }
@@ -76,10 +80,13 @@ pub(crate) fn schedule_maintenance(
 /// One `cubelet.maintenance_status()` row.
 pub(crate) struct MaintenanceStatusRow {
     pub(crate) index_name: String,
-    pub(crate) drift_threshold: f64,
+    pub(crate) debt_threshold: f64,
     pub(crate) inserted_since_build: Option<i64>,
     pub(crate) total: Option<i64>,
     pub(crate) drift_fraction: Option<f64>,
+    /// In rebuilds.
+    pub(crate) debt: Option<f64>,
+    pub(crate) overread: Option<f64>,
     pub(crate) queue_parked: bool,
     pub(crate) last_error: Option<String>,
     pub(crate) last_maintained_at: Option<TimestampWithTimeZone>,
@@ -87,15 +94,19 @@ pub(crate) struct MaintenanceStatusRow {
 
 struct ScheduleRow {
     index_relid: pg_sys::Oid,
-    drift_threshold: f64,
+    debt_threshold: f64,
+    debt: Option<f64>,
+    overread: Option<f64>,
     queue_parked: bool,
     last_error: Option<String>,
     last_maintained_at: Option<TimestampWithTimeZone>,
 }
 
 /// Implements `cubelet.maintenance_status`: one row per schedule with
-/// a fresh drift read (the table holds a handful of rows). A dropped
-/// index shows `'<dropped:OID>'` and `NULL` drift, never an error.
+/// a fresh drift read (the table holds a handful of rows) and the
+/// debt and excess of the last round's ledger, `NULL` once the index
+/// has another file, which no round has seen yet. A dropped index
+/// shows `'<dropped:OID>'` and `NULL` drift, never an error.
 pub(crate) fn maintenance_status() -> Vec<MaintenanceStatusRow> {
     let rows: Vec<ScheduleRow> = Spi::connect(|client| {
         client
@@ -103,7 +114,20 @@ pub(crate) fn maintenance_status() -> Vec<MaintenanceStatusRow> {
                 r#"
                     SELECT
                         index_relid::OID AS index_relid,
-                        drift_threshold,
+                        debt_threshold,
+                        CASE
+                            WHEN ledger_file
+                                = pg_catalog.pg_relation_filenode(
+                                    index_relid
+                                ) THEN debt
+                        END AS debt,
+                        CASE
+                            WHEN zero_reading IS NOT NULL
+                                AND ledger_file
+                                = pg_catalog.pg_relation_filenode(
+                                    index_relid
+                                ) THEN overread
+                        END AS overread,
                         queue_parked,
                         last_error,
                         last_maintained_at
@@ -116,10 +140,12 @@ pub(crate) fn maintenance_status() -> Vec<MaintenanceStatusRow> {
             .expect("pg_cubelet: maintenance_status scan failed")
             .map(|row| ScheduleRow {
                 index_relid: crate::spi::col(&row, "index_relid"),
-                drift_threshold: crate::spi::col(
+                debt_threshold: crate::spi::col(
                     &row,
-                    "drift_threshold",
+                    "debt_threshold",
                 ),
+                debt: crate::spi::opt(&row, "debt"),
+                overread: crate::spi::opt(&row, "overread"),
                 queue_parked: crate::spi::col(&row, "queue_parked"),
                 last_error: crate::spi::opt(&row, "last_error"),
                 last_maintained_at: crate::spi::opt(
@@ -135,10 +161,12 @@ pub(crate) fn maintenance_status() -> Vec<MaintenanceStatusRow> {
             let (index_name, drift) = live_drift(r.index_relid);
             MaintenanceStatusRow {
                 index_name,
-                drift_threshold: r.drift_threshold,
+                debt_threshold: r.debt_threshold,
                 inserted_since_build: drift.map(|d| d.inserted),
                 total: drift.map(|d| d.total),
                 drift_fraction: drift.map(|d| d.fraction),
+                debt: r.debt,
+                overread: r.overread,
                 queue_parked: r.queue_parked,
                 last_error: r.last_error,
                 last_maintained_at: r.last_maintained_at,
@@ -170,7 +198,13 @@ fn live_drift(index_relid: pg_sys::Oid) -> (String, Option<Drift>) {
     }
     let Some(open) = OpenIndex::open(index_relid, ACCESS_SHARE)
     else {
-        return (format!("<dropped:{index_relid}>"), None);
+        // Another kind of relation, by a schedule restored by name.
+        let name = pg::relation_name(index_relid).map_or_else(
+            || format!("<dropped:{index_relid}>"),
+            |(_, name)| name,
+        );
+
+        return (name, None);
     };
     let index = open.index();
     if !metapage::peek(index).1 {

@@ -336,6 +336,46 @@ fn doctor_flags_scheduled_maintenance_without_a_worker_and_a_parked_schedule()
     assert!(detail.contains("doctor_maint_idx"), "{detail}");
 }
 
+/// Searches are uncounted by the server's setting or a role's.
+#[pg_test]
+fn doctor_warns_that_searches_are_not_counted() {
+    am_format_native("doctor_count", false);
+    Spi::run(
+        r#"
+            SELECT cubelet.schedule_maintenance('doctor_count_idx');
+
+            CREATE ROLE doctor_uncounted
+        "#,
+    )
+    .expect("schedule");
+    let status = || doctor_check(&doctor_rows(), "maintenance").0;
+    assert_eq!(status(), "ok");
+
+    Spi::run("SET track_counts = off").expect("off here");
+    assert_eq!(status(), "warn");
+    Spi::run("SET track_counts = on").expect("on here");
+    Spi::run("ALTER ROLE doctor_uncounted SET track_counts = '0'")
+        .expect("off for a role");
+    assert_eq!(status(), "warn");
+    Spi::run("ALTER ROLE doctor_uncounted SET track_counts = 'yes'")
+        .expect("on for the role");
+    assert_eq!(status(), "ok");
+
+    let here = Spi::get_one::<String>("SELECT CURRENT_CATALOG::TEXT")
+        .expect("the database")
+        .unwrap();
+    for (sql, want) in [
+        ("ALTER DATABASE %I SET track_counts = off", "warn"),
+        ("ALTER DATABASE %I RESET track_counts", "ok"),
+    ] {
+        Spi::run(&format_sql(sql, &[&here])).expect(sql);
+        assert_eq!(status(), want, "{sql}");
+    }
+    Spi::run("ALTER DATABASE template1 SET track_counts = off")
+        .expect("off in another database");
+    assert_eq!(status(), "ok", "of no concern here");
+}
+
 #[pg_test]
 fn doctor_keeps_going_when_the_index_listing_raises() {
     Spi::run(

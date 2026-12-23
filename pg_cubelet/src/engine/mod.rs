@@ -50,6 +50,8 @@
 //!   counter).
 //! - [`split`]: `amvacuumcleanup`'s list splits and the reuse of
 //!   the pages they retire.
+//! - [`shadow`]: how much more a scan reads than after a rebuild,
+//!   by a small sample clustered as a build would.
 //! - [`cost`]: `amcostestimate` math.
 //! - [`cpu_paths`]: the backend's popcount kernel, and the log line
 //!   for a SIMD path that failed its self-check.
@@ -89,6 +91,7 @@ pub(crate) mod scan;
 pub(crate) mod scorer;
 pub(crate) mod sorter;
 pub(crate) mod source;
+pub(crate) mod shadow;
 pub(crate) mod split;
 pub(crate) mod stats;
 #[cfg(any(test, feature = "pg_test"))]

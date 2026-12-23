@@ -1,11 +1,21 @@
-//! Reading an index's state: drift, on-disk format and calibration.
+//! Reading an index's state: drift, overread, on-disk format and
+//! calibration.
 
 #![forbid(unsafe_code)]
 
 use pgrx::{PgRelation, prelude::*};
 
-use super::{compute_drift, open_native, require_native_index};
-use crate::{engine::metapage, errors, pg, spi::format_sql};
+use super::{
+    api::require_table_owner, compute_drift, debt, open_native,
+    require_native_index,
+};
+use crate::{
+    engine::{
+        calibration_queries::Purpose, heap::OpenTable, metapage,
+    },
+    errors, pg,
+    spi::format_sql,
+};
 
 /// Requires `SELECT` on `idx`'s table: these readers compute from the
 /// index pages, outside the executor's ACL check, and would otherwise
@@ -58,6 +68,74 @@ pub(crate) fn index_drift(
         Some(drift.inserted),
         Some(drift.total),
         Some(drift.fraction),
+    )
+}
+
+/// Implements `cubelet.index_overread`: `(records, queries,
+/// queries_source, codes, shadow_codes, overread)` of a shadow test
+/// (`engine::shadow`), `NULL`s and a NOTICE where it cannot tell.
+/// 55P03 while another's lock on the table is in the way. For its
+/// owner, as whom it reads the rows and `calibration_queries`.
+#[allow(clippy::type_complexity)]
+pub(crate) fn index_overread(
+    idx: PgRelation
+) -> (
+    Option<i64>,
+    Option<i32>,
+    Option<String>,
+    Option<f64>,
+    Option<f64>,
+    Option<f64>,
+) {
+    const FUNC: &str = "cubelet.index_overread";
+    let (open, meta) = require_native_index(&idx, FUNC);
+    require_table_owner(&idx, FUNC);
+    // DDL locks the table before the index, whose lock the argument
+    // holds: waiting here could deadlock with it. The index is
+    // there, so its table is.
+    let name = format_sql("%I.%I", &[&idx.namespace(), &idx.name()]);
+    let Some(table) = OpenTable::of_index_if_free(idx.oid()) else {
+        errors::SqlError::new(
+            PgSqlErrorCode::ERRCODE_LOCK_NOT_AVAILABLE,
+            format!("{FUNC}: the table of {name} is locked"),
+        )
+        .hint(format_sql(
+            "try again once that transaction has ended: SELECT * \
+             FROM cubelet.index_overread(%L)",
+            &[&name],
+        ))
+        .raise()
+    };
+    let (queries, source) = debt::draw_queries(
+        &table,
+        open.index(),
+        &meta,
+        Purpose::Test(idx.oid()),
+    );
+    let reading =
+        match debt::measure(&table, open.index(), &meta, queries) {
+            Ok(reading) => reading,
+            Err(why) => {
+                let notice = errors::Notice::new(format!(
+                    "{FUNC}: {name} cannot be tested: {why}"
+                ));
+                match why.remedy(&name) {
+                    Some(remedy) => notice.hint(remedy),
+                    None => notice,
+                }
+                .notice();
+
+                return (None, None, None, None, None, None);
+            }
+        };
+
+    (
+        Some(reading.records as i64),
+        Some(reading.queries as i32),
+        Some(source.as_str().to_string()),
+        Some(reading.codes),
+        Some(reading.shadow_codes),
+        Some(reading.overread),
     )
 }
 
