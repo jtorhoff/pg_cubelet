@@ -19,6 +19,12 @@
 //! (one standard deviation) with held-out queries, correlation 0.83.
 //! Table rows for queries see less of a shift (about 0.5).
 //!
+//! The true neighbours come from the index's own codes, which are
+//! poor for rows very far from every centroid: on a mixture moved by
+//! 40 times its rows' spread the test read an excess of 0.17 for
+//! 0.58, until VACUUM had split those lists and coded them anew. At
+//! 3 times it read the same with every row rescored.
+//!
 //! The rows are sampled as they are walked, by algorithm R (Vitter,
 //! "Random Sampling with a Reservoir", ACM TOMS 1985). Clean-room
 //! from the paper: no code from any proprietary or third-party
@@ -233,6 +239,31 @@ struct Query {
     row: Option<Tid>,
 }
 
+/// At least the records there are: every insert counts, deleted since
+/// or not.
+fn most_records(
+    index: Index,
+    meta: &MetaPage,
+) -> usize {
+    meta.total_vectors as usize
+        + metapage::read_inserted_count_fresh(index) as usize
+}
+
+/// Why `index` cannot be tested as far as its metapage tells: asked
+/// before its queries are read, which can cost far more than the
+/// index holds.
+pub(crate) fn refused(
+    index: Index,
+    meta: &MetaPage,
+) -> Option<Untestable> {
+    if meta.is_flat || meta.n_lists == 0 {
+        return Some(Untestable::Flat);
+    }
+    let most = most_records(index, meta);
+
+    (most < MIN_ROWS).then_some(Untestable::FewRecords(most as u64))
+}
+
 /// Tests `index`, on `external` queries or else on rows of the
 /// table.
 pub(crate) fn measure(
@@ -242,15 +273,13 @@ pub(crate) fn measure(
     opts: &Options,
     external: Option<Vec<Vec<f32>>>,
 ) -> Result<Reading, Untestable> {
-    if meta.is_flat || meta.n_lists == 0 {
-        return Err(Untestable::Flat);
+    if let Some(why) = refused(index, meta) {
+        return Err(why);
     }
     let directory = cached_directory(index, meta);
     let mut rng = SplitMix64::for_domain(meta.seed, domain::SHADOW);
-    // At least the records there are: every insert counts, deleted
-    // since or not. The rows drawn are few enough not to matter.
-    let most = meta.total_vectors as usize
-        + metapage::read_inserted_count_fresh(index) as usize;
+    // The rows drawn are few enough for the excess not to matter.
+    let most = most_records(index, meta);
     let mut drawn = Reservoir::of(
         (ROWS_PER_LIST * lists_for(most, opts.n_lists))
             .min(MAX_BATCH_ROWS)
@@ -315,7 +344,7 @@ pub(crate) fn measure(
     let found = neighbours(index, heap, meta, &directory, &queries);
     let here: Vec<f64> = sizes.iter().map(|&n| n as f64).collect();
     let codes = codes_to_reach(
-        &ranked(&directory, meta.metric, &queries),
+        ranked(&directory, meta.metric, &queries),
         &here,
         &found.lists,
     )
@@ -323,7 +352,7 @@ pub(crate) fn measure(
 
     let shadow = Shadow::of(&sample, records, lists, meta, &mut rng);
     let shadow_codes = codes_to_reach(
-        &ranked(&shadow.directory, meta.metric, &queries),
+        ranked(&shadow.directory, meta.metric, &queries),
         &shadow.sizes,
         &shadow.lists_of(&found.vectors, meta.metric),
     )
@@ -376,7 +405,7 @@ fn rows_within(
 }
 
 /// The vectors `cubelet.build_work_mem` holds.
-fn room(dim: usize) -> usize {
+pub(crate) fn room(dim: usize) -> usize {
     let bytes = crate::gucs::BUILD_WORK_MEM.get() as usize * 1024;
 
     bytes / (dim * size_of::<f32>())
@@ -458,6 +487,7 @@ fn read_rows(
     rows.into_iter()
         .filter_map(|row| {
             check_for_interrupts();
+
             fetch
                 .visible(
                     tid_of(row),
@@ -543,22 +573,21 @@ fn neighbours(
 }
 
 /// Every query's lists of `directory`, in the order a scan probes
-/// them.
+/// them: one query's at a time, as an index can have a million.
 fn ranked(
     directory: &Directory,
     metric: Metric,
     queries: &[Query],
-) -> Vec<Vec<usize>> {
-    queries
-        .iter()
-        .map(|q| {
-            directory
-                .ranked(metric, &q.vector)
-                .into_iter()
-                .map(|(list, _)| list)
-                .collect()
-        })
-        .collect()
+) -> impl Iterator<Item = Vec<usize>> {
+    queries.iter().map(move |q| {
+        check_for_interrupts();
+
+        directory
+            .ranked(metric, &q.vector)
+            .into_iter()
+            .map(|(list, _)| list)
+            .collect()
+    })
 }
 
 /// The sample clustered as a build would cluster the table.
@@ -650,17 +679,17 @@ impl Shadow {
 /// nearest first; `sizes`: every list's rows; `holds`: the lists of
 /// each query's neighbours. `None` without a neighbour.
 fn codes_to_reach(
-    orders: &[Vec<usize>],
+    orders: impl Iterator<Item = Vec<usize>>,
     sizes: &[f64],
     holds: &[Vec<usize>],
 ) -> Option<f64> {
     // `reached[p]`: neighbours in the `p + 1`-th list probed;
     // `read[p]`: the codes of those lists, of all queries.
-    let most = orders.iter().map(Vec::len).max()?;
-    let (mut reached, mut read) = (vec![0u64; most], vec![0.0; most]);
+    let (mut reached, mut read) =
+        (vec![0u64; sizes.len()], vec![0.0; sizes.len()]);
     let mut total = 0u64;
     let mut place = vec![usize::MAX; sizes.len()];
-    for (order, lists) in orders.iter().zip(holds) {
+    for (order, lists) in orders.zip(holds) {
         for (p, &list) in order.iter().enumerate() {
             place[list] = p;
             read[p] += sizes[list];
@@ -671,7 +700,7 @@ fn codes_to_reach(
                 *n += 1;
             }
         }
-        for &list in order {
+        for list in order {
             place[list] = usize::MAX;
         }
     }
@@ -690,12 +719,20 @@ fn codes_to_reach(
         codes += more;
     }
 
-    Some(codes / orders.len() as f64)
+    Some(codes / holds.len() as f64)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn reach(
+        orders: &[Vec<usize>],
+        sizes: &[f64],
+        holds: &[Vec<usize>],
+    ) -> Option<f64> {
+        codes_to_reach(orders.iter().cloned(), sizes, holds)
+    }
 
     /// Two queries, ten neighbours each, in lists of 100, 10 and 1
     /// rows: every one in the first list probed, or one in twenty in
@@ -707,7 +744,7 @@ mod tests {
         let first = vec![vec![0; 10], vec![1; 10]];
         // 95% of 20 is 19 of the 20 the first probe finds.
         assert_eq!(
-            codes_to_reach(&orders, &sizes, &first),
+            reach(&orders, &sizes, &first),
             Some(110.0 * 0.95 / 2.0)
         );
 
@@ -715,13 +752,13 @@ mod tests {
         second[0][0] = 1;
         // 19 by the first probe.
         assert_eq!(
-            codes_to_reach(&orders, &sizes, &second),
+            reach(&orders, &sizes, &second),
             Some(110.0 / 2.0)
         );
         second[1][0] = 0;
         // 18, then one of the second probe's two.
         assert_eq!(
-            codes_to_reach(&orders, &sizes, &second),
+            reach(&orders, &sizes, &second),
             Some((110.0 + 110.0 / 2.0) / 2.0)
         );
     }
@@ -731,14 +768,10 @@ mod tests {
     #[test]
     fn a_neighbour_out_of_reach_reads_every_list() {
         let orders = vec![vec![0, 1]];
-        let codes =
-            codes_to_reach(&orders, &[5.0, 7.0, 9.0], &[vec![2; 10]]);
+        let codes = reach(&orders, &[5.0, 7.0, 9.0], &[vec![2; 10]]);
         assert_eq!(codes, Some(12.0));
-        assert_eq!(
-            codes_to_reach(&orders, &[5.0, 7.0], &[vec![]]),
-            None
-        );
-        assert_eq!(codes_to_reach(&[], &[], &[]), None);
+        assert_eq!(reach(&orders, &[5.0, 7.0], &[vec![]]), None);
+        assert_eq!(reach(&[], &[], &[]), None);
     }
 
     /// Less memory thins the sample, down to 4 rows a list.

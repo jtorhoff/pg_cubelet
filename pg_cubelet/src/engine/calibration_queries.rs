@@ -782,9 +782,9 @@ fn fetch(
 
 /// The most a table of queries may take for [`scan`] to read it, as
 /// NULLs and dead rows, which [`MAX_ROWS`] does not count, cost it
-/// too: a page for each of [`MAX_ROWS`] rows. Out-of-line values
-/// come on top, but only of the index's dimension.
-const MAX_SCANNED_BYTES: i64 = 100_000 * 8_192;
+/// too: about a page for each of [`MAX_ROWS`] rows. Out-of-line
+/// values come on top, but only of the index's dimension.
+const MAX_SCANNED_BYTES: i64 = 800_000_000;
 
 #[cfg(feature = "pg_test")]
 thread_local! {
@@ -957,9 +957,9 @@ pub(crate) fn scan(
     );
     if !scanned {
         return Err(wrong_type(about(format!(
-            "column \"{}\" of \"{name}\" changed type while it was \
+            "column {} of \"{name}\" changed type while it was \
              being read",
-            column.name
+            format_sql("%I", &[&column.name])
         )))
         .hint("Retry."));
     }

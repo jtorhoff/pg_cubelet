@@ -13,7 +13,7 @@ use pgrx::{prelude::*, spi::Spi};
 
 use super::{
     ACCESS_SHARE, compute_drift, flat_growth,
-    round::{freed, last_held, unless_held},
+    round::{freed, is_contention, last_held, unless_held},
     table::schedule_by_worker,
 };
 use crate::{
@@ -88,6 +88,7 @@ pub(super) enum Found<T> {
 /// time, and an ERROR stays this index's.
 fn asked<T>(
     index_relid: pg_sys::Oid,
+    raise: impl Fn(&guard::Caught) -> bool,
     ask: impl FnOnce(Index) -> T + UnwindSafe,
 ) -> Result<Found<T>, guard::Caught> {
     const NO_LOCK: pg_sys::LOCKMODE =
@@ -104,7 +105,7 @@ fn asked<T>(
                     Found::Read(ask(open.index()))
                 })
         },
-        guard::Caught::ends_the_call,
+        raise,
     )
 }
 
@@ -146,7 +147,11 @@ fn outgrown(
         });
     };
 
-    match asked(index_relid, flat_growth) {
+    match asked(
+        index_relid,
+        guard::Caught::ends_the_call,
+        flat_growth,
+    ) {
         Ok(Found::Locked | Found::NotOurs) => false,
         Ok(Found::Read(None)) => {
             answer(Some(Asked::Settled(file)));
@@ -261,11 +266,16 @@ impl FlatVerdict {
 
 /// [`FlatVerdict`] of `index_relid` and its drift, read under one
 /// lock it does not wait for; or the message of a read that raised,
-/// for the round to record as a failed attempt.
+/// for the round to record as a failed attempt. Raises it if another
+/// transaction was in the way ([`unless_held`]).
 pub(super) fn verdict(
     index_relid: pg_sys::Oid
 ) -> Result<Found<(FlatVerdict, f64)>, String> {
-    asked(index_relid, |index| {
+    let raise = |caught: &guard::Caught| {
+        caught.ends_the_call() || is_contention(caught.code)
+    };
+
+    asked(index_relid, raise, |index| {
         let drift = compute_drift(index, &metapage::read(index));
         let verdict = match flat_growth(index) {
             None => FlatVerdict::Lists,

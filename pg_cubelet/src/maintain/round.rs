@@ -14,6 +14,7 @@ use pgrx::{prelude::*, spi::Spi};
 
 use super::{
     carry::kept_copy,
+    debt::begin_tests,
     leftovers::{move_schedule, swapped_out},
     outgrown::{
         FlatVerdict, Found, WAITS_PER_ROUND, schedule_outgrown,
@@ -128,7 +129,8 @@ pub(crate) fn begin_round() -> Vec<pg_sys::Oid> {
         return Vec::new();
     }
     schedule_outgrown();
-    let scheduled = candidates();
+    let mut scheduled = candidates();
+    begin_tests(&mut scheduled);
     if !scheduled.is_empty() {
         warn_uncounted();
     }
@@ -267,7 +269,9 @@ pub(crate) fn check(
                 let recorded = unless_held(Some(index_relid), || {
                     record_success(index_relid, true, drift)
                 });
-                if recorded.is_none() {
+                if recorded.is_some() {
+                    freed(index_relid);
+                } else {
                     log!(
                         "pg_cubelet: that index was rebuilt; only \
                          its last_maintained_at is not updated"

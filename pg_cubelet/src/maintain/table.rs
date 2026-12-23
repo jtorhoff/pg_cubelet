@@ -82,10 +82,11 @@ extension_sql!(
 
 // The shadow test and the REINDEX inside one plpgsql `EXCEPTION`
 // block (`maintain` module docs). The function runs as the worker,
-// so no per-index grant is needed; only the REINDEX runs as the
-// table's current owner (`SET ROLE`, resolved each attempt), so
-// Postgres's own ownership check applies instead of the worker's
-// superuser.
+// so no per-index grant is needed; the test's read of
+// `calibration_queries` (`debt::draw_queries`) and the REINDEX run
+// as the table's current owner (`SET ROLE`, resolved each attempt),
+// so Postgres's own checks apply to that role instead of the
+// worker's superuser.
 // A failure's rollback undoes the `SET ROLE`, so `RESET ROLE` covers
 // the success path. The function's `SET search_path` pins name
 // resolution for the whole call, restored on any exit.
@@ -172,7 +173,7 @@ extension_sql!(
                 reindexed := TRUE;
             END IF;
         EXCEPTION
-            WHEN lock_not_available THEN
+            WHEN lock_not_available OR deadlock_detected THEN
                 error := SQLERRM;
                 -- Outside the rebuild: passed over.
                 IF NOT v_rebuilding THEN

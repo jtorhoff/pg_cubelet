@@ -85,7 +85,7 @@ pub(crate) use self::{
 };
 #[cfg(feature = "pg_test")]
 pub(crate) use self::{
-    debt::TEST_SEARCHES,
+    debt::{TEST_SEARCHES, TEST_TESTS_PER_ROUND},
     round::{due_round, run_round},
     table::{record_failure, schedule_by_worker},
 };

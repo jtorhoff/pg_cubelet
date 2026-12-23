@@ -23,8 +23,8 @@ be (grown to twice its threshold, its table's statistics showing the threshold's
 `cubelet.auto_maintain` is on (the default) ([Index maintenance](#index-maintenance)).
 **Symptom**: `cubelet.maintenance_status()` shows an index whose `debt` is past its threshold that is never
 rebuilt, or whose `debt` stands still though it is searched and its `overread` is at least 0.05 (0.10
-where the tests ran on table rows), or
-`cubelet.doctor()` warns on `worker` or `maintenance` (`track_counts` off: no search is counted). (A scheduled flat index that has
+where the tests ran on table rows), or whose `overread` stays NULL (it cannot be tested: the server log
+says why), or `cubelet.doctor()` warns on `worker` or `maintenance` (`track_counts` off: no search is counted). (A scheduled flat index that has
 not grown to twice its threshold is no symptom: the worker rebuilds it only into lists, see
 [Index maintenance](#index-maintenance).)
 Checklist, in order:
@@ -226,6 +226,12 @@ report, and the first round after charges the searches made meanwhile. What the 
   mostly there needs a lower threshold. `pg_stat_reset()` loses the searches since the last round, not the debt.
   With `track_counts` off, for the server, a database or a role, those searches are not counted and prompt no
   rebuild: `cubelet.doctor()` warns, and so does the worker unless only another role has it off.
+- **It counts every search alike**, also those a selective filter on the index's filter column has read every
+  list for ([`cubelet.last_scan_mode()`](reference.md) says `L`), which a rebuild does not speed up. An index
+  searched mostly like that is rebuilt more often than it pays: schedule it with a higher threshold, or with
+  `'infinity'`.
+- **A round tests for a minute at most**, or for one test if that takes longer: the indexes left wait for the
+  next round and come first there.
 - **It runs no code of the table's owner to test an index**, since that could hold up or end the worker for
   every table. So `calibration_queries` must be a table or a populated **materialized view**, every query in it
   of the index's dimension. For a plain view, for a table with row security, partitions or child tables, over

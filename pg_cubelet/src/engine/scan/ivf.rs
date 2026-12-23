@@ -181,6 +181,14 @@ fn rescore_candidates(
     (outcome, rows)
 }
 
+fn keep_best(
+    found: &mut Vec<(Candidate, usize)>,
+    pool: usize,
+) {
+    found.sort_by(|a, b| nan_last(a.0.est, b.0.est));
+    found.truncate(pool);
+}
+
 /// The live rows nearest `query`, best first, each with its list: the
 /// best `pool` candidates of the `probes` nearest lists, rescored
 /// (`engine::shadow`). No session setting applies, and
@@ -221,9 +229,12 @@ pub(crate) fn nearest(
         found.extend(
             buf.into_candidates().into_iter().map(|c| (c, entry)),
         );
+        // Not every probed list's: there can be very many.
+        if found.len() >= 2 * pool {
+            keep_best(&mut found, pool);
+        }
     }
-    found.sort_by(|a, b| nan_last(a.0.est, b.0.est));
-    found.truncate(pool);
+    keep_best(&mut found, pool);
 
     let mut fetch = heap.fetch();
     let mut scratch = vec![0f32; meta.dim as usize];

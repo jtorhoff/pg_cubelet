@@ -20,11 +20,22 @@
 //! are new, averages it with the ones before and charges nothing
 //! for a small one ([`Ledger::charged`]).
 //!
+//! Every search in `idx_scan` is charged as one that probes lists.
+//! One that reads every list for a selective filter (mode L), which
+//! no rebuild speeds up, is too: Postgres keeps one count.
+//!
 //! Work is counted in scanned codes, as calibration counts it, and
 //! kept in rebuilds of the table as it was when it was done: the
 //! rows counted between two tests rise with every update.
 
 #![forbid(unsafe_code)]
+
+#[cfg(feature = "pg_test")]
+use std::cell::Cell;
+use std::{
+    cell::RefCell,
+    time::{Duration, Instant},
+};
 
 use pgrx::{prelude::*, spi::Spi};
 
@@ -53,6 +64,96 @@ const FRESH_SHARE: f64 = 0.05;
 /// real queries, and by about 0.08 with rows of the table.
 const NOISE: f64 = 0.05;
 const NOISE_OF_ROWS: f64 = 0.10;
+
+/// What the tests of a round may take together: once they have, the
+/// rest wait for the next round, first in turn there. A round
+/// rebuilds what is due only after its checks, so the many indexes
+/// of one owner, each with a costly table of queries, would hold up
+/// every other's.
+const TESTS_PER_ROUND: Duration = Duration::from_secs(60);
+
+/// Whose turn it is to be tested.
+struct Turns {
+    spent: Duration,
+    /// Those put off, the longest first.
+    waiting: Vec<pg_sys::Oid>,
+}
+
+impl Turns {
+    /// A new round, whose checks go through `scheduled`: those that
+    /// wait come first.
+    fn begin(
+        &mut self,
+        scheduled: &mut [pg_sys::Oid],
+    ) {
+        self.spent = Duration::ZERO;
+        self.waiting.retain(|index| scheduled.contains(index));
+        scheduled.sort_by_key(|index| {
+            self.waiting
+                .iter()
+                .position(|waits| waits == index)
+                .unwrap_or(usize::MAX)
+        });
+    }
+
+    /// Whether `index` is tested in this round, or waits.
+    fn takes(
+        &mut self,
+        index: pg_sys::Oid,
+        most: Duration,
+    ) -> bool {
+        let takes = self.spent < most;
+        if takes {
+            self.waiting.retain(|waits| *waits != index);
+        } else if !self.waiting.contains(&index) {
+            self.waiting.push(index);
+        }
+
+        takes
+    }
+}
+
+thread_local! {
+    static TURNS: RefCell<Turns> = const {
+        RefCell::new(Turns {
+            spent: Duration::ZERO,
+            waiting: Vec::new(),
+        })
+    };
+}
+
+/// Takes the time from then on off the round's, when dropped: a test
+/// that raises spends it too.
+struct Spends(Instant);
+
+impl Drop for Spends {
+    fn drop(&mut self) {
+        let spent = self.0.elapsed();
+        TURNS.with_borrow_mut(|turns| turns.spent += spent);
+    }
+}
+
+/// Begins a round's tests ([`TESTS_PER_ROUND`]), and puts the
+/// `scheduled` indexes that wait for one first.
+pub(super) fn begin_tests(scheduled: &mut [pg_sys::Oid]) {
+    TURNS.with_borrow_mut(|turns| turns.begin(scheduled));
+}
+
+#[cfg(feature = "pg_test")]
+thread_local! {
+    /// TEST-ONLY: in place of [`TESTS_PER_ROUND`].
+    pub(crate) static TEST_TESTS_PER_ROUND: Cell<Option<Duration>> =
+        const { Cell::new(None) };
+}
+
+fn tests_per_round() -> Duration {
+    #[cfg(feature = "pg_test")]
+    if let Some(most) = TEST_TESTS_PER_ROUND.get() {
+        return most;
+    }
+
+    TESTS_PER_ROUND
+}
 
 /// What an index serves and holds, as a round finds it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -351,7 +452,12 @@ pub(crate) fn settle_debt(
     ledger.count_from(searches, pg::timeline());
     let load = load(index, &meta, searches, ledger.tested);
     ledger.charge(&load);
-    if ledger.wants_test(&load) {
+    let tested = ledger.wants_test(&load)
+        && TURNS.with_borrow_mut(|turns| {
+            turns.takes(index_relid, tests_per_round())
+        });
+    if tested {
+        let _spends = Spends(Instant::now());
         test_into(&mut ledger, &load, &table, index, &meta);
     }
     let due = ledger.debt >= stored.threshold;
@@ -370,6 +476,12 @@ fn test_into(
     index: Index,
     meta: &MetaPage,
 ) {
+    if let Some(why) = shadow::refused(index, meta) {
+        log_untestable(index, why);
+        ledger.take(None, false, load);
+
+        return;
+    }
     let (queries, source) = draw_queries(
         table,
         index,
@@ -381,19 +493,24 @@ fn test_into(
     }
     let reading = measure(table, index, meta, queries);
     if let Err(why) = reading {
-        let (schema, name) =
-            pg::relation_name(index.oid()).unwrap_or_default();
-        let index =
-            crate::spi::format_sql("%I.%I", &[&schema, &name]);
-        log!(
-            "pg_cubelet: index {index} cannot be tested for \
-             overread, so its last reading stands, or none: {why}. \
-             {}",
-            why.remedy(&index).unwrap_or_default()
-        );
+        log_untestable(index, why);
     }
     let real_queries = source == QueriesSource::Table;
     ledger.take(reading.ok(), real_queries, load);
+}
+
+fn log_untestable(
+    index: Index,
+    why: Untestable,
+) {
+    let (schema, name) =
+        pg::relation_name(index.oid()).unwrap_or_default();
+    let index = crate::spi::format_sql("%I.%I", &[&schema, &name]);
+    log!(
+        "pg_cubelet: index {index} cannot be tested for overread, so \
+         its last reading stands, or none: {why}. {}",
+        why.remedy(&index).unwrap_or_default()
+    );
 }
 
 /// `idx_scan`: every search of the index, this server's alone (a
@@ -416,8 +533,8 @@ fn searches(index_relid: pg_sys::Oid) -> i64 {
 thread_local! {
     /// TEST-ONLY: the searches a round finds: Postgres reports them
     /// after the transaction a test runs in.
-    pub(crate) static TEST_SEARCHES: std::cell::Cell<Option<i64>> =
-        const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_SEARCHES: Cell<Option<i64>> =
+        const { Cell::new(None) };
 }
 
 fn load(
@@ -493,6 +610,40 @@ pub(super) fn measure(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Once the minute is spent the rest wait, and come first in the
+    /// next round, the one that waits longest before the others.
+    #[test]
+    fn indexes_wait_their_turn_to_be_tested() {
+        let [a, b, c] = [1, 2, 3].map(pg_sys::Oid::from);
+        let most = Duration::from_secs(60);
+        let mut turns = Turns {
+            spent: Duration::ZERO,
+            waiting: Vec::new(),
+        };
+        let mut round = [a, b, c];
+        turns.begin(&mut round);
+        assert!(turns.takes(a, most));
+        turns.spent += Duration::from_secs(61);
+        assert!(!turns.takes(c, most));
+        assert!(!turns.takes(b, most));
+
+        turns.begin(&mut round);
+        assert_eq!(round, [c, b, a]);
+        assert!(turns.takes(c, most));
+        turns.spent += Duration::from_secs(61);
+        assert!(!turns.takes(b, most));
+        assert!(!turns.takes(a, most));
+
+        let mut round = [a, b, c];
+        turns.begin(&mut round);
+        assert_eq!(round, [b, a, c]);
+
+        // One unscheduled meanwhile waits no longer.
+        let mut round = [a, c];
+        turns.begin(&mut round);
+        assert_eq!(turns.waiting, [a]);
+    }
 
     /// 1,000 rows of 768 dimensions: a rebuild is 1,000 searches.
     const LOAD: Load = Load {

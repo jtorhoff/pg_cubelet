@@ -511,7 +511,7 @@ AS $$
                 reindexed := TRUE;
             END IF;
         EXCEPTION
-            WHEN lock_not_available THEN
+            WHEN lock_not_available OR deadlock_detected THEN
                 error := SQLERRM;
                 -- Outside the rebuild: passed over.
                 IF NOT v_rebuilding THEN
