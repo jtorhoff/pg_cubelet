@@ -275,7 +275,8 @@ unsafe extern "C-unwind" fn ambulkdelete(
         );
         (*stats).num_pages = index.n_blocks();
         (*stats).num_index_tuples = sweep.live as f64;
-        (*stats).tuples_removed = sweep.dead as f64;
+        // A VACUUM short of memory sweeps more than once.
+        (*stats).tuples_removed += sweep.dead as f64;
         stats
     }
 }
@@ -487,8 +488,8 @@ unsafe extern "C-unwind" fn ambeginscan(
 ) -> pg_sys::IndexScanDesc {
     // SAFETY: Postgres hands `ambeginscan` the open, locked index.
     unsafe {
-        // Exactly one ORDER BY operator: the opclasses define one,
-        // and `amcostestimate` disables order-by-less paths.
+        // Exactly one ORDER BY operator: a scan takes one, and
+        // `amcostestimate` disables paths with none or several.
         // This is the error if a plan with every alternative
         // disabled picks one anyway.
         if norderbys != 1 {

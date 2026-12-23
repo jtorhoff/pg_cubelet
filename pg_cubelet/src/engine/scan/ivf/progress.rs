@@ -21,7 +21,7 @@ enum Kind {
     /// `relaxed_order`: every batch served as it is.
     Relaxed,
     /// `strict_order`: rows closer than `last`, the last distance
-    /// handed out, are dropped from later batches.
+    /// handed out that is not a NaN, are dropped from later batches.
     Strict { last: f32 },
 }
 
@@ -59,9 +59,9 @@ impl Order {
     }
 
     /// `strict_order`: drops the rows of a freshly sorted batch that
-    /// are closer than the last distance handed out, then
-    /// remembers this batch's last one (never a NaN). The other
-    /// orders leave the batch as it is.
+    /// are closer than the last non-NaN distance handed out, then
+    /// remembers this batch's (NaNs sort last). The other orders
+    /// leave the batch as it is.
     pub(super) fn settle(
         &mut self,
         batch: &mut Vec<(pg_sys::ItemPointerData, f32)>,
@@ -73,8 +73,8 @@ impl Order {
             batch.partition_point(|r| nan_last(r.1, *last).is_lt());
         batch.drain(..dropped);
 
-        if let Some(&(_, dist)) = batch.last()
-            && !dist.is_nan()
+        if let Some(&(_, dist)) =
+            batch.iter().rfind(|r| !r.1.is_nan())
         {
             *last = dist;
         }
@@ -442,12 +442,18 @@ mod tests {
         order.settle(&mut batch);
         assert_eq!(batch.len(), 3);
         assert_eq!(batch[0].1, 3.0, "a tie with the last one stays");
-        assert_eq!(last(&order), 3.0, "a NaN is never remembered");
+        assert_eq!(last(&order), 5.0, "the last one before the NaN");
+
+        let mut batch = rows(&[4.0, f32::NAN]);
+        order.settle(&mut batch);
+        assert_eq!(batch.len(), 1, "4 is closer than 5");
+        assert!(batch[0].1.is_nan());
+        assert_eq!(last(&order), 5.0, "a NaN is never remembered");
 
         let mut batch = rows(&[1.0]);
         order.settle(&mut batch);
         assert!(batch.is_empty());
-        assert_eq!(last(&order), 3.0, "an empty batch keeps it");
+        assert_eq!(last(&order), 5.0, "an empty batch keeps it");
     }
 
     #[test]

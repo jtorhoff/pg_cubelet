@@ -150,7 +150,7 @@ lets the scan keep going while the executor wants rows:
 | `auto` (default) | The first batch is `off`'s (the index's calibrated lists and pool) with the early stop: its top `pool / 10` rows (at least 10) are `off`'s, and it rescores fewer of the pool when the bound allows. Only if the executor drains it and asks for more, the scan starts over as `relaxed_order` (below) and leaves out the rows it already returned. |
 | `off` | One batch: the whole rescored pool (no early stop), so a `LIMIT` above it returns fewer rows, with no error. |
 | `relaxed_order` | Rescores the next `pool` candidates ([the index's pool](#native-engine-probe-count-pool-and-storage-plain)) of the probed lists per batch, best estimated distance first (all of them: an iterative scan has no [early stop](#native-engine-blocked-scan-and-error-bound-early-stop)), and probes the next `nprobe` lists (each once) only when none are left; ends quietly at `cubelet.max_scan_tuples` rescored rows or when the lists run out. |
-| `strict_order` | As `relaxed_order`, dropping a row closer than the last one returned. |
+| `strict_order` | As `relaxed_order`, dropping a row closer than the last one returned (past any whose distance is NaN). |
 
 **`auto`.** A query the first batch satisfies, which is nearly every `LIMIT 10`, runs as under
 `off`: the same lists and the same rows in the same order up to rank `pool / 10` (at least 10), at the
