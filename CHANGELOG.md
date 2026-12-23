@@ -5,6 +5,10 @@
 pg_cubelet's first release. Entries are relative to pg_pinecone 0.13.0; the ones below this section are
 pg_pinecone's history.
 
+- **A build no longer leaves the table a wrong row count.** `CREATE INDEX` and `REINDEX` told Postgres that the
+  table had as many rows as the index, which leaves out rows without a vector: with 95% of 200,000 vectors NULL,
+  the planner took the table for 10,000 rows until the next `ANALYZE`, in every query on it. They now report the
+  table's own count, as other indexes do.
 - **VACUUM splits a flat index's list.** An index made on an empty or small table has one list, and every search
   scored all of it until the maintenance worker rebuilt the index. Once the index holds `small_n_threshold` rows,
   VACUUM now splits the list as it does any other, so searches get faster without a worker too; from then on

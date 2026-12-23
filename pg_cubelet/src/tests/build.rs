@@ -107,6 +107,53 @@ fn stream_table(
     );
 }
 
+/// A build leaves the table its own row count, the rows without a
+/// vector in it, and the index the rows it has: from a table held in
+/// memory by the count, and from one read again. (Postgres stores
+/// neither with autovacuum off.)
+#[pg_test]
+fn a_build_counts_the_rows_without_a_vector_as_the_tables() {
+    install_am_opclasses();
+    let reltuples = |relation: &str| {
+        Spi::get_one_with_args::<f32>(
+            "SELECT reltuples FROM pg_class WHERE oid = \
+             $1::REGCLASS",
+            &[relation.into()],
+        )
+        .expect("reltuples")
+        .expect("a relation")
+    };
+    for (table, never_hold, options) in [
+        ("count_held", false, "small_n_threshold = 100"),
+        ("count_streamed", true, "small_n_threshold = 100"),
+        ("count_flat", false, "small_n_threshold = 10000"),
+    ] {
+        stream_table(table, 8, 600);
+        run_fmt(
+            r#"
+                INSERT INTO %I (id)
+                SELECT g
+                FROM GENERATE_SERIES(1001, 3400) AS g
+            "#,
+            &[&table],
+        );
+        let index = format!("{table}_idx");
+        crate::engine::build::TEST_NEVER_HOLD.set(never_hold);
+        // `options` is a literal.
+        run_fmt(
+            "CREATE INDEX %I ON %I USING cubelet (embedding \
+             vector_l2_ops) WITH (%s)",
+            &[&index, &table, &options],
+        );
+        assert_eq!(reltuples(table), 3_000.0, "{table}");
+        assert_eq!(reltuples(&index), 600.0, "{table}");
+        run_fmt("ANALYZE %I", &[&table]);
+        run_fmt("REINDEX INDEX %I", &[&index]);
+        assert_eq!(reltuples(table), 3_000.0, "{table}, rebuilt");
+        crate::engine::build::TEST_NEVER_HOLD.set(false);
+    }
+}
+
 /// The md5 of `index`'s pages past their 24-byte headers
 /// (`pd_lsn` and `pd_checksum` differ between builds).
 fn index_digest(index: &str) -> String {

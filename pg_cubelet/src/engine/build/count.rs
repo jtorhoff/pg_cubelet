@@ -134,12 +134,18 @@ pub(super) fn count_rows(
                 }
             }
         };
-        match &chosen {
+        let heap_rows = match &chosen {
             None => {
-                ctx.scan(ScanRange::InOrder { progress }, &mut each)
+                let range = ScanRange::InOrder { progress };
+
+                Some(ctx.scan(range, &mut each))
             }
-            Some(chosen) => ctx.scan_chosen(chosen, &mut each),
-        }
+            Some(chosen) => {
+                ctx.scan_chosen(chosen, &mut each);
+
+                None
+            }
+        };
         let read_blocks =
             chosen.as_ref().map_or(blocks, |c| c.len() as u32);
         let (rows, live) = count.table(read_blocks, blocks);
@@ -162,6 +168,7 @@ pub(super) fn count_rows(
             Counted {
                 count,
                 chosen,
+                heap_rows,
                 rows,
                 live,
                 center: kept.center(),

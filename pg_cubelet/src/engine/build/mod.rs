@@ -274,12 +274,13 @@ impl BuildCtx<'_> {
         self.filter.unwrap_or((FilterKind::None, 0))
     }
 
-    /// Scans the heap.
+    /// Scans the heap; the live rows of `range`
+    /// ([`build_scan`](super::heap::build_scan)).
     fn scan(
         &self,
         range: ScanRange,
         each: &mut dyn FnMut(IndexRow<'_>, bool),
-    ) {
+    ) -> f64 {
         // SAFETY: the relations are open and locked (`BuildCtx`).
         unsafe {
             super::heap::build_scan(
@@ -290,7 +291,7 @@ impl BuildCtx<'_> {
                 self.half,
                 range,
                 each,
-            );
+            )
         }
     }
 
@@ -330,6 +331,9 @@ struct Counted {
     count: Count,
     /// The random blocks it read, or `None` for every block.
     chosen: Option<Vec<u32>>,
+    /// The table's live rows, with a vector or not, if it read every
+    /// block.
+    heap_rows: Option<f64>,
     /// The table's rows with a vector, and the live ones.
     rows: u64,
     live: u64,
@@ -365,6 +369,8 @@ struct Encoded {
     counts: Vec<u32>,
     nulls: u32,
     total: u64,
+    /// The table's live rows, with a vector or not.
+    heap_rows: f64,
 }
 
 /// What the write left: for calibration, and the row total for
@@ -379,7 +385,8 @@ struct Written {
 }
 
 /// The `ambuild` body (module docs). Returns `(heap_tuples,
-/// index_tuples)` for `IndexBuildResult`. `concurrent_copy` runs
+/// index_tuples)` for `IndexBuildResult`: Postgres stores them as the
+/// table's and the index's `reltuples`. `concurrent_copy` runs
 /// where the build is a `REINDEX CONCURRENTLY`'s copy.
 ///
 /// # Safety
@@ -443,8 +450,15 @@ pub(crate) unsafe fn build_index(
         train(&ctx, &counted, &plan, held.as_ref(), &mut phases);
     let calibration =
         decide_calibration(&ctx, &counted, &plan, &trained);
-    let (encoded, pass) =
-        encode(&ctx, &trained.km, held, &calibration, &mut phases);
+    let (encoded, pass) = encode(
+        &ctx,
+        &trained.km,
+        &counted,
+        held,
+        &calibration,
+        &mut phases,
+    );
+    let heap_rows = encoded.heap_rows;
     let written = write_index(
         &ctx,
         encoded,
@@ -466,7 +480,7 @@ pub(crate) unsafe fn build_index(
     }
     phases.report();
 
-    (total as f64, total as f64)
+    (heap_rows, total as f64)
 }
 
 /// Raises for more dimensions than a centroid page holds. Checked

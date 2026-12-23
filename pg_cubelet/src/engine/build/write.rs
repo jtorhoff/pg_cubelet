@@ -63,6 +63,7 @@ pub(super) fn write_index(
         counts,
         nulls,
         total,
+        heap_rows: _,
     } = encoded;
     let (idx, dim_n) = (ctx.idx, ctx.dim_n);
     let (code_bytes, has_filter) = (ctx.code_bytes, ctx.has_filter());

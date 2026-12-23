@@ -19,7 +19,7 @@ use crate::engine::{
 };
 
 use super::{
-    BuildCtx, Encoded, RowCount, calibration::Calibration,
+    BuildCtx, Counted, Encoded, RowCount, calibration::Calibration,
     check_rows, hooks::test_sort_memory, phases::Phases,
 };
 
@@ -28,6 +28,7 @@ use super::{
 pub(super) fn encode<'q>(
     ctx: &BuildCtx,
     km: &KMeans,
+    counted: &Counted,
     held: Option<HeldRows>,
     calibration: &'q Calibration<'q>,
     phases: &mut Phases,
@@ -126,27 +127,35 @@ pub(super) fn encode<'q>(
         check_for_interrupts();
         phases.sample();
     };
-    match &held {
+    let heap_rows = match &held {
         Some(held) => {
             for batch in held.batches() {
                 process(batch);
             }
+
+            // internal: only a count of every block holds the rows.
+            counted.heap_rows.expect("a held table's row count")
         }
         None => {
             let batch_rows = ctx.batch_rows;
             let mut batch = Batch::with_capacity(dim_n, batch_rows);
-            ctx.scan(ScanRange::Table, &mut |row, alive| {
-                if let Some((entry, vector)) = ctx.read(&row, alive) {
-                    batch.push(entry, &vector);
-                    if batch.len() >= batch_rows {
-                        process(&batch);
-                        batch.clear();
+            let rows =
+                ctx.scan(ScanRange::Table, &mut |row, alive| {
+                    if let Some((entry, vector)) =
+                        ctx.read(&row, alive)
+                    {
+                        batch.push(entry, &vector);
+                        if batch.len() >= batch_rows {
+                            process(&batch);
+                            batch.clear();
+                        }
                     }
-                }
-            });
+                });
             process(&batch);
+
+            rows
         }
-    }
+    };
     drop(held);
     phases.end("scan");
 
@@ -157,6 +166,7 @@ pub(super) fn encode<'q>(
             counts,
             nulls,
             total,
+            heap_rows,
         },
         pass,
     )

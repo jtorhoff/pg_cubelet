@@ -322,8 +322,12 @@ fn fill_sampler(
     };
 
     match &counted.chosen {
-        None => ctx
-            .scan(ScanRange::InOrder { progress: false }, &mut each),
+        None => {
+            ctx.scan(
+                ScanRange::InOrder { progress: false },
+                &mut each,
+            );
+        }
         Some(chosen) => ctx.scan_chosen(chosen, &mut each),
     }
 }

@@ -785,7 +785,8 @@ pub(crate) enum ScanRange {
 /// `range`, handing `each` every row it indexes and whether that row
 /// is alive: a dead one (an older snapshot may still see it, or this
 /// transaction deleted it) is indexed too, but no new scan returns
-/// it.
+/// it. Returns the live rows of `range` as Postgres counts them for
+/// `pg_class.reltuples`, those without a vector included.
 ///
 /// # Safety
 /// `heap`, `index` and `info` are what Postgres handed `ambuild`,
@@ -800,7 +801,7 @@ pub(crate) unsafe fn build_scan(
     half: bool,
     range: ScanRange,
     mut each: impl FnMut(IndexRow<'_>, bool),
-) {
+) -> f64 {
     struct State<'a> {
         each: EachRow<'a>,
         table: pg_sys::Oid,
@@ -860,7 +861,7 @@ pub(crate) unsafe fn build_scan(
                 (false, false, start, count)
             }
         };
-        pg_sys::table_index_build_range_scan(
+        let rows = pg_sys::table_index_build_range_scan(
             heap,
             index,
             info,
@@ -879,6 +880,7 @@ pub(crate) unsafe fn build_scan(
                 stats.counts.numscans -= 1;
             }
         }
+        rows
     }
 }
 
