@@ -354,8 +354,10 @@ pub(crate) struct Sampler {
     /// Live rows offered so far.
     seen: usize,
     /// Holds each k-means row normalized: a cosine index's rows
-    /// are of any norm, and about a center only their directions
-    /// are near together. Each then weighs the same.
+    /// are of any norm, and a long one would pull its centroid
+    /// harder than the rest (spherical k-means is of unit rows,
+    /// Dhillon & Modha 2001). About a center, too, only their
+    /// directions are near together.
     unit: bool,
     /// The first batch.
     sample: Sample,

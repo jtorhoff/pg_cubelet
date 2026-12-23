@@ -182,6 +182,12 @@ pg_pinecone's history.
   a unit vector already (its squared norm within 1e-6 of 1) as it is: pre-normalized embeddings are encoded
   and scored bit for bit as stored. Others are scaled by `1 / |v|`, a last-place bit off the quotient at
   most. No reindex: codes written before estimate as well, and the rescore reads the table's vectors.
+- **A cosine index's lists no longer lean towards its longest rows.** K-means trained on the rows as stored,
+  so a row pulled its list's centroid in proportion to its norm, though cosine ignores norms. A cosine index
+  now trains on normalized rows. For recall@10 0.95 a scan of the old lists read 5% more rows on GloVe (25-d,
+  1.18M rows, whose norms vary by about a quarter), 1% fewer on NYTimes (16-d, 290,000 rows), and 24% more on
+  GloVe's directions with one row in a hundred 100 times as long as the rest. No reindex is needed; a
+  `REINDEX` gets the new lists.
 - **A build holds its k-means sample at a byte a component.** A sample of 32 dimensions or more holds each
   row as an 8-bit float a component (E3M4: 3 exponent and 4 mantissa bits, with a power-of-two scale a
   row): about 80 MB for a full batch of 100,000 rows at 768 dimensions, against about 310 MB of `f32`s. A
@@ -190,12 +196,12 @@ pg_pinecone's history.
   the center is the median, a component at a time, of 256 live rows the count keeps at random. E3M4 moves a
   row by about 2^-5 of that length at most, so an offset the rows share does not round them away, nor do a
   few huge rows or a group far from the rest. Rows far from both the center and the origin round by the
-  nearer's distance, and beside a component far larger than the rest the others round more coarsely. For a
-  cosine index the rows of such a sample are normalized first, so each weighs the same. A column of fewer
-  dimensions keeps its own values: there the rows of one of many lists lie close next to that rounding, and
-  E3M4 saves less. Only the sample is rounded: the codes, calibration and the rescore read the table's
-  exact vectors, so only where the centroids land moves. NEON and AVX2 convert the rows, and
-  `cubelet.doctor()`'s `cpu_paths` names the path. No reindex.
+  nearer's distance, and beside a component far larger than the rest the others round more coarsely. A
+  column of fewer dimensions keeps its own values (normalized, as `f32`s, for a cosine index): there the
+  rows of one of many lists lie close next to that rounding, and E3M4 saves less. Only the sample is
+  rounded: the codes, calibration and the rescore read the table's exact vectors, so only where the
+  centroids land moves. NEON and AVX2 convert the rows, and `cubelet.doctor()`'s `cpu_paths` names the
+  path. No reindex.
 - **One way to refuse an index of another format, and no `reindex_native_indexes()`.** A later format
   keeps reading and writing every format a release wrote, as btree and GIN do, so an upgrade refuses no
   index. An index of a format or page layout this build does not read (a newer release's after a

@@ -1133,19 +1133,23 @@ fn a_sample_in_batches_recalls_as_one_batch_does() {
 /// that `KMeans::train_batches` gives the table's rows in the
 /// sample's order, a batch at a time: each batch is read back from
 /// the sort as it was drawn, and reaches the centroids. A `vector`
-/// by L2 and by cosine, and a `halfvec`'s own values.
+/// and a `halfvec` by L2 and by cosine, held as their own values,
+/// or for a cosine index normalized, as `f32`s.
 #[pg_test]
 fn a_build_in_batches_trains_as_its_batches_do() {
     use crate::engine::{
-        build::{TEST_BATCH_ROWS, TEST_OWN_SAMPLE},
+        build::TEST_BATCH_ROWS,
+        distance,
         kmeans::{
             KMeans, MAX_ITERATIONS, default_n_lists, draw_sample,
         },
         metric::Metric,
+        rows::{Held, MIN_E3M4_DIM, Sample},
     };
     install_am_opclasses();
     let (table, n, dim, batch, seed) =
-        ("batches_oracle", 6_000, 32, 500, 5);
+        ("batches_oracle", 6_000, 24, 500, 5);
+    assert!(dim < MIN_E3M4_DIM, "premise, own values");
     stream_table("batches_source", dim, n);
     Spi::run(&format_sql(
         r#"
@@ -1183,11 +1187,14 @@ fn a_build_in_batches_trains_as_its_batches_do() {
         ("embedding", "vector_l2_ops", Metric::L2),
         ("embedding", "vector_cosine_ops", Metric::Cosine),
         ("h", "halfvec_l2_ops", Metric::L2),
+        ("h", "halfvec_cosine_ops", Metric::Cosine),
     ] {
-        let rows = rows_of(column);
+        let mut rows = rows_of(column);
         assert_eq!(rows.len(), n, "{column}");
+        if metric == Metric::Cosine {
+            rows.iter_mut().for_each(|row| distance::normalize(row));
+        }
         TEST_BATCH_ROWS.set(Some(batch));
-        TEST_OWN_SAMPLE.set(true);
         let create = format_sql(
             "CREATE INDEX %I ON %I USING cubelet (%I %I) WITH (seed \
              = %L)",
@@ -1197,7 +1204,6 @@ fn a_build_in_batches_trains_as_its_batches_do() {
             Spi::run(&create).expect("create index");
         });
         TEST_BATCH_ROWS.set(None);
-        TEST_OWN_SAMPLE.set(false);
         let said =
             format!("trained on {n} rows in batches of {batch}");
         assert!(
@@ -1206,11 +1212,14 @@ fn a_build_in_batches_trains_as_its_batches_do() {
         );
         let built = rq_decode(&format!("{table}_idx"), false);
         let (places, rng) = draw_sample(n, n, seed);
+        let held = Held::native(ops == "halfvec_l2_ops");
         let mut batches = places.chunks(batch).map(|places| {
-            places
-                .iter()
-                .map(|&place| rows[place].as_slice())
-                .collect::<Vec<&[f32]>>()
+            let mut sample = Sample::zeroed(held, dim, places.len());
+            for (at, &place) in places.iter().enumerate() {
+                sample.set(at, &rows[place]);
+            }
+
+            sample
         });
         let mut first = batches.next().expect("a batch");
         let trained = KMeans::train_batches(

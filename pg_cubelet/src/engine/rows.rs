@@ -1,6 +1,7 @@
 //! A batch of the k-means sample, held as the column's own values:
-//! a `vector`'s `f32`s or a `halfvec`'s FP16s ([`FP16`]). A sample
-//! of [`MIN_E3M4_DIM`] dimensions or more is held as E3M4 bytes
+//! a `vector`'s `f32`s or a `halfvec`'s FP16s ([`FP16`]), or for a
+//! cosine index normalized, as `f32`s for either. A sample of
+//! [`MIN_E3M4_DIM`] dimensions or more is held as E3M4 bytes
 //! instead, whatever the memory: a quarter of an `f32` row, so a
 //! batch is more rows where a full one does not fit ([`Fit`]).
 //! Each row is held less a center the count drew or as it is,
@@ -87,7 +88,8 @@ pub(crate) struct Fit {
 }
 
 impl Fit {
-    /// Of `live` rows of a `half` column, in `memory` bytes.
+    /// Of `live` rows whose own values are FP16s if `half`, in
+    /// `memory` bytes.
     pub(crate) fn of(
         half: bool,
         live: usize,
