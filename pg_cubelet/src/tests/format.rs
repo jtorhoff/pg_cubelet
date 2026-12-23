@@ -1138,9 +1138,9 @@ fn scan_nan_estimated_distance_never_errors_the_scan() {
 
 /// A row at a NaN distance (`inf - inf` in the dot product) comes
 /// last from both exact scans: a flat index's and a selective
-/// filter's. x86 gives that NaN a sign bit and
-/// aarch64 does not, and inner product negates it, so one metric or
-/// the other has the negative one `total_cmp` alone would put first.
+/// filter's. x86 gives that NaN a sign bit and aarch64 does not, and
+/// inner product negates it, so one metric or the other has the
+/// negative one `total_cmp` alone would put first.
 #[pg_test]
 fn exact_scans_return_a_row_at_a_nan_distance_last() {
     install_am_opclasses();

@@ -233,7 +233,8 @@ unsafe extern "C-unwind" fn aminsert(
         };
         crate::engine::insert::insert_row(
             idx,
-            (vector, row.filter_value()),
+            vector,
+            row.filter_value(),
             pgrx::itemptr::item_pointer_get_both(*heap_tid),
             &meta,
             // A flat index past its threshold: the worker's round

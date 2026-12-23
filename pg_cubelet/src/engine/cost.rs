@@ -145,7 +145,7 @@ fn seqscan_cost(
 /// heap's own are TOAST pages (none when `STORAGE PLAIN` keeps them
 /// in the heap): the seqscan reads them for every qualifying row and
 /// the planner counts none, `seq_page_cost` each here. The rescore
-/// detoasts its pool too, priced in [`clustered`], so only the
+/// detoasts its pool too, priced in [`before_scaling`], so only the
 /// seqscan's fetches beyond the pool count: a scan that rescores
 /// every match keeps its price.
 ///
@@ -184,14 +184,14 @@ pub(crate) fn estimate(
     inputs: &CostInputs,
     costs: &PlannerCosts,
 ) -> (f64, f64, f64) {
-    let (startup, total, pages) = clustered(inputs, costs);
+    let (startup, total, pages) = before_scaling(inputs, costs);
     let share = seqscan_priced_share(inputs, costs);
 
     (startup * share, total * share, pages)
 }
 
 /// [`estimate`] before the seqscan's unpriced detoasts scale it.
-fn clustered(
+fn before_scaling(
     inputs: &CostInputs,
     costs: &PlannerCosts,
 ) -> (f64, f64, f64) {
@@ -243,9 +243,12 @@ pub(crate) struct Plan {
 
 /// The [`Plan`] for a path on `meta`. `planned` is what a pushed key
 /// gets ([`super::scan::plan::filtered_mode`]): mode L reads every
-/// list and rescores every match, as a scan of a flat index does
-/// without a key; otherwise the scan's own pool and probe
-/// count ([`batch`]).
+/// list and rescores every match; otherwise the scan's own pool and
+/// probe count ([`batch`]).
+///
+/// A flat index is priced as rescoring every row, key or not: the
+/// stats page was drawn from the few rows its build saw, and its
+/// estimate errs low (for an index made on an empty table, 0).
 pub(crate) fn plan(
     meta: &MetaPage,
     planner_rows: f64,
@@ -254,11 +257,11 @@ pub(crate) fn plan(
 ) -> Plan {
     let rows = rows(meta, planner_rows);
     let (pool, nprobe) = match planned {
+        _ if meta.is_flat => (rows.ceil() as u32, meta.n_lists),
         Some(PlannedFilter {
             mode: ScanMode::L,
             fraction,
         }) => ((fraction * rows).ceil() as u32, meta.n_lists),
-        None if meta.is_flat => (rows.ceil() as u32, meta.n_lists),
         _ => {
             let Batch { pool, nprobe } =
                 batch(meta, pushed_key, For::Planner);
@@ -490,7 +493,8 @@ mod tests {
         };
         // Before the seqscan's share scales it: one heap size for
         // every width here.
-        let cost = |dim, bytes| clustered(&mk(dim, bytes), &costs).1;
+        let cost =
+            |dim, bytes| before_scaling(&mk(dim, bytes), &costs).1;
         let (narrow, wide) = (cost(128, 4), cost(768, 4));
         assert!(
             wide > narrow,
@@ -639,7 +643,7 @@ mod tests {
             let inputs =
                 out_of_line_768(rows, heap_pages, n_lists, nprobe);
             let seq = seqscan_equivalent(rows, heap_pages, &costs);
-            let unscaled = clustered(&inputs, &costs);
+            let unscaled = before_scaling(&inputs, &costs);
             assert!(
                 unscaled.1 > seq,
                 "premise at {rows} rows: the seqscan is priced \
@@ -673,7 +677,7 @@ mod tests {
     fn inline_vectors_keep_their_price() {
         let costs = default_costs();
         let unscaled = |inputs: &CostInputs| {
-            estimate(inputs, &costs) == clustered(inputs, &costs)
+            estimate(inputs, &costs) == before_scaling(inputs, &costs)
         };
         assert!(unscaled(&out_of_line_768(
             10_000.0, 5_000.0, 100, 8
@@ -703,7 +707,7 @@ mod tests {
 
             estimate(&inputs, &costs).1
         };
-        let unscaled = clustered(&table(), &costs).1;
+        let unscaled = before_scaling(&table(), &costs).1;
         assert!(qualifying(1.0) < qualifying(0.01));
         // 200 rows: the TOAST pages of the 100 beyond the pool.
         let priced = 148.0 + 20_000.0 * (0.01 + 0.0025);
@@ -733,7 +737,7 @@ mod tests {
             ..million_by_768(1000, 300_000)
         };
         let mode_l = estimate(&keyed, &costs);
-        assert_eq!(mode_l, clustered(&keyed, &costs));
+        assert_eq!(mode_l, before_scaling(&keyed, &costs));
         let seqscan = filtered_seqscan_equivalent(
             1_000_000.0,
             heap_pages,
@@ -762,7 +766,7 @@ mod tests {
 
             estimate(&inputs, &costs).1
         };
-        let unscaled = clustered(&table(), &costs).1;
+        let unscaled = before_scaling(&table(), &costs).1;
         let priced = 148.0 + 20_000.0 * (0.01 + 0.0025);
         let unpriced = (2_000.0 * 3080.0 / 8168.0 - 148.0)
             * (2_000.0 - 100.0)
@@ -784,7 +788,7 @@ mod tests {
         assert!(startup.is_finite() && total.is_finite());
         assert_eq!(
             estimate(&empty, &costs),
-            clustered(&empty, &costs)
+            before_scaling(&empty, &costs)
         );
     }
 

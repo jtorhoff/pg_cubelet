@@ -572,7 +572,9 @@ fn an_init_fork_is_what_an_empty_table_builds() {
         ("keyed", 700, "embedding vector_cosine_ops, tenant"),
     ] {
         let mut forks = Vec::new();
-        for (kind, held) in [("empty", 0), ("full", rows)] {
+        for (kind, fork, held) in
+            [("empty", "main", 0), ("full", "init", rows)]
+        {
             let table = format!("init_{name}_{rows}_{kind}");
             let index = format!("{table}_idx");
             run_fmt(
@@ -606,14 +608,7 @@ fn an_init_fork_is_what_an_empty_table_builds() {
                 &[&index, &table, &columns],
             );
             assert_eq!(index_meta(&index).is_flat, held == 0);
-            forks.push(fork_pages(
-                &index,
-                if kind == "empty" {
-                    "main"
-                } else {
-                    "init"
-                },
-            ));
+            forks.push(fork_pages(&index, fork));
         }
         assert_eq!(forks[0].len(), forks[1].len(), "{name}, {rows}");
         assert!(forks[0] == forks[1], "{name}, {rows} rows");

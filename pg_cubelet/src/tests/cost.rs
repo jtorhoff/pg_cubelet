@@ -112,6 +112,66 @@ fn am_costestimate_seqscan_still_wins_on_a_tiny_flat_table() {
     );
 }
 
+/// A flat index is priced for the rescore of every row it may hold,
+/// past the default pool too, and with a key its build never saw: the
+/// index was made on an empty table, so its stats page puts every
+/// key's share at 0. The seqscan wins either way.
+#[pg_test]
+fn am_costestimate_prices_a_grown_flat_index_for_every_row() {
+    install_am_opclasses();
+    let table = "am_cost_grown";
+    let index = format!("{table}_idx");
+    let (n, dim) = (1_500, 768);
+    run_fmt(
+        r#"
+            CREATE TABLE %I (
+                id BIGINT,
+                embedding VECTOR(%L),
+                tenant INTEGER
+            )
+        "#,
+        &[&table, &dim],
+    );
+    run_fmt(
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops, tenant)",
+        &[&index, &table],
+    );
+    let vectors = gaussian_mixture(79, n, dim, 16, SEPARATION_768D);
+    insert_in_chunks(
+        table,
+        "id, embedding, tenant",
+        &vectors,
+        |_| ", 1".to_string(),
+    );
+    run_fmt("ANALYZE %I", &[&table]);
+    let meta = index_meta(&index);
+    assert!(meta.is_flat);
+    for pushed_key in [false, true] {
+        let plan = crate::engine::cost::plan(
+            &meta, n as f64, pushed_key, None,
+        );
+        assert_eq!(plan.rescored_rows(), n as f64);
+    }
+
+    // Deliberately NO `SET enable_seqscan = off`.
+    let q = vector_literal(&vectors[7]);
+    for quals in ["", "WHERE tenant = 1"] {
+        let plan = explain_lines(&format_sql(
+            r#"
+                SELECT id
+                FROM %I
+                %s
+                ORDER BY embedding <-> %L::VECTOR
+                LIMIT 10
+            "#,
+            &[&table, &quals, &q],
+        ))
+        .join("\n");
+        assert!(plan.contains("Seq Scan"), "{quals}: {plan}");
+    }
+}
+
 /// A seqscan of vectors stored out of line is priced without its
 /// TOAST fetches, one per row: the planner must still pick the lists,
 /// at default settings (#78: it ran the seqscan, 4 times slower at

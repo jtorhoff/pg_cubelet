@@ -89,14 +89,12 @@ pub(crate) fn filtered_mode(
     let fraction = estimate_fraction(index, meta, point);
     let mode = if meta.is_flat {
         ScanMode::L
+    } else if let Some(forced) = forced_scan_mode() {
+        forced
+    } else if fraction <= MODE_L_THRESHOLD.get() {
+        ScanMode::L
     } else {
-        forced_scan_mode().unwrap_or(
-            if fraction <= MODE_L_THRESHOLD.get() {
-                ScanMode::L
-            } else {
-                ScanMode::H
-            },
-        )
+        ScanMode::H
     };
 
     PlannedFilter { mode, fraction }

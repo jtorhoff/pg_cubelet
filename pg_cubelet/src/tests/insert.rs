@@ -273,7 +273,8 @@ fn a_flat_index_returns_rows_after_a_hot_update() {
                 embedding VECTOR(3),
                 tenant INTEGER,
                 note TEXT
-            ) WITH (fillfactor = 50);
+            )
+            WITH (fillfactor = 50);
 
             INSERT INTO flat_hot
             SELECT
@@ -312,6 +313,10 @@ fn a_flat_index_returns_rows_after_a_hot_update() {
         let found = filtered_nearest_ids(
             "flat_hot", where_sql, &query, 100, false,
         );
+        // By the index: a sort over the primary key's scan would
+        // find every row too.
+        assert_eq!(last_scan_mode(), "l", "{where_sql}");
+        assert_eq!(scan_stats().rescored, rows as i64, "{where_sql}");
         assert_eq!(found.len(), rows, "{where_sql}");
         assert_eq!(found[0], 20, "{where_sql}");
         assert_eq!(
@@ -403,7 +408,8 @@ fn the_insert_that_outgrows_a_flat_index_hands_over_its_rows() {
     for (i, vector) in vectors.iter().enumerate().skip(50) {
         crate::engine::insert::insert_row(
             rel,
-            (vector.clone(), None),
+            vector.clone(),
+            None,
             (0, i as u16 + 1),
             &meta,
             |rows| outgrown.push((i, rows)),

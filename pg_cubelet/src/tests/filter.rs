@@ -790,6 +790,12 @@ fn am_filtered_flat_bootstrap_is_exact() {
         );
         assert_eq!(last_scan_mode(), "l");
     }
+
+    // Without a key the NULL tenants' rows are there too.
+    let mut all = nearest_ids(table, &vectors[0], n, false);
+    assert_eq!(last_scan_mode(), "l");
+    all.sort_unstable();
+    assert_eq!(all, (1..=n as i64).collect::<Vec<_>>());
 }
 
 /// VACUUM's list-page sweep on format-v3 pages: surviving records

@@ -1,5 +1,5 @@
-//! Exact distance/similarity math shared by k-means training,
-//! exact-rescore, and the small-N bootstrap's brute-force scan.
+//! Exact distance/similarity math shared by k-means training and
+//! exact-rescore.
 //! Sign/scale conventions match pgvector's own operators exactly (not
 //! just "some sensible distance") since the tests compare the
 //! engine's output order/values against `ORDER BY col <-> $1` etc.

@@ -93,7 +93,8 @@ pub(crate) struct Retired;
 /// `small_n_threshold`.
 pub(crate) fn insert_row(
     idx: Index,
-    (vector, filter): (Vec<f32>, Option<i64>),
+    vector: Vec<f32>,
+    filter: Option<i64>,
     heap_tid: (pg_sys::BlockNumber, pg_sys::OffsetNumber),
     meta: &MetaPage,
     outgrown: impl FnOnce(FlatRows),

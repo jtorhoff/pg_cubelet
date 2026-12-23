@@ -103,7 +103,8 @@ pub(crate) static SCAN_FRACTION_OVERRIDE: GucSetting<f64> =
 pub(crate) static SCAN_PRUNE: GucSetting<bool> =
     GucSetting::<bool>::new(true);
 /// `SHOW cubelet.mode_l_threshold`'s default — the two-mode filtered
-/// scan's selectivity boundary (`scan` module docs): estimated
+/// scan's selectivity boundary on an index with lists (`scan` module
+/// docs; a flat index always runs mode L): estimated
 /// qualifying fraction at or below this runs mode L (filter-first
 /// exact), above it mode H (IVF probe + in-loop filter). 0.01: mode
 /// L's cost grows with the matching rows (1M x 768-d: 76 ms at 1%,
@@ -113,7 +114,8 @@ pub(crate) static MODE_L_THRESHOLD: GucSetting<f64> =
     GucSetting::<f64>::new(0.01);
 /// `cubelet.force_scan_mode`: `auto` (the boot value: the estimate
 /// against `cubelet.mode_l_threshold`), `l` or `h`. Overrides the
-/// stats sketch where it misleads (`engine::stats`).
+/// stats sketch where it misleads (`engine::stats`). A flat index
+/// runs `l` whatever it says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PostgresGucEnum)]
 pub(crate) enum ForceScanMode {
     #[name = c"auto"]
@@ -325,7 +327,7 @@ pub(crate) fn init() {
         c"Estimated filter selectivity at or below which a filtered \
           pg_cubelet scan uses mode L (filter-first exact scan, \
           recall 1.0) instead of mode H (IVF probe with in-loop \
-          filtering).",
+          filtering). A flat index always uses mode L.",
         c"",
         &MODE_L_THRESHOLD,
         0.0,
@@ -337,7 +339,7 @@ pub(crate) fn init() {
         c"cubelet.force_scan_mode",
         c"Forces every filtered pg_cubelet scan's mode: 'auto' \
           (selectivity estimate vs cubelet.mode_l_threshold), 'l', \
-          or 'h'.",
+          or 'h'. A flat index always uses 'l'.",
         c"",
         &FORCE_SCAN_MODE,
         GucContext::Userset,
