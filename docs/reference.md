@@ -424,3 +424,10 @@ Every error carries a SQLSTATE and, where there is a next step, a HINT line with
   or `CREATE INDEX ... USING cubelet (col opclass, filter_col)`. A scan pushes `WHERE filter_col = v`
   into the list scan, compared per record (no bitmap); every other qual runs after the index returns a
   batch (see [Iterative scan](#iterative-scan)).
+- **Do not give the filter column a nondeterministic collation in the index**, as in `(embedding vector_l2_ops,
+  tag COLLATE ci)` with an ICU collation made with `deterministic = false`. A text filter is matched by a hash
+  of its bytes, so a filtered search in that collation silently leaves out the rows that differ in bytes but
+  compare equal (`Acme` and `ACME`). `CREATE INDEX` refuses such a collation on the table's column, but does
+  not look at one the index sets itself. For matches that ignore case, add a stored generated column
+  (`ALTER TABLE items ADD COLUMN tag_lower text GENERATED ALWAYS AS (lower(tag)) STORED`), index that, and
+  filter by `tag_lower = lower('Acme')`.

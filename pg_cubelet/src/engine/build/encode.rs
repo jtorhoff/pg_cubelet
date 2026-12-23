@@ -28,7 +28,7 @@ use super::{
 pub(super) fn encode<'q>(
     ctx: &BuildCtx,
     km: &KMeans,
-    held: Option<HeldRows>,
+    held: Option<(HeldRows, f64)>,
     calibration: &'q Calibration<'q>,
     phases: &mut Phases,
 ) -> (Encoded, calibrate::ExactPass<'q>) {
@@ -43,7 +43,8 @@ pub(super) fn encode<'q>(
         calibration.queries(),
         parallelism,
     );
-    let held_bytes = held.as_ref().map_or(0, HeldRows::bytes);
+    let held_bytes =
+        held.as_ref().map_or(0, |(rows, _)| rows.bytes());
     let (records_memory, values_memory) = ctx.memory.sorts(
         held_bytes,
         ctx.batch_rows,
@@ -126,27 +127,34 @@ pub(super) fn encode<'q>(
         check_for_interrupts();
         phases.sample();
     };
-    match &held {
-        Some(held) => {
+    let heap_rows = match &held {
+        Some((held, heap_rows)) => {
             for batch in held.batches() {
                 process(batch);
             }
+
+            *heap_rows
         }
         None => {
             let batch_rows = ctx.batch_rows;
             let mut batch = Batch::with_capacity(dim_n, batch_rows);
-            ctx.scan(ScanRange::Table, &mut |row, alive| {
-                if let Some((entry, vector)) = ctx.read(&row, alive) {
-                    batch.push(entry, &vector);
-                    if batch.len() >= batch_rows {
-                        process(&batch);
-                        batch.clear();
+            let rows =
+                ctx.scan(ScanRange::Table, &mut |row, alive| {
+                    if let Some((entry, vector)) =
+                        ctx.read(&row, alive)
+                    {
+                        batch.push(entry, &vector);
+                        if batch.len() >= batch_rows {
+                            process(&batch);
+                            batch.clear();
+                        }
                     }
-                }
-            });
+                });
             process(&batch);
+
+            rows
         }
-    }
+    };
     drop(held);
     phases.end("scan");
 
@@ -157,6 +165,7 @@ pub(super) fn encode<'q>(
             counts,
             nulls,
             total,
+            heap_rows,
         },
         pass,
     )

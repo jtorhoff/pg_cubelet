@@ -66,11 +66,12 @@ fn next_draw(
 /// The `count` phase: rows with a vector and live rows, from every
 /// block or from random ones, and the median of some live rows at
 /// random; a table that fits half the memory is read and held,
-/// returned for the later phases, and never read again.
+/// returned for the later phases with its live rows, and never read
+/// again.
 pub(super) fn count_rows(
     ctx: &BuildCtx,
     phases: &mut Phases,
-) -> (Counted, Option<HeldRows>) {
+) -> (Counted, Option<(HeldRows, f64)>) {
     // SAFETY: `ambuild` holds the table open and locked.
     let table_bytes = unsafe { crate::pg::table_bytes(ctx.heap) };
     // SAFETY: as above.
@@ -134,12 +135,19 @@ pub(super) fn count_rows(
                 }
             }
         };
-        match &chosen {
+        let heap_rows = match &chosen {
             None => {
-                ctx.scan(ScanRange::InOrder { progress }, &mut each)
+                let range = ScanRange::InOrder { progress };
+
+                Some(ctx.scan(range, &mut each))
             }
-            Some(chosen) => ctx.scan_chosen(chosen, &mut each),
-        }
+            Some(chosen) => {
+                ctx.scan_chosen(chosen, &mut each);
+
+                None
+            }
+        };
+        let held = held.zip(heap_rows);
         let read_blocks =
             chosen.as_ref().map_or(blocks, |c| c.len() as u32);
         let (rows, live) = count.table(read_blocks, blocks);
@@ -175,7 +183,7 @@ pub(super) fn count_rows(
         counted.chosen.as_ref().map_or(blocks, |c| c.len() as u32)
     );
     match &held {
-        Some(rows) => debug1!(
+        Some((rows, _)) => debug1!(
             "pg_cubelet: build holds the table's rows ({} bytes)",
             rows.bytes()
         ),

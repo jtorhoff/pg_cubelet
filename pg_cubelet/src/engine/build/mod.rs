@@ -274,12 +274,13 @@ impl BuildCtx<'_> {
         self.filter.unwrap_or((FilterKind::None, 0))
     }
 
-    /// Scans the heap.
+    /// Scans the heap; the live rows of `range`
+    /// ([`build_scan`](super::heap::build_scan)).
     fn scan(
         &self,
         range: ScanRange,
         each: &mut dyn FnMut(IndexRow<'_>, bool),
-    ) {
+    ) -> f64 {
         // SAFETY: the relations are open and locked (`BuildCtx`).
         unsafe {
             super::heap::build_scan(
@@ -290,7 +291,7 @@ impl BuildCtx<'_> {
                 self.half,
                 range,
                 each,
-            );
+            )
         }
     }
 
@@ -365,6 +366,8 @@ struct Encoded {
     counts: Vec<u32>,
     nulls: u32,
     total: u64,
+    /// The table's live rows, with a vector or not.
+    heap_rows: f64,
 }
 
 /// What the write left: for calibration, and the row total for
@@ -379,7 +382,8 @@ struct Written {
 }
 
 /// The `ambuild` body (module docs). Returns `(heap_tuples,
-/// index_tuples)` for `IndexBuildResult`. `concurrent_copy` runs
+/// index_tuples)` for `IndexBuildResult`: Postgres stores them as the
+/// table's and the index's `reltuples`. `concurrent_copy` runs
 /// where the build is a `REINDEX CONCURRENTLY`'s copy.
 ///
 /// # Safety
@@ -439,12 +443,18 @@ pub(crate) unsafe fn build_index(
 
     let (counted, held) = count_rows(&ctx, &mut phases);
     let plan = plan_calibration(&ctx, &counted);
-    let trained =
-        train(&ctx, &counted, &plan, held.as_ref(), &mut phases);
+    let trained = train(
+        &ctx,
+        &counted,
+        &plan,
+        held.as_ref().map(|(rows, _)| rows),
+        &mut phases,
+    );
     let calibration =
         decide_calibration(&ctx, &counted, &plan, &trained);
     let (encoded, pass) =
         encode(&ctx, &trained.km, held, &calibration, &mut phases);
+    let heap_rows = encoded.heap_rows;
     let written = write_index(
         &ctx,
         encoded,
@@ -466,7 +476,7 @@ pub(crate) unsafe fn build_index(
     }
     phases.report();
 
-    (total as f64, total as f64)
+    (heap_rows, total as f64)
 }
 
 /// Raises for more dimensions than a centroid page holds. Checked
