@@ -62,12 +62,19 @@ pg_pinecone's history.
     `cubelet.index_drift` stays, as a report.
   - `cubelet.doctor()` warns while an index is scheduled and `track_counts` is off, which leaves searches
     uncounted.
-- **The maintenance worker waits for no other transaction long.** Each index is checked in a transaction of its
-  own, and what another one holds (the index, its table, its schedule) is passed over, said once in the server
-  log and asked again in a later round; only a rebuild waits, as the database's `lock_timeout` says, and a drop
-  of a dead copy, 5 s at most. The worker runs without `transaction_timeout`, as autovacuum does. An index that
-  its owner rebuilt or unscheduled while the rebuilds before it ran is left out. Each failed attempt is a line
-  in the server log.
+- **The maintenance worker waits for no other transaction long.** Each index is checked in a transaction of
+  its own, and what another one holds (the index, its table, its schedule) is passed over, said once in the
+  server log and asked again in a later round; only a rebuild waits, 10 minutes for each transaction or as the
+  database's `lock_timeout` says, and a drop of a dead copy, 5 s at most. A rebuild that gave up is tried
+  again after 10 minutes, then 20 and so on up to a day (`retry_after` in `cubelet.maintenance_status()`), and
+  first drops the copy it left, so copies do not pile up behind a long `pg_dump`. The worker runs without
+  `transaction_timeout`, as autovacuum does. An index that its owner rebuilt or unscheduled while the rebuilds
+  before it ran is left out. Each failed attempt is a line in the server log.
+- **No role can keep the maintenance worker from a database.** The lock that lets one worker in was an advisory
+  lock, which any role may take, from any database: it stopped the maintenance of every index there. It is now
+  one that SQL cannot take.
+- **The maintenance worker runs in a database that is not UTF-8.** An index name or an error message that is not
+  ASCII ended it in every round, the rest of which was left undone.
 - **Hints that show a query of your table say to run it as the table's owner**, not as a superuser: a view put
   in the table's place would run its functions as whoever reads it.
 - **`pg_stat_user_indexes.idx_scan` counts the searches of a pg_cubelet index.** It stayed 0.

@@ -907,7 +907,8 @@ fn the_workers_schedule_spares_an_invalid_or_scheduled_index() {
     assert_eq!(schedule("late_scheduled_idx"), None);
     assert_eq!(schedules_where("debt_threshold = 9"), 1);
     assert_eq!(schedules_where("TRUE"), 1);
-    let name = schedule("late_plain_idx").expect("scheduled");
+    let name =
+        schedule("late_plain_idx").expect("scheduled").to_string();
     assert!(name.ends_with("late_plain_idx"), "{name}");
     assert_eq!(
         schedules_where(
@@ -2010,7 +2011,7 @@ fn a_check_that_deadlocks_is_passed_over() {
             r#"
                 SELECT due IS NULL
                 FROM cubelet._maintenance_attempt(
-                    'deadlocked_idx'::REGCLASS, TRUE, NULL)
+                    'deadlocked_idx'::REGCLASS, TRUE, NULL, 0)
             "#,
         );
         assert_eq!(ended, Ok(Some(passed_over)), "{code}");

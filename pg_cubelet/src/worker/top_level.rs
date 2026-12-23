@@ -2,11 +2,14 @@
 //! would run, outside any function or transaction block: its route
 //! to `REINDEX CONCURRENTLY` (`maintain::concurrent`).
 
-use std::{ffi::CString, panic::AssertUnwindSafe};
+use std::panic::AssertUnwindSafe;
 
 use pgrx::{PgList, pg_sys};
 
-use crate::guard::{self, Caught};
+use crate::{
+    guard::{self, Caught},
+    pg::DbText,
+};
 
 /// Runs the utility statement `sql` as `role` the way
 /// `exec_simple_query` runs a client's: in an unnamed portal,
@@ -14,12 +17,10 @@ use crate::guard::{self, Caught};
 /// triggers fire. Call it outside a transaction. An ERROR comes
 /// back as `Err`, its transaction aborted.
 pub(crate) fn run_top_level(
-    sql: &str,
+    sql: &DbText,
     role: pg_sys::Oid,
 ) -> Result<(), Caught> {
-    // Postgres text (`format_sql`'s output), which holds no NUL.
-    let sql =
-        CString::new(sql).expect("pg_cubelet: NUL in a statement");
+    let sql = sql.as_c_str();
     let mut user = pg_sys::InvalidOid;
     let mut security = 0;
     // SAFETY: reads backend globals and creates a context under

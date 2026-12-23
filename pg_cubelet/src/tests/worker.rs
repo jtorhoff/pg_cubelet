@@ -1,124 +1,38 @@
-// ---- worker/launcher advisory-lock test synchronization ----
-//
-// The singleton-lock tests touch the same cluster-wide advisory locks
-// the real worker uses, and `#[pg_test]`s run in parallel backends
-// (processes), so `TestSerializeGuard` serializes them with a
-// dedicated advisory lock.
-
-/// Dedicated advisory-lock key for [`TestSerializeGuard`] —
-/// distinct from `worker::WORKER_LOCK_MAGIC` itself (the lock
-/// being tested/simulated here), so acquiring this one never
-/// contends with whatever a test is about to do to *that* lock.
-const TEST_SERIALIZE_LOCK_MAGIC: i64 = 0x4342_5453; // b"CBTS"
-
-/// RAII guard for [`TEST_SERIALIZE_LOCK_MAGIC`]: blocks (a plain,
-/// session-scoped `pg_advisory_lock` — not
-/// `pg_try_advisory_lock`) until no other guard-holding test is
-/// mid-flight, and releases on every exit path via `Drop` (which
-/// still runs during a panic's unwind), rather than only after
-/// every assertion in the guarded section happens to pass.
-struct TestSerializeGuard;
-
-impl TestSerializeGuard {
-    fn acquire() -> Self {
-        Spi::run_with_args(
-            "SELECT pg_catalog.pg_advisory_lock($1)",
-            &[TEST_SERIALIZE_LOCK_MAGIC.into()],
-        )
-        .expect("acquire test-serialize lock");
-
-        Self
-    }
-}
-
-impl Drop for TestSerializeGuard {
-    fn drop(&mut self) {
-        // Best-effort: a failure releasing this must never mask
-        // whatever the test itself was already panicking about.
-        let _ = Spi::run_with_args(
-            "SELECT pg_catalog.pg_advisory_unlock($1)",
-            &[TEST_SERIALIZE_LOCK_MAGIC.into()],
-        );
-    }
-}
-
-/// RAII guard for `worker::WORKER_LOCK_MAGIC`. [`Self::acquire`]
-/// takes it with `pg_advisory_lock` to simulate another worker; for a
-/// lock `try_take_singleton_lock` took, construct the unit struct for
-/// its release. Released in `Drop` because the lock is session-scoped
-/// and doesn't roll back with the test.
-struct WorkerLockTestGuard;
-
-impl WorkerLockTestGuard {
-    fn acquire() -> Self {
-        Spi::run_with_args(
-            r#"
-                SELECT pg_catalog.pg_advisory_lock($1, (
-                    SELECT oid::INTEGER
-                    FROM pg_catalog.pg_database
-                    WHERE
-                        datname = pg_catalog.current_database()
-                ))
-            "#,
-            &[crate::worker::WORKER_LOCK_MAGIC.into()],
-        )
-        .expect("acquire worker lock");
-
-        Self
-    }
-}
-
-impl Drop for WorkerLockTestGuard {
-    fn drop(&mut self) {
-        let _ = Spi::run_with_args(
-            r#"
-                SELECT pg_catalog.pg_advisory_unlock($1, (
-                    SELECT oid::INTEGER
-                    FROM pg_catalog.pg_database
-                    WHERE
-                        datname = pg_catalog.current_database()
-                ))
-            "#,
-            &[crate::worker::WORKER_LOCK_MAGIC.into()],
-        );
-    }
-}
-
-/// Single-worker guard: holds this database's advisory lock in this
-/// session first (see `worker::try_take_singleton_lock` for why that
-/// is deterministic from one connection), then asserts the worker's
-/// startup guard refuses to run.
+/// The worker's lock is its database's, held by one worker. SQL's
+/// advisory locks are others, whatever their keys: neither one of
+/// this database nor of another counts, or stops the lock.
 #[pg_test]
-fn worker_singleton_lock_guard_exits_when_already_held() {
-    let _serialize = TestSerializeGuard::acquire();
-    let _worker_lock = WorkerLockTestGuard::acquire();
+fn the_workers_lock_is_not_sqls() {
+    use crate::worker::{
+        WORKER_LOCK_MAGIC, try_take_singleton_lock,
+        worker_lock_held_for,
+    };
 
-    assert!(
-        !crate::worker::try_take_singleton_lock(),
-        "guard must refuse to run while another backend holds the \
-         lock"
-    );
-}
+    let here = crate::pg::current_database();
+    let elsewhere = Spi::get_one::<pg_sys::Oid>(
+        r#"
+            SELECT oid
+            FROM pg_database
+            WHERE
+                datname = 'template1'
+        "#,
+    )
+    .expect("the other database")
+    .unwrap();
+    for database in [here, elsewhere] {
+        Spi::run_with_args(
+            "SELECT pg_advisory_lock($1, $2::INTEGER)",
+            &[WORKER_LOCK_MAGIC.into(), database.into()],
+        )
+        .expect("a lock with the worker's keys");
+        assert!(!worker_lock_held_for(database), "{database}");
+    }
 
-/// The other half of
-/// [`worker_singleton_lock_guard_exits_when_already_held`]:
-/// with nobody holding the lock, the guard both reports success
-/// and actually takes it (so `worker::worker_lock_held` now
-/// sees it granted).
-#[pg_test]
-fn worker_singleton_lock_guard_acquires_when_free() {
-    let _serialize = TestSerializeGuard::acquire();
-    assert!(
-        crate::worker::try_take_singleton_lock(),
-        "guard must succeed when nobody holds the lock"
-    );
-    // Already held by the `try_take_singleton_lock()` call above
-    // — this guard only owns its (eventual) release.
-    let _worker_lock = WorkerLockTestGuard;
-    assert!(
-        crate::worker::worker_lock_held(),
-        "the lock this guard just took must now be visible as held"
-    );
+    assert!(try_take_singleton_lock(), "free");
+    assert!(worker_lock_held_for(here));
+    assert!(!worker_lock_held_for(elsewhere));
+    assert!(!try_take_singleton_lock(), "taken");
+    assert!(worker_lock_held_for(here), "and kept");
 }
 
 /// The worker version guard's skip path, driven as the worker

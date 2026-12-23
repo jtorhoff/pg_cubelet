@@ -380,6 +380,8 @@ mod cubelet {
     /// before a reading. Under 0.05 (0.10 where the tests ran on
     /// rows) it adds no debt. An index dropped since it was scheduled
     /// shows `index_name = '<dropped:OID>'` and `NULL` drift columns.
+    /// `retry_after`: no rebuild before then, as one on its table
+    /// gave up on a lock; else `NULL`.
     #[pg_extern]
     #[allow(clippy::type_complexity)]
     fn maintenance_status() -> TableIterator<
@@ -395,6 +397,7 @@ mod cubelet {
             name!(queue_parked, bool),
             name!(last_error, Option<String>),
             name!(last_maintained_at, Option<TimestampWithTimeZone>),
+            name!(retry_after, Option<TimestampWithTimeZone>),
         ),
     > {
         TableIterator::new(
@@ -411,6 +414,7 @@ mod cubelet {
                         r.queue_parked,
                         r.last_error,
                         r.last_maintained_at,
+                        r.retry_after,
                     )
                 },
             ),

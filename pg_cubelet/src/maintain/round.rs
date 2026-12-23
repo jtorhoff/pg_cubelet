@@ -15,18 +15,19 @@ use pgrx::{prelude::*, spi::Spi};
 use super::{
     carry::kept_copy,
     debt::begin_tests,
-    leftovers::{move_schedule, swapped_out},
+    leftovers::{is_building, move_schedule, swapped_out},
     outgrown::{
         FlatVerdict, Found, WAITS_PER_ROUND, schedule_outgrown,
         verdict,
     },
     table::{
-        Attempt, Outcome, attempt, candidates, count_failure,
-        held_by_another, log_failure, move_to_copy, note_rebuild,
-        purge_gone, record_failure, record_success,
+        Attempt, Failure, Outcome, Pause, attempt, candidates,
+        count_failure, held_by_another, is_put_off, log_failure,
+        move_to_copy, note_rebuild, purge_gone, record_failure,
+        record_success,
     },
 };
-use crate::{guard, spi::format_sql, worker::wake};
+use crate::{guard, pg::DbText, spi::format_sql, worker::wake};
 
 thread_local! {
     /// The indexes (`None`: the round itself) passed over because
@@ -118,6 +119,9 @@ pub(super) fn freed(index: pg_sys::Oid) {
     HELD.with_borrow_mut(|held| held.remove(&Some(index)));
 }
 
+/// Why an index is passed over beside a build ([`is_building`]).
+pub(super) const BUILDING: &str = "an index build runs on its table";
+
 /// What a round does first: the indexes for it to [`check`], each in
 /// a transaction of its own. None while `cubelet.auto_maintain` is
 /// off, but for the schedules of [`swapped_out`] indexes.
@@ -194,6 +198,9 @@ pub(crate) enum Checked {
     Nothing,
     /// Rebuilt by the check.
     Rebuilt,
+    /// The check's rebuild gave up on a lock
+    /// ([`super::GIVE_UPS_PER_ROUND`]).
+    GaveUp,
     /// Due, for [`super::rebuild_all`] once the check's transaction
     /// has committed.
     Due(Due),
@@ -249,10 +256,18 @@ pub(crate) fn check(
             return Checked::Nothing;
         }
     };
-    match attempt(index_relid, rebuild, flat) {
+    let put_off = is_put_off(index_relid);
+    let rebuild = rebuild && !put_off;
+    // A concurrent rebuild asks when its turn comes.
+    let building = rebuild && is_building(index_relid);
+    match attempt(index_relid, rebuild && !building, flat) {
         Attempt::Gone => purge_gone(index_relid),
-        Attempt::Failed(message) => {
-            record_failure(index_relid, &message)
+        Attempt::Failed(failure) => {
+            log_failure(index_relid, &failure.message);
+            count_failure(index_relid, &failure);
+            if failure.pause == Pause::Table {
+                return Checked::GaveUp;
+            }
         }
         Attempt::PassedOver(why) => {
             note_held(Some(index_relid), &why);
@@ -280,6 +295,12 @@ pub(crate) fn check(
 
                 return Checked::Rebuilt;
             }
+            Outcome::Due if put_off => {}
+            Outcome::Due if building => {
+                note_held(Some(index_relid), BUILDING);
+
+                return Checked::Nothing;
+            }
             Outcome::Due => match due(index_relid, flat) {
                 Some(due) => return Checked::Due(due),
                 None => purge_gone(index_relid),
@@ -300,7 +321,9 @@ pub(crate) fn due_round() -> Vec<Due> {
         .into_iter()
         .filter_map(|index| match check(index, false) {
             Checked::Due(due) => Some(due),
-            Checked::Nothing | Checked::Rebuilt => None,
+            Checked::Nothing | Checked::Rebuilt | Checked::GaveUp => {
+                None
+            }
         })
         .collect()
 }
@@ -322,14 +345,16 @@ pub(crate) fn run_round() -> u32 {
 pub(crate) struct Due {
     pub(super) index_relid: pg_sys::Oid,
     /// `schema.index`, quoted.
-    pub(super) qualified: String,
+    pub(super) qualified: DbText,
     /// Its `REINDEX INDEX CONCURRENTLY`.
-    statement: String,
+    statement: DbText,
     /// The index's own name, which its leftover copies extend.
-    pub(super) name: String,
+    pub(super) name: DbText,
     /// The table's owner, as whom the rebuild runs.
     owner: pg_sys::Oid,
     pub(super) table_relid: pg_sys::Oid,
+    /// Its failures in a row.
+    pub(super) attempts: i32,
     /// Its file when it was found due, and whether by its debt (else
     /// a flat index's growth): [`still_due`].
     file: pg_sys::Oid,
@@ -344,7 +369,7 @@ impl Due {
         self.owner
     }
 
-    pub(crate) fn statement(&self) -> &str {
+    pub(crate) fn statement(&self) -> &DbText {
         &self.statement
     }
 }
@@ -372,6 +397,7 @@ fn due(
                         c.relname::TEXT AS name,
                         t.relowner AS owner,
                         x.indrelid AS table_relid,
+                        m.attempts,
                         c.relfilenode,
                         ARRAY (
                         SELECT i.indexrelid
@@ -391,6 +417,9 @@ fn due(
                     JOIN
                         pg_catalog.pg_class AS t
                         ON t.oid = x.indrelid
+                    JOIN
+                        cubelet.index_maintenance AS m
+                        ON m.index_relid::OID = c.oid
                     WHERE
                         c.oid = $1
                 "#,
@@ -406,6 +435,7 @@ fn due(
             index_relid,
             owner: get("owner"),
             table_relid: get("table_relid"),
+            attempts: crate::spi::col(&row, "attempts"),
             file: get("relfilenode"),
             by_debt: flat == FlatVerdict::Lists,
             qualified: crate::spi::col(&row, "qualified"),
@@ -419,8 +449,9 @@ fn due(
 /// Whether `due` is to be rebuilt still, when its turn comes: the
 /// rebuilds before it can take hours, in which its owner may have
 /// rebuilt it, raised the `debt_threshold` of one with lists or ended
-/// its schedule. Not either while another transaction holds that, in
-/// which the rebuild could not be recorded.
+/// its schedule, or one on its table was put off. Not either while
+/// another transaction holds the schedule, in which the rebuild could
+/// not be recorded.
 pub(super) fn still_due(due: &Due) -> bool {
     if held_by_another(due.index_relid) {
         note_held(Some(due.index_relid), "its schedule is locked");
@@ -441,6 +472,8 @@ pub(super) fn still_due(due: &Due) -> bool {
                     c.oid = $1
                     AND c.relfilenode = $2
                     AND NOT m.queue_parked
+                    AND (m.retry_after IS NULL
+                        OR m.retry_after <= NOW())
                     AND (NOT $3 OR m.debt >= m.debt_threshold)
             )
         "#,
@@ -454,16 +487,16 @@ pub(super) fn still_due(due: &Due) -> bool {
     .expect("pg_cubelet: EXISTS is NULL")
 }
 
-/// Records how `due`'s rebuild ended (`failure`: its message), on
-/// the copy if that replaced the index.
+/// Records how `due`'s rebuild ended, on the copy if that replaced
+/// the index.
 pub(super) fn settle(
     due: &Due,
-    failure: Option<&str>,
+    failure: Option<&Failure>,
 ) {
     // Before anything that may wait: a held schedule rolls back the
     // record, and the log is then all there is of the failure.
-    if let Some(message) = failure {
-        log_failure(due.index_relid, message);
+    if let Some(failure) = failure {
+        log_failure(due.index_relid, &failure.message);
     }
     let copy = move_to_copy(due.index_relid, false);
     let keyed = copy.unwrap_or(due.index_relid);
@@ -478,7 +511,7 @@ pub(super) fn settle(
     }
 
     match (failure, copy) {
-        (Some(message), _) => count_failure(keyed, message),
+        (Some(failure), _) => count_failure(keyed, failure),
         (None, Some(copy)) => record_success(copy, true, 0.0),
         (None, None) => record_failure(
             keyed,

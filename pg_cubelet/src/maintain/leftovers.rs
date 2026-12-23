@@ -8,6 +8,7 @@
 use pgrx::{prelude::*, spi::Spi};
 
 use super::round::Due;
+use crate::pg::DbText;
 
 /// Each schedule left on an invalid `<index>_ccold`, with the index
 /// that took its name: a `REINDEX CONCURRENTLY` that failed after its
@@ -155,7 +156,7 @@ pub(super) fn move_schedule(
 /// `due` left behind: an invalid `<index>_ccnew` (unfinished) or
 /// `_ccold` (swapped out) of its exact definition that was not
 /// there before. A user's own concurrent build is never one.
-pub(super) fn leftovers(due: &Due) -> Vec<String> {
+pub(super) fn leftovers(due: &Due) -> Vec<DbText> {
     Spi::connect(|client| {
         client
             .select(
@@ -217,28 +218,55 @@ pub(super) fn leftovers(due: &Due) -> Vec<String> {
                 "#,
                 None,
                 &[
-                    due.qualified.as_str().into(),
+                    due.qualified.clone().into(),
                     due.table_relid.into(),
                     due.invalid_before.clone().into(),
-                    due.name.as_str().into(),
+                    due.name.clone().into(),
                     due.index_relid.into(),
                     super::carry::kept_copy(due.index_relid).into(),
                 ],
             )
             .expect("pg_cubelet: rebuild leftover lookup failed")
             .filter_map(|row| {
-                row.get::<String>(1)
+                row.get::<DbText>(1)
                     .expect("pg_cubelet: rebuild leftover drop")
             })
             .collect()
     })
 }
 
+/// Whether an index build runs on `index`'s table, of which a
+/// client's `REINDEX CONCURRENTLY` is one: a rebuild would wait for
+/// it, and its copy is not dead.
+pub(super) fn is_building(index: pg_sys::Oid) -> bool {
+    Spi::get_one_with_args::<bool>(
+        r#"
+            SELECT EXISTS (
+                SELECT 1
+                FROM
+                    pg_catalog.pg_stat_progress_create_index AS p
+                JOIN
+                    pg_catalog.pg_class AS t
+                    ON p.relid IN (t.oid, t.reltoastrelid)
+                JOIN
+                    pg_catalog.pg_index AS x
+                    ON x.indrelid = t.oid
+                WHERE
+                    p.datname = pg_catalog.current_database()
+                    AND x.indexrelid = $1
+            )
+        "#,
+        &[index.into()],
+    )
+    .expect("pg_cubelet: the running build lookup failed")
+    .expect("pg_cubelet: EXISTS is NULL")
+}
+
 /// A dead copy of a scheduled index, which [`dead_copies`] found.
 pub(super) struct DeadCopy {
     /// Its `DROP INDEX CONCURRENTLY IF EXISTS` (`IF EXISTS`: a
     /// client may drop it first).
-    statement: String,
+    statement: DbText,
     /// The table's owner, as whom the drop runs.
     owner: pg_sys::Oid,
     table: pg_sys::Oid,
@@ -253,7 +281,7 @@ impl DeadCopy {
         self.table
     }
 
-    pub(super) fn statement(&self) -> &str {
+    pub(super) fn statement(&self) -> &DbText {
         &self.statement
     }
 }
@@ -263,9 +291,9 @@ impl DeadCopy {
 /// definition, itself unscheduled. A rebuild a shutdown cut short
 /// leaves one, as does anyone's failed `REINDEX CONCURRENTLY`;
 /// Postgres's docs say to drop it. Skips a table with an index
-/// build running, which may be the copy's own. Empty while
-/// `cubelet.auto_maintain` is off.
-pub(super) fn dead_copies() -> Vec<DeadCopy> {
+/// build running, which may be the copy's own. Only those `of` one
+/// index, if given. Empty while `cubelet.auto_maintain` is off.
+pub(super) fn dead_copies(of: Option<pg_sys::Oid>) -> Vec<DeadCopy> {
     if !crate::gucs::AUTO_MAINTAIN.get() {
         return Vec::new();
     }
@@ -312,6 +340,7 @@ pub(super) fn dead_copies() -> Vec<DeadCopy> {
                     ) AS b
                     WHERE
                         n.indisvalid
+                        AND ($1 IS NULL OR n.indexrelid = $1)
                         AND NOT l.indisvalid
                         AND STARTS_WITH(nc.relname, b.base)
                         -- Postgres clips a long name to fit the
@@ -356,7 +385,7 @@ pub(super) fn dead_copies() -> Vec<DeadCopy> {
                     ORDER BY ln.nspname, lc.relname
                 "#,
                 None,
-                &[],
+                &[of.into()],
             )
             .expect("pg_cubelet: dead copy lookup failed")
             .map(|row| DeadCopy {

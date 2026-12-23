@@ -19,54 +19,85 @@ use std::panic::AssertUnwindSafe;
 use pgrx::{bgworkers::BackgroundWorker, prelude::*, spi::Spi};
 
 use super::{
-    carry,
-    leftovers::{self, DeadCopy, dead_copies},
-    round::{self, Due, is_contention, note_held, unless_held},
-    table,
+    GIVE_UPS_PER_ROUND, carry,
+    leftovers::{self, DeadCopy, dead_copies, is_building},
+    round::{
+        self, BUILDING, Due, is_contention, note_held, unless_held,
+    },
+    table::{self, Failure, Pause},
 };
 use crate::{
     guard::{self, Caught},
+    pg::DbText,
     worker::{limit_lock_waits, top_level::run_top_level},
 };
 
-/// Rebuilds each index of `due`; returns how many succeeded. Call
-/// it outside a transaction.
-pub(crate) fn rebuild_all(due: Vec<Due>) -> u32 {
-    due.into_iter().map(|d| u32::from(rebuild(d))).sum()
+/// Rebuilds the indexes of `due`, those that failed before last, up
+/// to [`GIVE_UPS_PER_ROUND`]; returns how many succeeded. Call it
+/// outside a transaction.
+pub(crate) fn rebuild_all(mut due: Vec<Due>) -> u32 {
+    due.sort_by_key(|due| due.attempts);
+    let (mut rebuilt, mut give_ups) = (0, 0);
+    for due in due {
+        match rebuild(due) {
+            Ended::Rebuilt => rebuilt += 1,
+            Ended::GaveUp => give_ups += 1,
+            Ended::Otherwise => {}
+        }
+        if give_ups >= GIVE_UPS_PER_ROUND {
+            break;
+        }
+    }
+
+    rebuilt
 }
 
-/// Runs `body` with the `lock_timeout` the database is set to, capped
-/// at `cap_ms` if given, and then the worker's own again. Call it
-/// outside a transaction; an ERROR in `body` ends the worker.
+/// How one [`rebuild`] ended.
+enum Ended {
+    Rebuilt,
+    /// Another transaction was in its way.
+    GaveUp,
+    /// Left out, or failed for another reason.
+    Otherwise,
+}
+
+/// Runs `body` with the `lock_timeout` the database is set to, or
+/// `limit_ms` if it sets none or, with `capped`, a longer one, and
+/// then the worker's own again. Call it outside a transaction; an
+/// ERROR in `body` ends the worker.
 fn with_lock_timeout<T>(
-    cap_ms: Option<i32>,
+    limit_ms: i32,
+    capped: bool,
     body: impl FnOnce() -> T,
 ) -> T {
     BackgroundWorker::transaction(|| {
         Spi::run("RESET lock_timeout")
             .expect("pg_cubelet: resetting lock_timeout failed");
-        let Some(cap_ms) = cap_ms else {
-            return;
-        };
         Spi::run_with_args(
             r#"
                 SELECT pg_catalog.set_config('lock_timeout',
                     (CASE WHEN s.setting::INTEGER = 0
-                    OR s.setting::INTEGER > $1 THEN $1
+                    OR ($2 AND s.setting::INTEGER > $1) THEN $1
                     ELSE s.setting::INTEGER END)::TEXT, FALSE)
                 FROM pg_catalog.pg_settings AS s
                 WHERE
                     s.name = 'lock_timeout'
             "#,
-            &[cap_ms.into()],
+            &[limit_ms.into(), capped.into()],
         )
-        .expect("pg_cubelet: capping lock_timeout failed")
+        .expect("pg_cubelet: limiting lock_timeout failed")
     });
     let out = body();
     BackgroundWorker::transaction(limit_lock_waits);
 
     out
 }
+
+/// How long a rebuild waits for a lock, in ms, where the database
+/// sets no `lock_timeout`: every other rebuild waits behind it, and
+/// a transaction left open would stop them all. Long, as giving up
+/// throws its work away.
+pub(super) const REBUILD_LOCK_WAIT_MS: i32 = 10 * 60 * 1_000;
 
 /// The longest a drop waits for a lock, in ms: it waits out every
 /// transaction on the table, and one left open must not hold up
@@ -85,13 +116,13 @@ const DROP_FAILURES_PER_ROUND: u32 = 3;
 /// outside a transaction.
 pub(crate) fn drop_dead_copies() {
     let dead = BackgroundWorker::transaction(|| {
-        unless_held(None, dead_copies)
+        unless_held(None, || dead_copies(None))
     })
     .unwrap_or_default();
     if dead.is_empty() {
         return;
     }
-    with_lock_timeout(Some(DROP_LOCK_WAIT_MS), || drop_each(dead));
+    with_lock_timeout(DROP_LOCK_WAIT_MS, true, || drop_each(dead));
 }
 
 fn drop_each(dead: Vec<DeadCopy>) {
@@ -107,45 +138,119 @@ fn drop_each(dead: Vec<DeadCopy>) {
         if let Err(e) = run_top_level(drop, copy.owner()) {
             warning!(
                 "pg_cubelet: dropping a dead index copy failed: {}; \
-                 the next round retries, or run {drop} as the \
-                 table's owner",
-                e.message
+                 the next round retries, or {}",
+                e.message,
+                by_hand(drop)
             );
             failed.push(copy.table());
         }
     }
 }
 
-fn rebuild(due: Due) -> bool {
-    // `bookkeeping` reports an error: the next round asks.
-    let goes_on = bookkeeping(&due, || {
-        let still_due = round::still_due(&due);
-        if still_due {
-            table::note_rebuild(
-                due.index_relid,
-                Some((due.table_relid, &due.name)),
-            );
-        }
-
-        still_due
-    });
-    if !goes_on.unwrap_or(false) {
-        return false;
+/// How to run `drop`: with a name that is not UTF-8 it would show
+/// another.
+fn by_hand(drop: &DbText) -> String {
+    if drop.is_shown_whole() {
+        return format!("run {drop} as the table's owner");
     }
-    let failure = with_lock_timeout(None, || {
+
+    "drop it as the table's owner: SELECT \
+     indexrelid::pg_catalog.regclass FROM pg_catalog.pg_index WHERE \
+     NOT indisvalid lists the invalid indexes"
+        .to_string()
+}
+
+fn rebuild(due: Due) -> Ended {
+    // `bookkeeping` reports an error: the next round asks.
+    let copies = bookkeeping(&due, || {
+        if !round::still_due(&due) {
+            return None;
+        }
+        if is_building(due.index_relid) {
+            note_held(Some(due.index_relid), BUILDING);
+
+            return None;
+        }
+        table::note_rebuild(
+            due.index_relid,
+            Some((due.table_relid, &due.name)),
+        );
+
+        Some(dead_copies(Some(due.index_relid)))
+    });
+    let Ok(Some(copies)) = copies else {
+        return Ended::Otherwise;
+    };
+    let failure =
+        drop_first(&copies).and_then(|()| reindex(&due)).err();
+    let gave_up =
+        failure.as_ref().is_some_and(|f| f.pause == Pause::Table);
+
+    if settle(due, failure) {
+        Ended::Rebuilt
+    } else if gave_up {
+        Ended::GaveUp
+    } else {
+        Ended::Otherwise
+    }
+}
+
+/// Drops the `copies` an earlier rebuild of an index left before the
+/// next one: what keeps one from its drop is likely in the way of
+/// the rebuild too, and each that fails would leave another copy as
+/// large as the index.
+fn drop_first(copies: &[DeadCopy]) -> Result<(), Failure> {
+    if copies.is_empty() {
+        return Ok(());
+    }
+
+    with_lock_timeout(DROP_LOCK_WAIT_MS, true, || {
+        copies.iter().try_for_each(|copy| {
+            run_top_level(copy.statement(), copy.owner())
+        })
+    })
+    .map_err(|caught| Failure {
+        message: format!(
+            "not rebuilt, as the copy that a failed rebuild left \
+             cannot be dropped: {}",
+            caught.message
+        ),
+        // A drop that fails for a reason of its own keeps no other
+        // index from its rebuild.
+        pause: match in_the_way(&caught) {
+            Pause::None => Pause::Index,
+            pause => pause,
+        },
+    })
+}
+
+/// [`Pause::Table`] where `caught` says that another transaction was
+/// in the way: a wait that ran out, or a deadlock.
+fn in_the_way(caught: &Caught) -> Pause {
+    if matches!(
+        caught.code,
+        PgSqlErrorCode::ERRCODE_LOCK_NOT_AVAILABLE
+            | PgSqlErrorCode::ERRCODE_T_R_DEADLOCK_DETECTED
+    ) {
+        Pause::Table
+    } else {
+        Pause::None
+    }
+}
+
+fn reindex(due: &Due) -> Result<(), Failure> {
+    with_lock_timeout(REBUILD_LOCK_WAIT_MS, false, || {
         run_top_level(due.statement(), due.owner())
     })
-    .err()
-    .map(|caught| {
+    .map_err(|caught| {
+        let pause = in_the_way(&caught);
         let mut message = caught.message;
-        with_lock_timeout(Some(DROP_LOCK_WAIT_MS), || {
-            drop_leftovers(&due, &mut message)
+        with_lock_timeout(DROP_LOCK_WAIT_MS, true, || {
+            drop_leftovers(due, &mut message)
         });
 
-        message
-    });
-
-    settle(due, failure)
+        Failure { message, pause }
+    })
 }
 
 /// Drops the copies the failed rebuild of `due` left, and adds to its
@@ -169,9 +274,9 @@ fn drop_leftovers(
         if let Err(e) = run_top_level(&drop, due.owner()) {
             warning!(
                 "pg_cubelet: the failed rebuild's copy is left: {}; \
-                 a later round drops it, or run {drop} as the \
-                 table's owner",
-                e.message
+                 a later round drops it, or {}",
+                e.message,
+                by_hand(&drop)
             );
             message.push_str(&format!(
                 "; dropping its leftover copy failed: {}",
@@ -181,7 +286,7 @@ fn drop_leftovers(
     }
 }
 
-/// Records how the rebuild of `due` ended (`failure`: its message)
+/// Records how the rebuild of `due` ended (`failure`: why it failed)
 /// and moves its schedule to the copy. True for a rebuild that
 /// succeeded. While another transaction holds the schedule nothing is
 /// recorded, and a failure is only in the server log. After a success
@@ -189,13 +294,13 @@ fn drop_leftovers(
 /// and the note of its rebuild (`table::purge_gone`).
 fn settle(
     due: Due,
-    failure: Option<String>,
+    failure: Option<Failure>,
 ) -> bool {
-    let settled = |failure: Option<&str>| {
+    let settled = |failure: Option<&Failure>| {
         bookkeeping(&due, || round::settle(&due, failure))
     };
     let succeeded = failure.is_none();
-    let Err(e) = settled(failure.as_deref()) else {
+    let Err(e) = settled(failure.as_ref()) else {
         carry::recorded(due.index_relid);
         settle_other(&due);
 
@@ -207,12 +312,20 @@ fn settle(
     // Unrecorded, a failing rebuild would never park: retry once, as
     // a failure.
     let message = match &failure {
-        Some(f) => format!("{f}; recording it failed: {}", e.message),
+        Some(f) => format!(
+            "{}; recording it failed: {}",
+            f.message, e.message
+        ),
         None => {
             format!("recording the rebuild failed: {}", e.message)
         }
     };
-    if settled(Some(&message)).is_err() {
+    let failure = Failure {
+        message,
+        pause: failure.map_or(Pause::None, |f| f.pause),
+    };
+    if settled(Some(&failure)).is_err() {
+        let message = failure.message;
         warning!(
             "pg_cubelet: {} is not recorded, so its schedule will \
              neither count it nor park: {message}; \
@@ -273,4 +386,19 @@ fn report(
         due.statement(),
         caught.message
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DbText, by_hand};
+
+    #[test]
+    fn a_name_that_does_not_show_is_not_offered_to_run() {
+        let whole = by_hand(&DbText::of(b"DROP INDEX a"));
+        assert!(whole.contains("run DROP INDEX a as"), "{whole}");
+
+        let cut = by_hand(&DbText::of(b"DROP INDEX \xe9"));
+        assert!(!cut.contains("DROP INDEX"), "{cut}");
+        assert!(cut.contains("NOT indisvalid"), "{cut}");
+    }
 }

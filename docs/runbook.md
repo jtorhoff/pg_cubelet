@@ -26,7 +26,8 @@ rebuilt, or whose `debt` stands still though it is searched and its `overread` i
 where the tests ran on table rows), or whose `overread` stays NULL (it cannot be tested: the server log
 says why), or `cubelet.doctor()` warns on `worker` or `maintenance` (`track_counts` off: no search is counted). (A scheduled flat index that has
 not grown to twice its threshold is no symptom: the worker rebuilds it only into lists, see
-[Index maintenance](#index-maintenance).)
+[Index maintenance](#index-maintenance). Nor is an index with a `retry_after`: it waits until then, as another
+transaction was in the way of a rebuild on its table, see [How long a rebuild waits](#how-long-a-rebuild-waits).)
 Checklist, in order:
 
 1. **Preloaded?** `SHOW shared_preload_libraries;` must include `pg_cubelet`. Not there → add it and
@@ -249,8 +250,8 @@ report, and the first round after charges the searches made meanwhile. What the 
 - **It waits for no other transaction long.** It passes over an index that is locked, or whose table or schedule
   is (an open `ALTER TABLE`, `REINDEX` or `schedule_maintenance`), says so once in the server log, and checks it
   in a later round. A schedule held while its index is rebuilt is moved to the new index in a later round. Only
-  the rebuild itself waits for the transactions in its way, for as long as the database's `lock_timeout` says,
-  and a drop of a dead copy, for 5 s at most.
+  the rebuild itself waits for the transactions in its way, by default for 10 minutes each
+  ([below](#how-long-a-rebuild-waits)), and a drop of a dead copy, for 5 s at most.
 - **After a failover** it counts searches from its first round on the promoted server: the debt run up is kept,
   and the searches before that round are not charged.
 - **An index it cannot test** keeps its last reading, or has none and runs up no debt; the server log says why
@@ -298,8 +299,8 @@ downgrade) fails its attempt each round until it parks; the worker does not rebu
 
 **How the worker rebuilds.** By default (`cubelet.maintain_concurrently` on) the worker runs
 `REINDEX INDEX CONCURRENTLY` as the table's owner: writes and reads go on, at the cost of a slower
-rebuild, room for two copies of the index while it runs, and waits for transactions older than the
-rebuild (a long-open transaction holds it up; `pg_stat_progress_create_index` shows the phase). It
+rebuild, room for two copies of the index while it runs, and waits for other transactions
+([below](#how-long-a-rebuild-waits)). It
 swaps in an index with a new oid and moves the schedule to it. A failed rebuild drops the invalid
 copy it left (`<index>_ccnew`, or `<index>_ccold` if it failed after its swap) and counts as a failed
 attempt. A shutdown or `pg_terminate_backend` ends a rebuild at its next interrupt check, leaving its
@@ -319,6 +320,30 @@ the new index under the original name and the schedule on the invalid `<index>_c
 next round moves the schedule to the new index and drops `<index>_ccold`. With `auto_maintain` off,
 drop `<index>_ccold` yourself after that round, or set the schedule again with
 `cubelet.schedule_maintenance`.
+
+<a id="how-long-a-rebuild-waits"></a>
+
+**How long a rebuild waits.** One worker rebuilds the indexes of a database one after the other, so what one
+rebuild waits for, all the others do. A `REINDEX CONCURRENTLY` waits before its build for the transactions
+that write to the table, after it for every transaction in the database with an older snapshot (a `pg_dump`, a
+long report, a session idle in a `REPEATABLE READ` transaction), and at the end for those that read the table.
+`pg_stat_progress_create_index` shows the phase and `pg_blocking_pids(pid)` whom it waits for.
+
+It waits 10 minutes for each such transaction, or as long as the database's `lock_timeout` says if that is set.
+Then it gives up, which is a failed attempt (below), and its work is lost, so the next attempt waits: 10 minutes
+after the first failure in a row, then 20, 40 and so on up to a day (`retry_after` in
+`cubelet.maintenance_status()`). The table's other indexes wait with it, those of other tables do not, but a round
+ends after three rebuilds that gave up. With the default `cubelet.maintenance_max_attempts` a schedule parks once
+its rebuilds have failed like this for about three days. To try at once, call `cubelet.schedule_maintenance` again
+for each index of the table that should, with the threshold it had. While an index build runs on the table, the
+worker starts none.
+
+A rebuild that gave up may leave its copy, if the same transaction reads the table: the next attempt drops that
+first, and fails without building another if it cannot, as `last_error` in `cubelet.maintenance_status()` says.
+
+Where transactions run for longer than 10 minutes as a rule, let the rebuilds wait longer:
+`ALTER DATABASE app SET lock_timeout = '1h'`. It holds for every new session of that database, and for the
+worker from its next start (`pg_terminate_backend` it, and the launcher starts another).
 
 With `cubelet.maintain_concurrently = off` the worker runs a plain `REINDEX INDEX`, which takes the
 **same locks as any plain `REINDEX INDEX`**: it blocks writes to the table and reads that would use

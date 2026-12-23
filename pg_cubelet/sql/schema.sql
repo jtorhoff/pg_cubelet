@@ -241,16 +241,17 @@ AS $$MODULE_PATHNAME$$, $$last_scan_stats_wrapper$$;
 -- pg_cubelet::cubelet::maintenance_status
 CREATE FUNCTION cubelet.maintenance_status()
 RETURNS TABLE (
-    index_name text,                            /* String */
-    debt_threshold double precision,            /* f64 */
-    inserted_since_build bigint,                /* Option < i64 > */
-    total bigint,                               /* Option < i64 > */
-    drift_fraction double precision,            /* Option < f64 > */
-    debt double precision,                      /* Option < f64 > */
-    overread double precision,                  /* Option < f64 > */
-    queue_parked bool,                          /* bool */
-    last_error text,                            /* Option < String > */
-    last_maintained_at timestamp with time zone /* Option < TimestampWithTimeZone > */
+    index_name text,                             /* String */
+    debt_threshold double precision,             /* f64 */
+    inserted_since_build bigint,                 /* Option < i64 > */
+    total bigint,                                /* Option < i64 > */
+    drift_fraction double precision,             /* Option < f64 > */
+    debt double precision,                       /* Option < f64 > */
+    overread double precision,                   /* Option < f64 > */
+    queue_parked bool,                           /* bool */
+    last_error text,                             /* Option < String > */
+    last_maintained_at timestamp with time zone, /* Option < TimestampWithTimeZone > */
+    retry_after timestamp with time zone         /* Option < TimestampWithTimeZone > */
 )
 RETURNS NULL ON NULL INPUT
 LANGUAGE c /* Rust */
@@ -315,6 +316,8 @@ AS $$MODULE_PATHNAME$$, $$install_opclasses_wrapper$$;
 -- the schedule could not be moved at its end.
 -- `inserted_since_build` and the records in the lists at
 -- the last test, NULL before one.
+-- No rebuild before: one on this table, or this index's
+-- drop of an earlier copy, failed on what may pass.
 CREATE TABLE cubelet.index_maintenance (
     index_relid regclass PRIMARY KEY,
     debt_threshold double precision NOT NULL DEFAULT 1
@@ -340,7 +343,8 @@ CREATE TABLE cubelet.index_maintenance (
     rebuild_table oid,
     rebuild_name name,
     tested_inserted bigint,
-    tested_records bigint
+    tested_records bigint,
+    retry_after timestamp with time zone
 );
 
 REVOKE ALL ON cubelet.index_maintenance FROM public;
@@ -426,12 +430,17 @@ CREATE FUNCTION cubelet._maintenance_attempt(
     -- A flat index's verdict (`maintain`, "Flat indexes"),
     -- NULL for one its search debt decides.
     p_flat_due boolean,
+    -- How long the REINDEX waits for a lock where the
+    -- database sets no lock_timeout, in ms.
+    p_lock_wait int,
     -- NULL: passed over, a lock it needs is held; `error`
     -- says which, if a wait for it ran out.
     OUT due boolean,
     OUT reindexed boolean,
     OUT gone boolean,
-    OUT error text
+    OUT error text,
+    -- Whether the REINDEX gave up on a lock.
+    OUT gave_up boolean
 )
 LANGUAGE plpgsql SET search_path TO pg_catalog, pg_temp
 AS $$
@@ -446,6 +455,7 @@ AS $$
             reindexed := FALSE;
             gone := FALSE;
             error := NULL;
+            gave_up := FALSE;
             -- Resolves the CURRENT schema-qualified name AND the
             -- underlying table's CURRENT owner straight from the
             -- catalogs rather than `p_index_relid::regclass::text`
@@ -479,12 +489,13 @@ AS $$
                 (p_index_relid, p_rebuild));
             IF due AND p_rebuild THEN
                 v_rebuilding := TRUE;
-                -- The rebuild waits as the database is set to, not as
-                -- the worker is for the rest (`worker::join`).
+                -- The rebuild has a limit of its own, not the
+                -- worker's (`worker::join`).
                 v_lock_timeout := pg_catalog.current_setting(
                     'lock_timeout');
                 PERFORM pg_catalog.set_config('lock_timeout',
-                    s.reset_val, TRUE)
+                    COALESCE(NULLIF(s.reset_val, '0'),
+                    p_lock_wait::text), TRUE)
                 FROM pg_catalog.pg_settings AS s
                 WHERE
                     s.name = 'lock_timeout';
@@ -499,6 +510,7 @@ AS $$
         EXCEPTION
             WHEN lock_not_available OR deadlock_detected THEN
                 error := SQLERRM;
+                gave_up := v_rebuilding;
                 -- Outside the rebuild: passed over.
                 IF NOT v_rebuilding THEN
                     due := NULL;
@@ -512,7 +524,7 @@ AS $$
         $$;
 
 REVOKE execute ON FUNCTION cubelet._maintenance_attempt(
-    oid, boolean, boolean
+    oid, boolean, boolean, int
 ) FROM public;
 
 -- requires:

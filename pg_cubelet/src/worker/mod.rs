@@ -6,14 +6,14 @@
 //! for the shared `pg_database`; `postgres` always exists), discovers
 //! target databases every [`naptime`] and spawns a
 //! [`DynamicBackgroundWorker`] for each that has none tracked, is
-//! outside its [`RespawnCooldown`] and whose advisory lock
+//! outside its [`RespawnCooldown`] and whose worker lock
 //! ([`worker_lock_held_for`]) is free. The lock is the authoritative
 //! single-worker guard; the handle map only saves spawn attempts.
 //! A database whose backend asked for a round (`wake`) does not
 //! wait: the tick, which the request starts, ends its worker's nap
 //! or spawns one inside the cooldown, once per nap ([`ServedAsks`]).
 //!
-//! Per-database worker: takes the database's singleton advisory lock
+//! Per-database worker: takes the database's singleton lock
 //! (exits if held), checks `pg_cubelet` is installed, then loops
 //! rounds ([`round`]), with a commit per index checked and a
 //! `naptime` wait. It exits when `cubelet.worker_enabled` goes off,
@@ -54,8 +54,9 @@ use crate::{
     maintain::{self, Checked, begin_round},
 };
 
-/// First key of the per-database worker's advisory lock; the second
-/// is the database oid, so databases never contend.
+/// The key of the per-database worker's lock, one that SQL cannot
+/// take ([`crate::pg::try_private_lock`]): any role may take any
+/// advisory lock, and would stop a database's maintenance.
 pub(crate) const WORKER_LOCK_MAGIC: i32 = 0x4342574B; // b"CBWK"
 
 /// The launcher's advisory-lock key (second key `0`: one launcher per
@@ -63,41 +64,9 @@ pub(crate) const WORKER_LOCK_MAGIC: i32 = 0x4342574B; // b"CBWK"
 /// [`launcher_lock_held`] says whether maintenance will run.
 pub(crate) const LAUNCHER_LOCK_MAGIC: i32 = 0x4342_4C43; // b"CBLC"
 
-/// Whether some backend holds this database's worker lock. Workers
-/// idle-exit, so `cubelet.doctor()` reads [`launcher_lock_held`] for
-/// liveness instead.
-pub(crate) fn worker_lock_held() -> bool {
-    Spi::get_one_with_args::<bool>(
-        r#"
-            SELECT EXISTS (
-                SELECT 1
-                FROM pg_catalog.pg_locks
-                -- objsubid = 2 for the two-int4-key advisory lock
-                -- form (`pg_advisory_lock(int, int)`): it encodes the
-                -- lock-tag shape (2 keys vs. a single bigint,
-                -- objsubid = 1), not its scope.
-                WHERE
-                    locktype = 'advisory'
-                    AND granted
-                    AND objsubid = 2
-                    AND classid = $1
-                    AND objid = (
-                                SELECT oid::INTEGER
-                                FROM pg_catalog.pg_database
-                                WHERE
-                                    datname =
-                                        pg_catalog.current_database()
-                            )
-            )
-        "#,
-        &[WORKER_LOCK_MAGIC.into()],
-    )
-    .expect("pg_cubelet: worker lock probe query failed")
-    .expect("pg_cubelet: EXISTS unexpectedly NULL")
-}
-
-/// [`worker_lock_held`] for database `dbid`: the launcher's probe
-/// before a spawn.
+/// Whether a worker holds the lock of database `dbid`: the launcher's
+/// probe before a spawn. Workers idle-exit, so `cubelet.doctor()`
+/// reads [`launcher_lock_held`] for liveness instead.
 pub(crate) fn worker_lock_held_for(dbid: pg_sys::Oid) -> bool {
     Spi::get_one_with_args::<bool>(
         r#"
@@ -107,14 +76,18 @@ pub(crate) fn worker_lock_held_for(dbid: pg_sys::Oid) -> bool {
                 WHERE
                     locktype = 'advisory'
                     AND granted
-                    AND objsubid = 2
-                    AND classid = $1
-                    AND objid = $2::INTEGER
+                    AND database = $1
+                    AND classid = $2
+                    AND objsubid = $3
             )
         "#,
-        &[WORKER_LOCK_MAGIC.into(), dbid.into()],
+        &[
+            dbid.into(),
+            WORKER_LOCK_MAGIC.into(),
+            crate::pg::PRIVATE_LOCK.into(),
+        ],
     )
-    .expect("pg_cubelet: worker lock probe (by dbid) query failed")
+    .expect("pg_cubelet: worker lock probe query failed")
     .expect("pg_cubelet: EXISTS unexpectedly NULL")
 }
 
@@ -402,28 +375,10 @@ fn explicit_databases(names: &[String]) -> Vec<pg_sys::Oid> {
     })
 }
 
-/// Takes this database's worker lock for the session; `false` if some
-/// backend holds it (the caller exits).
-///
-/// Probes [`worker_lock_held`] first: advisory locks are
-/// self-compatible, so `pg_try_advisory_lock` alone always succeeds
-/// in the session that holds it, and the single-connection
-/// `#[pg_test]` could not see "held". A new worker never held the
-/// lock, so both checks agree in production.
+/// Takes this database's worker lock for the session; `false` if
+/// another worker has it (the caller exits).
 pub(crate) fn try_take_singleton_lock() -> bool {
-    if worker_lock_held() {
-        return false;
-    }
-
-    Spi::get_one_with_args::<bool>(
-        "SELECT pg_catalog.pg_try_advisory_lock($1, $2::INTEGER)",
-        &[
-            WORKER_LOCK_MAGIC.into(),
-            crate::pg::current_database().into(),
-        ],
-    )
-    .expect("pg_cubelet: worker singleton lock attempt failed")
-    .expect("pg_cubelet: pg_try_advisory_lock unexpectedly NULL")
+    crate::pg::try_private_lock(WORKER_LOCK_MAGIC)
 }
 
 /// Whether the extension is installed here (a full `pg_database` scan
@@ -783,6 +738,7 @@ fn round(version_guard: &mut VersionGuard) -> Option<u32> {
         guarded_transaction(version_guard, None, begin_round)??;
     let mut due = Vec::new();
     let mut reindexed = 0;
+    let mut give_ups = 0;
     for index in scheduled {
         let checked =
             guarded_transaction(version_guard, Some(index), || {
@@ -795,6 +751,12 @@ fn round(version_guard: &mut VersionGuard) -> Option<u32> {
         match checked? {
             Checked::Nothing => {}
             Checked::Rebuilt => reindexed += 1,
+            Checked::GaveUp => {
+                give_ups += 1;
+                if give_ups >= maintain::GIVE_UPS_PER_ROUND {
+                    break;
+                }
+            }
             Checked::Due(due_index) => due.push(due_index),
         }
     }
