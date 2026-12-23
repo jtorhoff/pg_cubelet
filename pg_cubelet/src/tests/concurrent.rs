@@ -2965,6 +2965,63 @@ fn a_failed_rebuild_moves_no_schedule_to_the_names_next_index() {
     drop_scratch(db);
 }
 
+/// An index dropped as its failed rebuild gave up its lock leaves no
+/// note: one created later by its name does not get its schedule.
+#[pg_test]
+fn a_failed_rebuild_of_a_dropped_index_leaves_no_note() {
+    let db = "cubelet_worker_drop_fail";
+    let conninfo = new_schedule(db);
+    dblink_exec(&conninfo, &owe_sql("ric_idx"));
+    let before =
+        dblink_i64(&conninfo, "SELECT 'ric_idx'::REGCLASS::OID");
+    hold(&conninfo, &OLD_SNAPSHOT);
+    let (worker, pid) = start_round(db);
+    wait_until(&conninfo, WAITING_FOR_SNAPSHOTS, &[&pid]);
+    Spi::run_with_args(
+        "SELECT dblink_connect('ric_drop', $1)",
+        &[conninfo.as_str().into()],
+    )
+    .expect("connect the owner");
+    Spi::run(
+        "SELECT dblink_send_query('ric_drop', 'DROP INDEX ric_idx')",
+    )
+    .expect("queue the drop");
+    wait_until(
+        &conninfo,
+        r#"
+            SELECT COUNT(*)
+            FROM pg_locks
+            WHERE
+                NOT granted
+                AND relation = %L::REGCLASS
+        "#,
+        &[&"ric"],
+    );
+    Spi::run_with_args("SELECT pg_cancel_backend($1)", &[pid.into()])
+        .expect("cancel the rebuild");
+    wait_until(&conninfo, DROPPED, &[&before]);
+    release();
+    worker.wait_for_shutdown().expect("the round ended");
+    Spi::run("SELECT dblink_disconnect('ric_drop')")
+        .expect("disconnect the owner");
+    assert_eq!(
+        all_schedules(&conninfo),
+        1,
+        "premise: not purged yet"
+    );
+    dblink_exec(
+        &conninfo,
+        r#"
+            CREATE INDEX ric_idx ON ric
+                USING cubelet (embedding vector_l2_ops) WITH
+                (small_n_threshold = 100)
+        "#,
+    );
+    a_round(db);
+    assert_eq!(all_schedules(&conninfo), 0, "purged");
+    drop_scratch(db);
+}
+
 /// A rebuild waits for its lock past the worker's own limit, in both
 /// modes: the database sets none.
 #[pg_test]
