@@ -372,6 +372,7 @@ Every error carries a SQLSTATE and, where there is a next step, a HINT line with
 | 22000 | `pg_cubelet: the vector ... is malformed: dimension N in M payload bytes` | A `vector` value whose dimension its length does not hold: corrupt data, or another type's value. Names the heap tuple, the query vector or the inserted vector. | Fix or delete the row the message names; pass the query as a `vector`. |
 | 22004 | `<function>: <arg> must not be NULL` / `<arg>[N] is NULL` | A required argument (or array element) was `NULL`. | Pass a non-`NULL` value, or omit the argument to use its default. |
 | 22023, 0A000 | `pg_cubelet: the pg_cubelet access method supports one vector column plus at most one filter column` | `CREATE INDEX ... USING cubelet` named more than one filter column, or an expression. | Index one vector column, optionally with one plain filter column. |
+| 0A000 | `pg_cubelet: filter column ... of ... is indexed with a nondeterministic collation` | The text filter column's collation in the index, its own or the table column's, was made with `deterministic = false`. | Drop an index that has it, index the column as `<column> COLLATE "C"` and filter in that collation; see [Limits](#limits). |
 | 42804 | `pg_cubelet: column "..." of ... has type ..., not vector or halfvec` | The indexed column isn't `vector` or `halfvec`, nor a domain over one of them. | Index a `vector(n)` or `halfvec(n)` column. |
 | 53100 / 53400 | `pg_cubelet: the build's sort stopped: ...` | A build's sort (of its records, or of a k-means sample past its first batch), past its memory, writes runs to temporary files, and a full disk (53100) or `temp_file_limit` (53400) stopped it; the message ends with Postgres's reason. | 53100: free disk space or `SET temp_tablespaces` to a larger disk; 53400: `SET temp_file_limit = -1` (superuser) or larger. Then run the failed statement again. |
 | 54000 | `pg_cubelet: an index supports at most N dimensions (a centroid must fit one ...-byte page)` | The vector column is wider than the native engine's page-format-derived cap. | Reduce the dimension (pgvector's hnsw stops at 2,000 dimensions too). |
@@ -421,15 +422,15 @@ Every error carries a SQLSTATE and, where there is a next step, a HINT line with
   page** (page-format-derived, similar order of magnitude to pgvector's own `ivfflat` cap) —
   enforced with a clear error at `CREATE INDEX`/`REINDEX` time, regardless of table size.
 - **A composite index takes at most one filter column** (`smallint`, `integer`, `bigint`, `text`
-  or `varchar` with a deterministic collation, or a domain over one of them):
+  or `varchar`, or a domain over one of them):
   `cubelet.create_index(..., filter_column => 'col')`,
   or `CREATE INDEX ... USING cubelet (col opclass, filter_col)`. A scan pushes `WHERE filter_col = v`
   into the list scan, compared per record (no bitmap); every other qual runs after the index returns a
   batch (see [Iterative scan](#iterative-scan)).
-- **Do not give the filter column a nondeterministic collation in the index**, as in `(embedding vector_l2_ops,
-  tag COLLATE ci)` with an ICU collation made with `deterministic = false`. A text filter is matched by a hash
-  of its bytes, so a filtered search in that collation silently leaves out the rows that differ in bytes but
-  compare equal (`Acme` and `ACME`). `CREATE INDEX` refuses such a collation on the table's column, but does
-  not look at one the index sets itself. For matches that ignore case, add a stored generated column
+- **A text filter column has a deterministic collation in the index.** The filter is matched by a hash of its
+  bytes, so rows that differ in bytes but compare equal (`Acme` and `ACME`) would be left out. `CREATE INDEX`
+  refuses an ICU collation made with `deterministic = false`, whether the index sets it (`tag COLLATE ci`) or
+  takes it from the column. A column that has one can be indexed as `tag COLLATE "C"`, for filters that say
+  `tag = 'Acme' COLLATE "C"`. For matches that ignore case, add a stored generated column
   (`ALTER TABLE items ADD COLUMN tag_lower text GENERATED ALWAYS AS (lower(tag)) STORED`), index that, and
   filter by `tag_lower = lower('Acme')`.

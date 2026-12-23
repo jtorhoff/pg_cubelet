@@ -138,6 +138,10 @@ pg_pinecone's history.
 - **`cubelet.doctor()` warns where `cubelet.databases` leaves the database out** while it needs the maintenance
   worker; `worker` was `ok` for as long as the launcher ran. The hint has the SQL that adds it. A
   `shared_preload_libraries` entry with a path (`$libdir/pg_cubelet`) no longer counts as not preloaded.
+- **`CREATE INDEX` checks the filter column's collation in the index, not in the table.** It took a
+  nondeterministic one that the index set itself (`tag COLLATE ci`), and a search filtered in that collation
+  silently left out the rows that differ in bytes but compare equal. It refused a column of such a collation
+  even when indexed `COLLATE "C"`, which works.
 - **The SQL in a HINT is quoted by Postgres.** Every name a message or HINT shows, and the statement it
   suggests, comes from Postgres's `format()`, as do the statements pg_cubelet runs; values go in as
   parameters. A name that needs quoting is quoted as `quote_ident` would. The HINT after a `REINDEX

@@ -66,63 +66,109 @@ fn am_filtered_ddl_validation_errors() {
     );
 }
 
-/// `build_checks::reject_nondeterministic_filter_collation`: the
-/// stored value hashes exact bytes, so the collation must be
-/// deterministic. Nondeterministic collations need ICU, which the
-/// test Postgres lacks, so this drives the check with a synthetic
-/// bool; the accepting case runs through real DDL in every other
-/// text-filter test.
+/// A text filter matches exact bytes, so the collation the index
+/// gives its column must be deterministic, whatever the table's is:
+/// the planner takes the index for a filter in the index's
+/// collation. In a UTF-8 database of its own: the nondeterministic
+/// ones are ICU's.
 #[pg_test]
-fn am_ambuild_rejects_nondeterministic_filter_collation() {
-    use crate::am::build_checks;
-
-    // The accepting (deterministic) case must not raise.
-    build_checks::reject_nondeterministic_filter_collation(
-        true, "tenant", "public.t",
+fn the_filter_check_reads_the_index_collation() {
+    let db = "cubelet_filter_collation";
+    let conninfo = concurrent_db_by(
+        db,
+        "CREATE DATABASE %I ENCODING 'UTF8' LOCALE 'C' TEMPLATE \
+         template0",
     );
-
-    // The rejecting (nondeterministic) case must raise, naming
-    // the column and the reason.
-    let outcome: Result<(), String> = PgTryBuilder::new(|| {
-        build_checks::reject_nondeterministic_filter_collation(
-            false, "tenant", "public.t",
-        );
-        Ok(())
-    })
-    .catch_others(|caught| Err(error_message(caught)))
-    .execute();
-
-    let message = outcome
-        .expect_err("expected a nondeterministic-collation error");
-    assert!(message.contains("tenant"), "message = {message}");
-    assert!(
-        message.contains("nondeterministic collation"),
-        "message = {message}"
-    );
-}
-
-/// The filter check reads the column's own collation from the
-/// catalog, the one the byte hash must honor.
-#[pg_test]
-fn the_filter_check_reads_the_column_collation() {
-    Spi::run(
+    dblink_exec(
+        &conninfo,
         r#"
-            CREATE TABLE coll_t (
+            CREATE COLLATION ci (provider = icu,
+                locale = 'und-u-ks-level2', deterministic = false);
+
+            CREATE TABLE coll (
+                id BIGINT,
                 plain TEXT,
-                c TEXT COLLATE "C"
-            )
+                folded TEXT COLLATE ci,
+                embedding VECTOR(2)
+            );
+
+            INSERT INTO coll
+            SELECT
+                g,
+                tag,
+                tag,
+                ARRAY[g, 1]::VECTOR
+            FROM
+                GENERATE_SERIES(1, 300) AS g
+            CROSS JOIN
+                LATERAL (
+                    SELECT (ARRAY['Acme', 'ACME', 'acme'])[1 + g % 3]
+                ) AS t(tag)
         "#,
-    )
-    .expect("create table");
-    let relid =
-        Spi::get_one::<pg_sys::Oid>("SELECT 'coll_t'::REGCLASS::OID")
-            .expect("oid")
-            .expect("an oid");
-    let collation =
-        |attnum| crate::pg::column_collation(relid, attnum);
-    assert_eq!(collation(1), pg_sys::DEFAULT_COLLATION_OID);
-    assert_eq!(collation(2), pg_sys::C_COLLATION_OID);
-    assert!(crate::pg::collation_is_deterministic(collation(2)));
+    );
+
+    // By the index's own collation, or by the column's it takes.
+    for (column, key) in
+        [("plain", "plain COLLATE ci"), ("folded", "folded")]
+    {
+        let create = format_sql(
+            "CREATE INDEX ON coll USING cubelet (embedding \
+             vector_l2_ops, %s)",
+            &[&key],
+        );
+        let there = conninfo.clone();
+        let error = error_of(move || dblink_exec(&there, &create));
+        assert_sql_error(
+            &error,
+            "0A000",
+            &[
+                &format!("filter column {column} of public.coll"),
+                "nondeterministic collation",
+            ],
+        );
+        assert_sql_hint(&error, "COLLATE \"C\"");
+    }
+
+    dblink_exec(
+        &conninfo,
+        "CREATE INDEX coll_idx ON coll USING cubelet (embedding \
+         vector_l2_ops, folded COLLATE \"C\")",
+    );
+    let search = r#"
+        SELECT id
+        FROM coll
+        WHERE
+            folded = 'acme' COLLATE "C"
+        ORDER BY embedding <-> '[1,1]'
+        LIMIT 1000
+    "#;
+    let count_lines = |sql: String, pattern: &str| {
+        Spi::get_one_with_args::<i64>(
+            r#"
+                SELECT COUNT(*)
+                FROM dblink($1, $2) AS t(line TEXT)
+                WHERE
+                    line LIKE $3
+            "#,
+            &[conninfo.as_str().into(), sql.into(), pattern.into()],
+        )
+        .expect("the remote query")
+        .unwrap()
+    };
+    let force_index = "SET enable_seqscan = off";
+    let explain =
+        format_sql("%s; EXPLAIN %s", &[&force_index, &search]);
+    assert_eq!(count_lines(explain, "%Index Cond: (folded = %"), 1);
+    let found = format_sql("%s; %s", &[&force_index, &search]);
+    assert_eq!(
+        count_lines(found, "%"),
+        100,
+        "those of the same bytes"
+    );
+    dblink_exec(
+        &dblink_conninfo(),
+        &format_sql("DROP DATABASE %I WITH (FORCE)", &[&db]),
+    );
 }
 
 /// Filtered or not, a build writes the one metapage layout (tag
