@@ -3,20 +3,28 @@
 [![CI](https://github.com/jtorhoff/pg_cubelet/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/jtorhoff/pg_cubelet/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 
-An open-source PostgreSQL extension that adds a vector index access method, `cubelet`, to the
-Postgres database you already run. Keep your tables and your pgvector queries; the index searches
-them in Postgres, with no account or network access.
+> [!NOTE]
+> pg_cubelet is under active development and is not ready for production use.
 
-- **IVF with RaBitQ codes**: a small index (about one bit per dimension, plus the clustering) that
-  rescores a candidate pool with the exact distance, calibrated at build time to a target recall.
-- **Filtered search**: an index can carry one filter column, such as a tenant ID, and applies the
-  filter during the search instead of after it.
+An open-source PostgreSQL extension that adds a vector index access method, `cubelet`, to the
+Postgres database you already run. Keep your tables and your pgvector queries; the index is built,
+stored and searched inside Postgres, in WAL-logged pages like any other index's, with no account or
+network access.
+
+- **IVF with RaBitQ codes**: a build clusters the rows into lists and stores each vector as a code of
+  about one bit per dimension. A search scores the codes in the lists nearest the query, then rescores
+  the best candidates with the exact distance, read from the table. The build measures how many lists
+  and candidates that takes for a target recall (0.95 by default).
+- **Filtered search**: an index can carry one integer or text filter column, such as a tenant ID, and
+  applies an equality filter on it during the search instead of after it. When few rows match, it
+  rescores all of them, so the result is exact.
 - **pgvector compatible**: index existing `vector` and `halfvec` columns as they are, with pgvector's
-  `vector_cosine_ops`, `vector_l2_ops` and `vector_ip_ops` operator classes (`halfvec_..._ops` for
-  `halfvec`) and its distance operators.
-- **Maintenance built in**: `cubelet.index_overread()` tests how much more a search reads than it would
-  after a rebuild, and an optional background worker rebuilds a scheduled index once its searches have
-  wasted a rebuild's worth of work, and a flat index that outgrew its threshold.
+  distance operators and operator classes of the same names: `vector_cosine_ops`, `vector_l2_ops` and
+  `vector_ip_ops` (`halfvec_..._ops` for `halfvec`).
+- **Maintenance built in**: inserts join the nearest list, and `VACUUM` splits lists that have grown too
+  long. An optional background worker rebuilds a scheduled index once its searches have wasted a
+  rebuild's worth of work, and an index created on a small or empty table once the table has grown.
+  `cubelet.index_overread()` tests how much more a search reads than it would after a rebuild.
 
 ## Quickstart
 
