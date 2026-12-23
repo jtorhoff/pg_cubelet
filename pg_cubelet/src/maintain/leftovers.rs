@@ -263,7 +263,7 @@ pub(super) fn is_building(index: pg_sys::Oid) -> bool {
 }
 
 /// A dead copy of a scheduled index, which [`dead_copies`] found.
-pub(super) struct DeadCopy {
+pub(crate) struct DeadCopy {
     /// Its `DROP INDEX CONCURRENTLY IF EXISTS` (`IF EXISTS`: a
     /// client may drop it first).
     statement: DbText,

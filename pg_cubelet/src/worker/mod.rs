@@ -2,13 +2,15 @@
 //! when preloaded) that spawns one dynamic worker per eligible
 //! database, and that per-database worker.
 //!
-//! Launcher: connects to `postgres` (SPI needs a real database, even
-//! for the shared `pg_database`; `postgres` always exists), discovers
-//! target databases every [`naptime`] and spawns a
-//! [`DynamicBackgroundWorker`] for each that has none tracked, is
+//! Launcher: connects to no database, as Postgres's launcher of
+//! logical replication does, so that none has to exist and none is
+//! kept from being dropped. It has no SPI for that. It discovers
+//! target databases every [`naptime`] and spawns a worker
+//! ([`WorkerHandle`]) for each that has none tracked, is
 //! outside its [`RespawnCooldown`] and whose worker lock
 //! ([`worker_lock_held_for`]) is free. The lock is the authoritative
 //! single-worker guard; the handle map only saves spawn attempts.
+//! Postgres starts it again if it is terminated.
 //! A database whose backend asked for a round (`wake`) does not
 //! wait: the tick, which the request starts, ends its worker's nap
 //! or spawns one inside the cooldown, once per nap ([`ServedAsks`]).
@@ -25,8 +27,10 @@
 //! Version guard ([`VersionGuard`]): while the installed version
 //! differs from the compiled one (a preloaded library keeps its code
 //! after `ALTER EXTENSION UPDATE`), rounds run nothing: old code must
-//! not run against a catalog it does not know.
+//! not run against a catalog it does not know. With no version
+//! installed the worker exits.
 
+mod handle;
 pub(crate) mod top_level;
 pub(crate) mod wake;
 
@@ -38,16 +42,14 @@ use std::{
 };
 
 use pgrx::{
-    PgMemoryContexts,
     bgworkers::{
-        BackgroundWorker, BackgroundWorkerBuilder,
-        BackgroundWorkerStatus, DynamicBackgroundWorker,
-        SignalWakeFlags,
+        BackgroundWorker, BackgroundWorkerBuilder, SignalWakeFlags,
     },
     prelude::*,
     spi::Spi,
 };
 
+pub(crate) use self::handle::WorkerHandle;
 use crate::{
     catalog,
     gucs::{WORKER_DATABASES, WORKER_ENABLED, WORKER_NAPTIME_MS},
@@ -59,58 +61,25 @@ use crate::{
 /// advisory lock, and would stop a database's maintenance.
 pub(crate) const WORKER_LOCK_MAGIC: i32 = 0x4342574B; // b"CBWK"
 
-/// The launcher's advisory-lock key (second key `0`: one launcher per
-/// cluster). Held while `cubelet.worker_enabled` is on, so
-/// [`launcher_lock_held`] says whether maintenance will run.
+/// The key of the launcher's lock, as private: held while maintenance
+/// will run ([`launcher_lock_held`]).
 pub(crate) const LAUNCHER_LOCK_MAGIC: i32 = 0x4342_4C43; // b"CBLC"
 
 /// Whether a worker holds the lock of database `dbid`: the launcher's
 /// probe before a spawn. Workers idle-exit, so `cubelet.doctor()`
 /// reads [`launcher_lock_held`] for liveness instead.
 pub(crate) fn worker_lock_held_for(dbid: pg_sys::Oid) -> bool {
-    Spi::get_one_with_args::<bool>(
-        r#"
-            SELECT EXISTS (
-                SELECT 1
-                FROM pg_catalog.pg_locks
-                WHERE
-                    locktype = 'advisory'
-                    AND granted
-                    AND database = $1
-                    AND classid = $2
-                    AND objsubid = $3
-            )
-        "#,
-        &[
-            dbid.into(),
-            WORKER_LOCK_MAGIC.into(),
-            crate::pg::PRIVATE_LOCK.into(),
-        ],
-    )
-    .expect("pg_cubelet: worker lock probe query failed")
-    .expect("pg_cubelet: EXISTS unexpectedly NULL")
+    crate::pg::private_lock_held(dbid, WORKER_LOCK_MAGIC)
 }
 
-/// Whether some backend holds the launcher lock: what
-/// `cubelet.doctor()` reports as "maintenance will run".
+/// Whether the launcher holds its lock: what `cubelet.doctor()`
+/// reports as "maintenance will run".
 pub(crate) fn launcher_lock_held() -> bool {
-    Spi::get_one_with_args::<bool>(
-        r#"
-            SELECT EXISTS (
-                SELECT 1
-                FROM pg_catalog.pg_locks
-                WHERE
-                    locktype = 'advisory'
-                    AND granted
-                    AND objsubid = 2
-                    AND classid = $1
-                    AND objid = 0
-            )
-        "#,
-        &[LAUNCHER_LOCK_MAGIC.into()],
+    // The launcher is in no database.
+    crate::pg::private_lock_held(
+        pg_sys::InvalidOid,
+        LAUNCHER_LOCK_MAGIC,
     )
-    .expect("pg_cubelet: launcher lock probe query failed")
-    .expect("pg_cubelet: EXISTS unexpectedly NULL")
 }
 
 /// `cubelet.worker_naptime_ms`: the launcher's tick and the workers'
@@ -332,47 +301,26 @@ fn discover_databases(
     found
 }
 
-fn scan_all_databases() -> Vec<pg_sys::Oid> {
-    Spi::connect(|client| {
-        client
-            .select(
-                r#"
-                    SELECT oid::OID AS oid
-                    FROM pg_catalog.pg_database
-                    WHERE
-                        datallowconn
-                        AND NOT datistemplate
-                "#,
-                None,
-                &[],
-            )
-            .expect("pg_cubelet: launcher pg_database scan failed")
-            .map(|row| crate::spi::col::<pg_sys::Oid>(&row, "oid"))
-            .collect()
-    })
+pub(crate) fn scan_all_databases() -> Vec<pg_sys::Oid> {
+    crate::pg::databases()
+        .into_iter()
+        .filter(|db| db.allows_connections && !db.is_template)
+        .map(|db| db.oid)
+        .collect()
 }
 
-fn explicit_databases(names: &[String]) -> Vec<pg_sys::Oid> {
-    Spi::connect(|client| {
-        client
-            .select(
-                r#"
-                    SELECT oid::OID AS oid
-                    FROM pg_catalog.pg_database
-                    WHERE
-                        datname = ANY ($1)
-                        AND datallowconn
-                "#,
-                None,
-                &[names.to_vec().into()],
-            )
-            .expect(
-                "pg_cubelet: launcher explicit database lookup \
-                 failed",
-            )
-            .map(|row| crate::spi::col::<pg_sys::Oid>(&row, "oid"))
-            .collect()
-    })
+pub(crate) fn explicit_databases(
+    names: &[String]
+) -> Vec<pg_sys::Oid> {
+    let is_named = |db: &crate::pg::Database| {
+        names.iter().any(|n| n.as_bytes() == db.name.to_bytes())
+    };
+
+    crate::pg::databases()
+        .into_iter()
+        .filter(|db| db.allows_connections && is_named(db))
+        .map(|db| db.oid)
+        .collect()
 }
 
 /// Takes this database's worker lock for the session; `false` if
@@ -398,8 +346,7 @@ fn versions_match(
 }
 
 /// The installed version if it differs from `compiled`, shared with
-/// `cubelet.worker_version()` so both agree. No row is no mismatch:
-/// `extension_ready` ends such a worker.
+/// `cubelet.worker_version()` so both agree. No row is no mismatch.
 fn skew<'a>(
     compiled: &str,
     installed: Option<&'a str>,
@@ -412,6 +359,18 @@ enum Verdict {
     Run,
     /// Skip the round, with the WARNING on a state's first round.
     Skip(Option<String>),
+    /// The extension is not installed: the worker is to exit.
+    Stop,
+}
+
+/// Why a round, or a part of it, did not run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NotRun {
+    /// Another version is installed, or another transaction was in
+    /// the way: a later round may run.
+    Skipped,
+    /// The extension was dropped, and its tables with it.
+    Gone,
 }
 
 /// The installed version the worker last idled on: one WARNING per
@@ -430,6 +389,9 @@ impl VersionGuard {
         compiled: &str,
         installed: Option<&str>,
     ) -> Verdict {
+        if installed.is_none() {
+            return Verdict::Stop;
+        }
         let Some(installed) = skew(compiled, installed) else {
             self.idle_on = None;
 
@@ -447,23 +409,29 @@ impl VersionGuard {
     }
 }
 
-/// Runs `work` unless the guard skips it (`None`, which ends the
-/// round). Reads the installed version in the caller's transaction.
+/// Runs `work` unless the guard says not to (`Err`, which ends the
+/// round). Reads the installed version in the caller's transaction,
+/// which then holds off a `DROP EXTENSION`: its tables stay for
+/// `work`.
 pub(crate) fn guarded<T>(
     guard: &mut VersionGuard,
     compiled: &str,
     work: impl FnOnce() -> T,
-) -> Option<T> {
-    let installed = catalog::extension_version("pg_cubelet");
+) -> Result<T, NotRun> {
+    let installed = crate::pg::lock_extension(c"pg_cubelet")
+        .then(|| catalog::extension_version("pg_cubelet"))
+        .flatten();
 
     match guard.decide(compiled, installed.as_deref()) {
-        Verdict::Run => Some(work()),
+        Verdict::Run => Ok(work()),
         Verdict::Skip(announce) => {
             if let Some(message) = announce {
                 warning!("{message}");
             }
-            None
+
+            Err(NotRun::Skipped)
         }
+        Verdict::Stop => Err(NotRun::Gone),
     }
 }
 
@@ -493,36 +461,23 @@ pub(crate) fn register_launcher() {
 /// Registers a worker for `dboid`. `set_restart_time(None)`: an
 /// exited worker frees its slot and the launcher decides next tick
 /// whether to spawn another.
-///
-/// `RegisterDynamicBackgroundWorker` pallocs the handle in the
-/// current context, which is `tick`'s transaction; the launcher keeps
-/// the handle across ticks, so it is allocated in `TopMemoryContext`,
-/// or `reap_dead` reads freed memory and crashes the postmaster.
-fn spawn_worker(
-    dboid: pg_sys::Oid
-) -> Result<DynamicBackgroundWorker, ()> {
-    // SAFETY: the closure only builds and registers the worker; the
-    // switch is undone on return.
-    unsafe {
-        PgMemoryContexts::TopMemoryContext.switch_to(|_cxt| {
-            BackgroundWorkerBuilder::new(&format!(
-                "pg_cubelet worker (database {dboid})"
-            ))
-            .set_function("pg_cubelet_worker_main")
-            .set_library("pg_cubelet")
-            .enable_spi_access()
-            .set_restart_time(None)
-            .set_argument(Some(pg_sys::Datum::from(dboid)))
-            .load_dynamic()
-            .map_err(|_| ())
-        })
-    }
+fn spawn_worker(dboid: pg_sys::Oid) -> Option<WorkerHandle> {
+    WorkerHandle::register(
+        &BackgroundWorkerBuilder::new(&format!(
+            "pg_cubelet worker (database {dboid})"
+        ))
+        .set_function("pg_cubelet_worker_main")
+        .set_library("pg_cubelet")
+        .enable_spi_access()
+        .set_restart_time(None)
+        .set_argument(Some(pg_sys::Datum::from(dboid))),
+    )
 }
 
 /// Which databases have a tracked worker, plus the discovery cache,
 /// the respawn cooldowns and the asks served.
 struct Launcher {
-    workers: HashMap<pg_sys::Oid, DynamicBackgroundWorker>,
+    workers: HashMap<pg_sys::Oid, WorkerHandle>,
     discovery: DiscoveryCache,
     respawn_cooldown: RespawnCooldown,
     served: ServedAsks,
@@ -572,7 +527,7 @@ impl Launcher {
                 }
                 Step::Spawn => {
                     if !worker_lock_held_for(dboid)
-                        && let Ok(handle) = spawn_worker(dboid)
+                        && let Some(handle) = spawn_worker(dboid)
                     {
                         self.respawn_cooldown.record_spawn(dboid);
                         self.workers.insert(dboid, handle);
@@ -585,15 +540,12 @@ impl Launcher {
     fn reap_dead(&mut self) {
         let respawn_cooldown = &mut self.respawn_cooldown;
         self.workers.retain(|dboid, handle| {
-            let alive = !matches!(
-                handle.pid(),
-                Err(BackgroundWorkerStatus::Stopped
-                    | BackgroundWorkerStatus::PostmasterDied)
-            );
-            if !alive {
+            let has_exited = handle.has_exited();
+            if has_exited {
                 respawn_cooldown.record_exit(*dboid);
             }
-            alive
+
+            !has_exited
         });
     }
 }
@@ -608,10 +560,8 @@ pub extern "C-unwind" fn pg_cubelet_launcher_main(
     BackgroundWorker::attach_signal_handlers(
         SignalWakeFlags::SIGHUP | SignalWakeFlags::SIGTERM,
     );
-    // SPI needs a database (module docs).
-    BackgroundWorker::connect_worker_to_spi(Some("postgres"), None);
-    // The owner of `postgres` must not redirect its queries.
-    BackgroundWorker::transaction(pin_session);
+    // To the shared catalogs alone (module docs).
+    BackgroundWorker::connect_worker_to_spi(None, None);
     wake::launcher_started();
 
     let mut launcher = Launcher::new();
@@ -621,57 +571,34 @@ pub extern "C-unwind" fn pg_cubelet_launcher_main(
 
     loop {
         if worker_enabled() {
+            // Not again while held: session locks stack.
             if !holds_liveness_lock {
-                holds_liveness_lock = BackgroundWorker::transaction(
-                    std::panic::AssertUnwindSafe(
-                        try_take_launcher_liveness_lock,
-                    ),
-                );
+                holds_liveness_lock =
+                    BackgroundWorker::transaction(|| {
+                        crate::pg::try_private_lock(
+                            LAUNCHER_LOCK_MAGIC,
+                        )
+                    });
             }
             BackgroundWorker::transaction(
                 std::panic::AssertUnwindSafe(|| launcher.tick()),
             );
         } else if holds_liveness_lock {
-            BackgroundWorker::transaction(
-                std::panic::AssertUnwindSafe(
-                    release_launcher_liveness_lock,
-                ),
-            );
+            // At once, for `cubelet.doctor()`; the launcher stays.
+            BackgroundWorker::transaction(|| {
+                crate::pg::release_private_lock(LAUNCHER_LOCK_MAGIC)
+            });
             holds_liveness_lock = false;
         }
         if !pause(naptime()) {
             break;
         }
     }
-}
 
-/// Takes the launcher lock. `try_`: whoever holds it (a test) must
-/// not stall the loop; retried next tick. Never re-taken while held:
-/// session locks stack, and the release drops one.
-fn try_take_launcher_liveness_lock() -> bool {
-    Spi::get_one_with_args::<bool>(
-        "SELECT pg_catalog.pg_try_advisory_lock($1, 0)",
-        &[LAUNCHER_LOCK_MAGIC.into()],
-    )
-    .expect("pg_cubelet: launcher liveness lock attempt failed")
-    .expect("pg_cubelet: pg_try_advisory_lock unexpectedly NULL")
+    // Not 0, with which Postgres never starts it again: a SIGTERM may
+    // be a `pg_terminate_backend`. In a shutdown it starts none.
+    crate::pg::exit_process(1);
 }
-
-/// Releases the launcher lock when `cubelet.worker_enabled` goes off,
-/// so `cubelet.doctor()` sees it at once; the launcher keeps running
-/// until shutdown.
-fn release_launcher_liveness_lock() {
-    Spi::run_with_args(
-        "SELECT pg_catalog.pg_advisory_unlock($1, 0)",
-        &[LAUNCHER_LOCK_MAGIC.into()],
-    )
-    .expect("pg_cubelet: launcher liveness lock release failed");
-}
-
-/// Rounds between checks that the extension is still installed (a
-/// catalog query; `worker_enabled` is a GUC read and checked every
-/// round, and the version by [`VersionGuard`]).
-const EXTENSION_CHECK_EVERY_ROUNDS: u64 = 30;
 
 /// Waits `duration` on the latch, serving SIGHUP. `false`: the
 /// postmaster died or SIGTERM arrived.
@@ -728,14 +655,15 @@ fn join() -> bool {
     try_take_singleton_lock() && extension_ready()
 }
 
-/// One round, `None` if the guard skipped it. Each check is a
+/// One round, `Err` if the guard ended it. Each check is a
 /// transaction of its own, the guard asked again in each. Concurrent
 /// rebuilds (`cubelet.maintain_concurrently`) run after them, then,
 /// in both modes, the drops of dead copies.
-fn round(version_guard: &mut VersionGuard) -> Option<u32> {
+fn round(version_guard: &mut VersionGuard) -> Result<u32, NotRun> {
     let concurrently = crate::gucs::MAINTAIN_CONCURRENTLY.get();
     let scheduled =
-        guarded_transaction(version_guard, None, begin_round)??;
+        guarded_transaction(version_guard, None, begin_round)
+            .unwrap_or(Err(NotRun::Skipped))?;
     let mut due = Vec::new();
     let mut reindexed = 0;
     let mut give_ups = 0;
@@ -744,7 +672,7 @@ fn round(version_guard: &mut VersionGuard) -> Option<u32> {
             guarded_transaction(version_guard, Some(index), || {
                 maintain::check(index, !concurrently)
             });
-        // Held: on to the next. Skipped by the guard: the round ends.
+        // Held: on to the next. Stopped by the guard: the round ends.
         let Some(checked) = checked else {
             continue;
         };
@@ -761,19 +689,27 @@ fn round(version_guard: &mut VersionGuard) -> Option<u32> {
         }
     }
     reindexed += maintain::rebuild_all(due);
-    maintain::drop_dead_copies();
+    // Asked again: the rebuilds may have taken hours.
+    match guarded_transaction(version_guard, None, maintain::all_dead)
+    {
+        Some(Ok(dead)) => maintain::drop_copies(dead),
+        Some(Err(NotRun::Gone)) => return Err(NotRun::Gone),
+        // Later; what was rebuilt still counts.
+        Some(Err(NotRun::Skipped)) | None => {}
+    }
 
-    Some(reindexed)
+    Ok(reindexed)
 }
 
 /// [`guarded`] `work` on `index`, or on the round's own part, in a
 /// transaction of its own. `None` if another transaction was in its
-/// way ([`maintain::unless_held`]), `Some(None)` if the guard skips.
+/// way ([`maintain::unless_held`]), `Some(Err)` if the guard ends the
+/// round.
 fn guarded_transaction<T>(
     version_guard: &mut VersionGuard,
     index: Option<pg_sys::Oid>,
     work: impl FnOnce() -> T,
-) -> Option<Option<T>> {
+) -> Option<Result<T, NotRun>> {
     BackgroundWorker::transaction(std::panic::AssertUnwindSafe(
         || {
             maintain::unless_held(index, || {
@@ -804,7 +740,7 @@ unsafe extern "C-unwind" {
 /// `Break`: a SIGTERM came before the handler change.
 fn interruptible_round(
     version_guard: &mut VersionGuard
-) -> ControlFlow<(), Option<u32>> {
+) -> ControlFlow<(), Result<u32, NotRun>> {
     // SAFETY: `die` is the handler Postgres gives a backend.
     unsafe {
         pg_sys::pqsignal_be(
@@ -841,11 +777,10 @@ pub extern "C-unwind" fn pg_cubelet_worker_main(arg: pg_sys::Datum) {
 
     let mut version_guard = VersionGuard::new();
     let mut idle_rounds = 0u32;
-    let mut round_num: u64 = 0;
 
     loop {
-        // Every round: a disabled worker or a dropped extension must
-        // not wait for the idle exit.
+        // Every round: a disabled worker must not wait for the idle
+        // exit.
         if !worker_enabled() {
             log!(
                 "pg_cubelet worker: cubelet.worker_enabled is now \
@@ -853,17 +788,6 @@ pub extern "C-unwind" fn pg_cubelet_worker_main(arg: pg_sys::Datum) {
             );
             break;
         }
-        round_num += 1;
-        if round_num.is_multiple_of(EXTENSION_CHECK_EVERY_ROUNDS)
-            // A catalog that is locked says nothing: asked again.
-            && !BackgroundWorker::transaction(|| {
-                maintain::unless_held(None, extension_ready)
-            })
-            .unwrap_or(true)
-        {
-            break;
-        }
-
         // Guard first: a skipped round is not idle, so the worker
         // stays up and resumes once the versions agree.
         let ControlFlow::Continue(reindexed) =
@@ -872,17 +796,23 @@ pub extern "C-unwind" fn pg_cubelet_worker_main(arg: pg_sys::Datum) {
             log!("pg_cubelet worker: SIGTERM received — exiting");
             break;
         };
-        if let Some(reindexed) = reindexed {
-            idle_rounds = if reindexed > 0 {
-                0
-            } else {
-                idle_rounds + 1
-            };
-            if idle_rounds >= IDLE_EXIT_ROUNDS {
+        match reindexed {
+            Ok(0) => idle_rounds += 1,
+            Ok(_) => idle_rounds = 0,
+            Err(NotRun::Skipped) => {}
+            Err(NotRun::Gone) => {
+                log!(
+                    "pg_cubelet worker: the extension was dropped — \
+                     exiting"
+                );
                 break;
             }
         }
+        if idle_rounds >= IDLE_EXIT_ROUNDS {
+            break;
+        }
         if !pause(naptime()) {
+            log!("pg_cubelet worker: terminated — exiting");
             break;
         }
     }
@@ -915,10 +845,11 @@ pub extern "C-unwind" fn pg_cubelet_test_round_main(
             return;
         }
         match interruptible_round(&mut version_guard) {
-            ControlFlow::Continue(Some(_)) => {}
-            ControlFlow::Continue(None) => {
+            ControlFlow::Continue(Ok(_)) => {}
+            ControlFlow::Continue(Err(NotRun::Skipped)) => {
                 warning!("pg_cubelet test round: it was skipped")
             }
+            ControlFlow::Continue(Err(NotRun::Gone)) => return,
             ControlFlow::Break(()) => {
                 warning!(
                     "pg_cubelet test round: SIGTERM before the round"
@@ -936,19 +867,19 @@ pub extern "C-unwind" fn pg_cubelet_test_round_main(
 pub(crate) fn start_test_rounds(
     dboid: pg_sys::Oid,
     rounds: usize,
-) -> DynamicBackgroundWorker {
+) -> WorkerHandle {
     let arg = rounds << 32 | dboid.to_u32() as usize;
 
-    BackgroundWorkerBuilder::new("pg_cubelet test round")
-        .set_function("pg_cubelet_test_round_main")
-        .set_library("pg_cubelet")
-        .enable_spi_access()
-        .set_restart_time(None)
-        .set_argument(Some(pg_sys::Datum::from(arg)))
-        // SAFETY: a backend global, set at startup.
-        .set_notify_pid(unsafe { pg_sys::MyProcPid })
-        .load_dynamic()
-        .expect("pg_cubelet: no slot for the test round's worker")
+    WorkerHandle::register(
+        &BackgroundWorkerBuilder::new("pg_cubelet test round")
+            .set_function("pg_cubelet_test_round_main")
+            .set_library("pg_cubelet")
+            .enable_spi_access()
+            .set_restart_time(None)
+            .set_argument(Some(pg_sys::Datum::from(arg)))
+            .set_notify_pid(crate::pg::my_pid()),
+    )
+    .expect("pg_cubelet: no slot for the test round's worker")
 }
 
 #[cfg(test)]
@@ -1056,22 +987,17 @@ mod tests {
         ));
     }
 
+    /// A dropped extension took its tables with it: no round may ask
+    /// for them, whatever the worker idled on before.
     #[test]
-    fn version_guard_leaves_a_missing_extension_row_to_the_presence_check()
-     {
+    fn version_guard_stops_a_worker_without_an_extension() {
         let mut guard = VersionGuard::new();
-        assert_eq!(guard.decide("0.9.0", None), Verdict::Run);
-
-        // ...and forgets an idle state it was in.
+        assert_eq!(guard.decide("0.9.0", None), Verdict::Stop);
         assert!(matches!(
             guard.decide("0.9.0", Some("0.9.1")),
             Verdict::Skip(Some(_))
         ));
-        assert_eq!(guard.decide("0.9.0", None), Verdict::Run);
-        assert!(matches!(
-            guard.decide("0.9.0", Some("0.9.1")),
-            Verdict::Skip(Some(_))
-        ));
+        assert_eq!(guard.decide("0.9.0", None), Verdict::Stop);
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //! raises on its own errors and returns no pointer into Postgres
 //! memory.
 
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 
 use pgrx::pg_sys;
 
@@ -438,7 +438,7 @@ pub(crate) fn char_byte(c: std::ffi::c_char) -> u8 {
 fn name_of(name: &pg_sys::NameData) -> String {
     let bytes = name.data.map(char_byte);
 
-    std::ffi::CStr::from_bytes_until_nul(&bytes)
+    CStr::from_bytes_until_nul(&bytes)
         .expect("pg_cubelet: a NameData is NUL-terminated") // internal
         .to_string_lossy()
         .into_owned()
@@ -629,9 +629,8 @@ unsafe fn take_cstring(
 
     // SAFETY: the caller's.
     unsafe {
-        let copy = std::ffi::CStr::from_ptr(name)
-            .to_string_lossy()
-            .into_owned();
+        let copy =
+            CStr::from_ptr(name).to_string_lossy().into_owned();
         pg_sys::pfree(name.cast());
         Some(copy)
     }
@@ -644,7 +643,7 @@ unsafe fn take_cstring(
 pub(crate) struct DbText(CString);
 
 impl DbText {
-    pub(crate) fn as_c_str(&self) -> &std::ffi::CStr {
+    pub(crate) fn as_c_str(&self) -> &CStr {
         &self.0
     }
 
@@ -751,6 +750,33 @@ pub(crate) fn extension_schema(name: &str) -> Option<pg_sys::Oid> {
     (schema != pg_sys::InvalidOid).then_some(schema)
 }
 
+/// Keeps extension `name` from being dropped until the transaction
+/// ends, waiting for a `DROP EXTENSION` under way. `false` if it is
+/// not installed. What is looked up after this is the extension's as
+/// it now is.
+pub(crate) fn lock_extension(name: &CStr) -> bool {
+    // SAFETY: a NUL-terminated name; `missing_ok`.
+    let find =
+        || unsafe { pg_sys::get_extension_oid(name.as_ptr(), true) };
+    let extension = find();
+    if extension == pg_sys::InvalidOid {
+        return false;
+    }
+    // SAFETY: a lock-manager call by OID, which `DROP EXTENSION`
+    // takes exclusively.
+    unsafe {
+        pg_sys::LockDatabaseObject(
+            pg_sys::ExtensionRelationId,
+            extension,
+            0,
+            pg_sys::AccessShareLock as pg_sys::LOCKMODE,
+        );
+    }
+
+    // Dropped while this waited?
+    find() == extension
+}
+
 /// Whether the calling role may `SELECT` from `relid`, `None` for a
 /// relation dropped meanwhile.
 pub(crate) fn can_select(relid: pg_sys::Oid) -> Option<bool> {
@@ -791,33 +817,148 @@ pub(crate) fn try_lock_relation(
 /// advisory locks have 1 or 2 there. `pg_locks.objsubid` shows it.
 pub(crate) const PRIVATE_LOCK: i16 = 3;
 
-/// Takes the private lock `key` of this database for the session, if
-/// it is free: `false` if a backend has it, this one too.
-pub(crate) fn try_private_lock(key: i32) -> bool {
-    use pg_sys::LockAcquireResult::{
-        LOCKACQUIRE_ALREADY_HELD, LOCKACQUIRE_OK,
-    };
+const PRIVATE_LOCK_MODE: pg_sys::LOCKMODE =
+    pg_sys::ExclusiveLock as pg_sys::LOCKMODE;
 
-    let tag = pg_sys::LOCKTAG {
-        locktag_field1: current_database().to_u32(),
+fn private_lock_tag(
+    database: pg_sys::Oid,
+    key: i32,
+) -> pg_sys::LOCKTAG {
+    pg_sys::LOCKTAG {
+        locktag_field1: database.to_u32(),
         locktag_field2: key.cast_unsigned(),
         locktag_field3: 0,
         locktag_field4: PRIVATE_LOCK.cast_unsigned(),
         locktag_type: pg_sys::LockTagType::LOCKTAG_ADVISORY as u8,
         locktag_lockmethodid: pg_sys::USER_LOCKMETHOD as u8,
+    }
+}
+
+/// Takes the private lock `key` of this process's database (0 with
+/// none) for the session, if it is free: `false` if a backend has
+/// it, this one too.
+pub(crate) fn try_private_lock(key: i32) -> bool {
+    use pg_sys::LockAcquireResult::{
+        LOCKACQUIRE_ALREADY_HELD, LOCKACQUIRE_OK,
     };
-    let mode = pg_sys::ExclusiveLock as pg_sys::LOCKMODE;
+
+    let tag = private_lock_tag(current_database(), key);
     // SAFETY: a lock-manager call with a whole tag, without waiting.
-    match unsafe { pg_sys::LockAcquire(&tag, mode, true, true) } {
+    match unsafe {
+        pg_sys::LockAcquire(&tag, PRIVATE_LOCK_MODE, true, true)
+    } {
         LOCKACQUIRE_OK => true,
         LOCKACQUIRE_ALREADY_HELD => {
-            // SAFETY: gives back what the call just added.
-            unsafe { pg_sys::LockRelease(&tag, mode, true) };
+            // Gives back what the call just added.
+            release_private_lock(key);
 
             false
         }
         _ => false,
     }
+}
+
+/// Releases [`try_private_lock`]'s lock `key`.
+pub(crate) fn release_private_lock(key: i32) {
+    let tag = private_lock_tag(current_database(), key);
+    // SAFETY: a lock-manager call with a whole tag; of a lock that
+    // is not held it only warns.
+    unsafe { pg_sys::LockRelease(&tag, PRIVATE_LOCK_MODE, true) };
+}
+
+/// Whether a backend has the private lock `key` of `database` (0 for
+/// a process with none). From what `pg_locks` shows, without SQL, as
+/// the launcher has no database to run it in.
+pub(crate) fn private_lock_held(
+    database: pg_sys::Oid,
+    key: i32,
+) -> bool {
+    let want = private_lock_tag(database, key);
+    let fields = |tag: &pg_sys::LOCKTAG| {
+        (
+            tag.locktag_field1,
+            tag.locktag_field2,
+            tag.locktag_field3,
+            tag.locktag_field4,
+            tag.locktag_type,
+            tag.locktag_lockmethodid,
+        )
+    };
+
+    // SAFETY: a palloc'd copy of the lock table, `nelements` long
+    // and never null, freed once read.
+    unsafe {
+        let data = pg_sys::GetLockStatusData();
+        let locks = std::slice::from_raw_parts(
+            (*data).locks,
+            (*data).nelements as usize,
+        );
+        let is_held = locks.iter().any(|lock| {
+            lock.holdMask != 0
+                && fields(&lock.locktag) == fields(&want)
+        });
+        pg_sys::pfree((*data).locks.cast());
+        pg_sys::pfree(data.cast());
+
+        is_held
+    }
+}
+
+/// A row of `pg_database`.
+pub(crate) struct Database {
+    pub(crate) oid: pg_sys::Oid,
+    /// In whatever encoding it was created in.
+    pub(crate) name: CString,
+    pub(crate) allows_connections: bool,
+    pub(crate) is_template: bool,
+}
+
+/// The cluster's databases, read without SQL, as a process with no
+/// database has none. Call it in a transaction.
+pub(crate) fn databases() -> Vec<Database> {
+    let lock = pg_sys::AccessShareLock as pg_sys::LOCKMODE;
+    let mut found = Vec::new();
+    // SAFETY: a scan of a shared catalog, whose tuples are
+    // `pg_database` rows, valid until the next one is fetched.
+    unsafe {
+        let rel =
+            pg_sys::table_open(pg_sys::DatabaseRelationId, lock);
+        let scan = pg_sys::table_beginscan_catalog(
+            rel,
+            0,
+            std::ptr::null_mut(),
+        );
+        loop {
+            let tuple = pg_sys::heap_getnext(
+                scan,
+                pg_sys::ScanDirection::ForwardScanDirection,
+            );
+            if tuple.is_null() {
+                break;
+            }
+            let form = &*pg_sys::GETSTRUCT!(tuple)
+                .get()
+                .cast::<pg_sys::FormData_pg_database>();
+            found.push(Database {
+                oid: form.oid,
+                name: CStr::from_ptr(form.datname.data.as_ptr())
+                    .to_owned(),
+                allows_connections: form.datallowconn,
+                is_template: form.datistemplate,
+            });
+        }
+        pg_sys::table_endscan(scan);
+        pg_sys::table_close(rel, lock);
+    }
+
+    found
+}
+
+/// Ends this process with exit status `code`, as Postgres's own
+/// processes end; does not return.
+pub(crate) fn exit_process(code: i32) {
+    // SAFETY: runs the exit callbacks, then `exit`.
+    unsafe { pg_sys::proc_exit(code) }
 }
 
 /// Rereads the configuration files, as on SIGHUP.
@@ -920,9 +1061,7 @@ pub(crate) fn format_text(
                 1,
             );
             (!value.is_null()).then(|| {
-                std::ffi::CStr::from_ptr(value)
-                    .to_string_lossy()
-                    .into_owned()
+                CStr::from_ptr(value).to_string_lossy().into_owned()
             })
         })
         .flatten();

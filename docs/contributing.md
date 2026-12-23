@@ -163,7 +163,8 @@ on it; the fix, which used to follow ` — `, is the HINT.
 
 Unsafe code lives at the Postgres boundary: the `am/` callbacks and the safe wrappers in `pg.rs`,
 `engine/buffer.rs`, `engine/heap.rs`, `engine/cache.rs`, `engine/sorter.rs`, `vector.rs` and `guard.rs`,
-plus the SIMD kernels and the shared memory `worker/wake.rs` declares. Everything else uses those wrappers. A module with no unsafe code says
+plus the SIMD kernels, the shared memory `worker/wake.rs` declares and the worker registrations of
+`worker/handle.rs`. Everything else uses those wrappers. A module with no unsafe code says
 `#![forbid(unsafe_code)]`; keep it there. Every `unsafe` block carries a `// SAFETY:` comment that says why
 it is sound (clippy's `undocumented_unsafe_blocks`, which the `lint` job denies).
 

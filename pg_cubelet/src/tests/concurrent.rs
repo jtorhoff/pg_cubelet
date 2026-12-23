@@ -1342,9 +1342,7 @@ fn rebuilt_schedule(conninfo: &str) -> i64 {
 }
 
 /// The worker round of `db`, started; its pid.
-fn start_round(
-    db: &str
-) -> (pgrx::bgworkers::DynamicBackgroundWorker, i32) {
+fn start_round(db: &str) -> (crate::worker::WorkerHandle, i32) {
     start_rounds(db, 1)
 }
 
@@ -1352,7 +1350,7 @@ fn start_round(
 fn start_rounds(
     db: &str,
     rounds: usize,
-) -> (pgrx::bgworkers::DynamicBackgroundWorker, i32) {
+) -> (crate::worker::WorkerHandle, i32) {
     let dboid = Spi::get_one_with_args::<pg_sys::Oid>(
         r#"
             SELECT oid
@@ -1946,7 +1944,7 @@ fn fail_a_round(
 /// Terminates `worker`, backend `pid`; whether it exits within
 /// 30 s.
 fn terminated_promptly(
-    worker: &pgrx::bgworkers::DynamicBackgroundWorker,
+    worker: &crate::worker::WorkerHandle,
     pid: i32,
 ) -> bool {
     Spi::run_with_args(
@@ -1959,9 +1957,7 @@ fn terminated_promptly(
 }
 
 /// Whether `worker` exits within 30 s.
-fn ends_within_30s(
-    worker: &pgrx::bgworkers::DynamicBackgroundWorker
-) -> bool {
+fn ends_within_30s(worker: &crate::worker::WorkerHandle) -> bool {
     for _ in 0..3_000 {
         if worker.pid().is_err() {
             return true;
@@ -2172,7 +2168,7 @@ fn two_schedules(db: &str) -> String {
 fn hold_a_rebuild(
     db: &str,
     held: &str,
-) -> (String, pgrx::bgworkers::DynamicBackgroundWorker, i32) {
+) -> (String, crate::worker::WorkerHandle, i32) {
     let conninfo = two_schedules(db);
     for index in ["ric_idx", "zzz_idx"] {
         dblink_exec(&conninfo, &owe_sql(index));
@@ -2287,6 +2283,90 @@ fn a_round_stops_at_another_version() {
         ),
         (1, 0),
         "the check under way went on, the next did not"
+    );
+    drop_scratch(db);
+}
+
+/// Counts a row while backend `%L` naps in this database.
+const NAPPING: &str = r#"
+    SELECT COUNT(*)
+    FROM pg_stat_activity
+    WHERE
+        pid = %L
+        AND datname = CURRENT_DATABASE()
+        AND wait_event_type = 'Extension'
+"#;
+
+/// A worker is ended for a `DROP DATABASE` of its database, without
+/// `FORCE`, which it kept from running for as long as it napped.
+#[pg_test]
+fn a_worker_lets_its_database_be_dropped() {
+    let db = "cubelet_worker_drop";
+    let conninfo = concurrent_db(db);
+    let (worker, pid) = start_rounds(db, 10_000);
+    wait_until(&conninfo, NAPPING, &[&pid]);
+    dblink_exec(
+        &dblink_conninfo(),
+        &format_sql("DROP DATABASE %I", &[&db]),
+    );
+    worker.wait_for_shutdown().expect("the worker ended");
+}
+
+/// A `DROP EXTENSION` ends its worker at the next round. That it goes
+/// without an ERROR, `scripts/docker-smoke.sh` checks in the log.
+#[pg_test]
+fn a_worker_exits_once_its_extension_is_dropped() {
+    let db = "cubelet_worker_gone";
+    let conninfo = concurrent_db(db);
+    let (worker, pid) = start_rounds(db, 10_000);
+    wait_until(&conninfo, NAPPING, &[&pid]);
+    dblink_exec(&conninfo, "DROP EXTENSION pg_cubelet");
+    assert!(ends_within_30s(&worker), "it goes on");
+    dblink_exec(
+        &dblink_conninfo(),
+        &format_sql("DROP DATABASE %I WITH (FORCE)", &[&db]),
+    );
+}
+
+/// The version guard is asked again after the concurrent rebuilds: an
+/// extension updated during one has no dead copy dropped.
+#[pg_test]
+fn a_round_drops_no_copy_at_another_version() {
+    let db = "cubelet_worker_late_version";
+    let (conninfo, _) = drifted_schedule(db);
+    let other =
+        "(embedding vector_l2_ops) WITH (small_n_threshold = 200)";
+    dblink_exec(
+        &conninfo,
+        &format_sql(
+            "CREATE INDEX ric_two ON ric USING cubelet %s",
+            &[&other],
+        ),
+    );
+    dblink_exec(
+        &conninfo,
+        "DO $d$ BEGIN PERFORM \
+         cubelet.schedule_maintenance('ric_two'); END $d$",
+    );
+    invalid_index(&conninfo, "ric_two_ccnew", other);
+    hold(&conninfo, &OLD_SNAPSHOT);
+    let (worker, pid) = start_round(db);
+    wait_until(&conninfo, WAITING_FOR_SNAPSHOTS, &[&pid]);
+    dblink_exec(
+        &conninfo,
+        r#"
+            UPDATE pg_extension
+            SET
+                extversion = '0.0.0'
+            WHERE
+                extname = 'pg_cubelet'
+        "#,
+    );
+    release();
+    worker.wait_for_shutdown().expect("the round ended");
+    assert_eq!(
+        existing(&conninfo, &["ric_two_ccnew"]),
+        "ric_two_ccnew"
     );
     drop_scratch(db);
 }
