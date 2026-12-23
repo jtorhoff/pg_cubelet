@@ -24,9 +24,12 @@ pg_pinecone's history.
     uncounted.
 - **The maintenance worker waits for no other transaction long.** Each index is checked in a transaction of its
   own, and what another one holds (the index, its table, its schedule) is passed over, said once in the server
-  log and asked again in a later round; only a rebuild waits, as the database's `lock_timeout` says. The worker
-  runs without `transaction_timeout`, as autovacuum does. An index that its owner rebuilt or unscheduled while
-  the rebuilds before it ran is left out. Each failed attempt is a line in the server log.
+  log and asked again in a later round; only a rebuild waits, as the database's `lock_timeout` says, and a drop
+  of a dead copy, 5 s at most. The worker runs without `transaction_timeout`, as autovacuum does. An index that
+  its owner rebuilt or unscheduled while the rebuilds before it ran is left out. Each failed attempt is a line
+  in the server log.
+- **Hints that show a query of your table say to run it as the table's owner**, not as a superuser: a view put
+  in the table's place would run its functions as whoever reads it.
 - **`pg_stat_user_indexes.idx_scan` counts the searches of a pg_cubelet index.** It stayed 0.
 - **VACUUM splits grown lists.** A list past 1.5 times the average list at the build, times the square root
   of the table's growth since, is split in two by 2-means. With the automatic list count that is 1.5 times a

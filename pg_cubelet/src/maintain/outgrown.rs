@@ -188,7 +188,7 @@ fn outgrown(
 
 /// Schedules a round waits for (`worker::join`'s `lock_timeout`
 /// each), at most.
-const WAITS_PER_ROUND: u32 = 3;
+pub(super) const WAITS_PER_ROUND: u32 = 3;
 
 /// Schedules each unscheduled flat index that inserts grew to twice
 /// its `small_n_threshold`, where an insert first warns, if its

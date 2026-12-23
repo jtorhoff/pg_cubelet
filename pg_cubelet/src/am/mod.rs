@@ -139,8 +139,8 @@ unsafe extern "C-unwind" fn ambuild(
                 checked.metric,
                 &opts,
                 checked.filter,
-                // The REINDEX trigger moves the copied index's
-                // schedule to this copy (`maintain::carry`).
+                // For the copied index's schedule to move to this
+                // copy (`maintain::carry`).
                 || crate::maintain::note_concurrent_copy(copy_oid),
             );
         // The build may have run the f16 conversion's first check.

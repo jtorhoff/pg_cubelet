@@ -243,7 +243,8 @@ report, and the first round after charges the searches made meanwhile. What the 
 - **It waits for no other transaction long.** It passes over an index that is locked, or whose table or schedule
   is (an open `ALTER TABLE`, `REINDEX` or `schedule_maintenance`), says so once in the server log, and checks it
   in a later round. A schedule held while its index is rebuilt is moved to the new index in a later round. Only
-  the rebuild itself waits for the transactions in its way, for as long as the database's `lock_timeout` says.
+  the rebuild itself waits for the transactions in its way, for as long as the database's `lock_timeout` says,
+  and a drop of a dead copy, for 5 s at most.
 - **After a failover** it counts searches from its first round on the promoted server: the debt run up is kept,
   and the searches before that round are not charged.
 - **An index it cannot test** keeps its last reading, or has none and runs up no debt; the server log says why

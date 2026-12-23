@@ -117,7 +117,7 @@ fn drop_each(dead: Vec<DeadCopy>) {
 }
 
 fn rebuild(due: Due) -> bool {
-    // An error here is its WARNING: the next round asks.
+    // `bookkeeping` reports an error: the next round asks.
     let goes_on = bookkeeping(&due, || {
         let still_due = round::still_due(&due);
         if still_due {
@@ -184,8 +184,9 @@ fn drop_leftovers(
 /// Records how the rebuild of `due` ended (`failure`: its message)
 /// and moves its schedule to the copy. True for a rebuild that
 /// succeeded. While another transaction holds the schedule nothing is
-/// recorded: a later round, of this worker or the next, finds the
-/// index gone and the note of its rebuild (`table::purge_gone`).
+/// recorded, and a failure is only in the server log. After a success
+/// a later round, of this worker or the next, finds the index gone
+/// and the note of its rebuild (`table::purge_gone`).
 fn settle(
     due: Due,
     failure: Option<String>,
@@ -196,6 +197,7 @@ fn settle(
     let succeeded = failure.is_none();
     let Err(e) = settled(failure.as_deref()) else {
         carry::recorded(due.index_relid);
+        settle_other(&due);
 
         return succeeded;
     };
@@ -221,6 +223,27 @@ fn settle(
     }
 
     false
+}
+
+/// Moves the schedule of an index that the REINDEX for `due` rebuilt
+/// in its place, having its name by then. Now and not in the next
+/// round: only this worker knows the copy.
+fn settle_other(due: &Due) {
+    let Some(other) = carry::last_copied() else {
+        return;
+    };
+    // An ERROR is reported, and the next round asks.
+    let _ = bookkeeping(due, || {
+        if crate::pg::relation_name(other).is_some() {
+            return;
+        }
+        if table::held_by_another(other) {
+            note_held(Some(other), "its schedule is locked");
+
+            return;
+        }
+        unless_held(Some(other), || table::purge_gone(other));
+    });
 }
 
 /// Runs `body` in a transaction of its own; an ERROR in it comes back

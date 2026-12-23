@@ -13,13 +13,16 @@ use std::panic::AssertUnwindSafe;
 use pgrx::{prelude::*, spi::Spi};
 
 use super::{
-    carry::{kept_copy, rule_out_twins},
+    carry::kept_copy,
     leftovers::{move_schedule, swapped_out},
-    outgrown::{FlatVerdict, Found, schedule_outgrown, verdict},
+    outgrown::{
+        FlatVerdict, Found, WAITS_PER_ROUND, schedule_outgrown,
+        verdict,
+    },
     table::{
-        Attempt, Outcome, attempt, candidates, held_by_another,
-        is_valid, move_to_copy, note_rebuild, purge_gone,
-        record_failure, record_success,
+        Attempt, Outcome, attempt, candidates, count_failure,
+        held_by_another, log_failure, move_to_copy, note_rebuild,
+        purge_gone, record_failure, record_success,
     },
 };
 use crate::{guard, spi::format_sql, worker::wake};
@@ -97,7 +100,9 @@ pub(super) fn note_held(
         "pg_cubelet: {what} is passed over while another transaction \
          is in its way: {why}. The oldest ones: SELECT pid, \
          xact_start, state, query FROM pg_catalog.pg_stat_activity \
-         WHERE xact_start IS NOT NULL ORDER BY xact_start;"
+         WHERE xact_start IS NOT NULL ORDER BY xact_start; and \
+         the prepared ones: SELECT * FROM \
+         pg_catalog.pg_prepared_xacts ORDER BY prepared;"
     );
 }
 
@@ -117,11 +122,8 @@ pub(super) fn freed(index: pg_sys::Oid) {
 /// off, but for the schedules of [`swapped_out`] indexes.
 pub(crate) fn begin_round() -> Vec<pg_sys::Oid> {
     // Even with maintenance off: a schedule left on `_ccold` is
-    // purged once that is dropped. Each by itself: one that is held
-    // keeps no other.
-    for (old, new) in swapped_out() {
-        unless_held(Some(old), || move_schedule(old, new));
-    }
+    // purged once that is dropped.
+    move_swapped_out();
     if !crate::gucs::AUTO_MAINTAIN.get() {
         return Vec::new();
     }
@@ -132,6 +134,33 @@ pub(crate) fn begin_round() -> Vec<pg_sys::Oid> {
     }
 
     scheduled
+}
+
+/// Moves the schedules of [`swapped_out`] indexes, each by itself:
+/// one that is held keeps no other, and costs no wait. What still
+/// waits (a lock taken in between, the copy scheduled in an open
+/// transaction) does so a few times a round, like
+/// [`schedule_outgrown`].
+fn move_swapped_out() {
+    let mut swapped = swapped_out();
+    swapped.sort_by_key(|&(old, _)| last_held(old));
+    let mut waits = 0;
+    for (old, new) in swapped {
+        if held_by_another(old) {
+            note_held(Some(old), "its schedule is locked");
+            continue;
+        }
+        if unless_held(Some(old), || move_schedule(old, new))
+            .is_some()
+        {
+            freed(old);
+            continue;
+        }
+        waits += 1;
+        if waits >= WAITS_PER_ROUND {
+            break;
+        }
+    }
 }
 
 /// Once per database, until it is back on: a WARNING that
@@ -168,8 +197,9 @@ pub(crate) enum Checked {
     Due(Due),
 }
 
-/// Checks one scheduled index and records how that went, a rebuild
-/// apart ([`settle`]). A plain REINDEX of a due one if `rebuild`.
+/// Checks one scheduled index and records how that went, a
+/// concurrent rebuild apart ([`settle`]). A plain REINDEX of a due
+/// one if `rebuild`.
 pub(crate) fn check(
     index_relid: pg_sys::Oid,
     rebuild: bool,
@@ -222,11 +252,8 @@ pub(crate) fn check(
         Attempt::Failed(message) => {
             record_failure(index_relid, &message)
         }
-        Attempt::PassedOver => {
-            note_held(
-                Some(index_relid),
-                "the index, its table or its schedule is locked",
-            );
+        Attempt::PassedOver(why) => {
+            note_held(Some(index_relid), &why);
 
             return Checked::Nothing;
         }
@@ -237,9 +264,15 @@ pub(crate) fn check(
             Outcome::Rebuilt => {
                 // Held by now: the rebuild stands, unrecorded, and
                 // the next round opens the new file's ledger.
-                unless_held(Some(index_relid), || {
+                let recorded = unless_held(Some(index_relid), || {
                     record_success(index_relid, true, drift)
                 });
+                if recorded.is_none() {
+                    log!(
+                        "pg_cubelet: that index was rebuilt; only \
+                         its last_maintained_at is not updated"
+                    );
+                }
 
                 return Checked::Rebuilt;
             }
@@ -423,25 +456,14 @@ pub(super) fn settle(
     due: &Due,
     failure: Option<&str>,
 ) {
-    rule_out_twins();
-    if is_valid(due.index_relid) {
-        // The name was another index's by the time the REINDEX had
-        // its lock. That one's schedule moves in the next round.
-        record_failure(
-            due.index_relid,
-            failure.unwrap_or(
-                "another index had taken its name and was rebuilt \
-                 in its place",
-            ),
-        );
-
-        return;
+    // Before anything that may wait: a held schedule rolls back the
+    // record, and the log is then all there is of the failure.
+    if let Some(message) = failure {
+        log_failure(due.index_relid, message);
     }
-    let keyed = if kept_copy(due.index_relid).is_some() {
-        move_to_copy(due.index_relid).unwrap_or(due.index_relid)
-    } else {
-        due.index_relid
-    };
+    let copy = kept_copy(due.index_relid)
+        .and_then(|_| move_to_copy(due.index_relid));
+    let keyed = copy.unwrap_or(due.index_relid);
     if crate::pg::relation_name(keyed).is_none() {
         // Dropped meanwhile, for `purge_gone`: an index that has its
         // name now is another.
@@ -450,8 +472,13 @@ pub(super) fn settle(
         return;
     }
 
-    match failure {
-        None => record_success(keyed, true, 0.0),
-        Some(message) => record_failure(keyed, message),
+    match (failure, copy) {
+        (Some(message), _) => count_failure(keyed, message),
+        (None, Some(copy)) => record_success(copy, true, 0.0),
+        (None, None) => record_failure(
+            keyed,
+            "another index had taken its name and was rebuilt in its \
+             place",
+        ),
     }
 }

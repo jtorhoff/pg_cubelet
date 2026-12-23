@@ -11,9 +11,12 @@
 //! moves nothing. Every REINDEX drains the pairs. Two indexes of
 //! one definition on a table are ambiguous: neither schedule is
 //! moved, and the trigger raises a NOTICE to a client whose REINDEX
-//! replaced a scheduled one (the worker settles its own rebuild,
-//! `round::settle`). A copy scheduled since its swap keeps its
-//! own schedule.
+//! replaced a scheduled one. A copy scheduled since its swap keeps
+//! its own schedule.
+//!
+//! That is for a client's REINDEX. The worker keeps the copies of
+//! its own in [`KEPT`] and moves the schedule itself, a twin's too
+//! (`round::settle`): the trigger gets none of them.
 
 #![forbid(unsafe_code)]
 
@@ -27,42 +30,35 @@ thread_local! {
     static COPIES: RefCell<Vec<(pg_sys::Oid, pg_sys::Oid, bool)>> =
         const { RefCell::new(Vec::new()) };
 
-    /// The worker's: the copy each rebuild not yet recorded built
-    /// and the indexes it may have copied. An oid outlasts a
-    /// rename, unlike the name the schedule notes for the next
-    /// worker. And the REINDEX looks its name up again after a wait
-    /// for a lock, so it can copy another index than it was for.
-    static KEPT: RefCell<Vec<(pg_sys::Oid, Vec<pg_sys::Oid>)>> =
+    /// The worker's: `(copied, copy)` of each rebuild not yet
+    /// recorded. An oid outlasts a rename, unlike the name the
+    /// schedule notes for the next worker.
+    static KEPT: RefCell<Vec<(pg_sys::Oid, pg_sys::Oid)>> =
         const { RefCell::new(Vec::new()) };
 }
 
-/// The worker's copy that replaced `index`, which is gone or invalid.
+/// The copy the worker's last rebuild of `index` built, valid once
+/// it replaced that.
 pub(super) fn kept_copy(index: pg_sys::Oid) -> Option<pg_sys::Oid> {
     KEPT.with_borrow(|kept| {
         kept.iter()
             .rev()
-            .find(|(_, copied)| copied.contains(&index))
-            .map(|(copy, _)| *copy)
+            .find(|(copied, _)| *copied == index)
+            .map(|(_, copy)| *copy)
     })
 }
 
-/// Leaves the worker's last copy only the indexes that a rebuild
-/// can have replaced: not a valid one, its twin.
-pub(super) fn rule_out_twins() {
-    KEPT.with_borrow_mut(|kept| {
-        if let Some((_, copied)) = kept.last_mut() {
-            copied.retain(|index| !super::table::is_valid(*index));
-        }
-    });
+/// The index the worker copied last, not yet [`recorded`]. Not always
+/// the one it was to: the REINDEX looks its name up again after a
+/// wait for a lock.
+pub(super) fn last_copied() -> Option<pg_sys::Oid> {
+    KEPT.with_borrow(|kept| kept.last().map(|(copied, _)| *copied))
 }
 
 /// The rebuild of `index` is recorded: its copy is not needed.
 pub(super) fn recorded(index: pg_sys::Oid) {
-    let copy = kept_copy(index);
     KEPT.with_borrow_mut(|kept| {
-        kept.retain(|(c, copied)| {
-            Some(*c) != copy && !copied.is_empty()
-        });
+        kept.retain(|(copied, _)| *copied != index);
     });
 }
 
@@ -93,11 +89,45 @@ const COPIED_SQL: &str = r#"
         AND oc.reloptions IS NOT DISTINCT FROM nc.reloptions
 "#;
 
-/// The candidates for the index `copy` copies, by `COPIED_SQL`.
+/// The index that `$1` copies, valid or not: the REINDEX holds its
+/// session's lock on it, on the copy and on the table throughout.
+/// The worker holds no such lock on another.
+const LOCKED_SQL: &str = r#"
+    SELECT o.indexrelid
+    FROM
+        pg_catalog.pg_index AS n
+    JOIN
+        pg_catalog.pg_index AS o
+        ON o.indrelid = n.indrelid
+        AND o.indexrelid <> n.indexrelid
+    JOIN
+        pg_catalog.pg_locks AS l
+        ON l.relation = o.indexrelid
+    JOIN
+        pg_catalog.pg_database AS d
+        ON d.oid = l.database
+    WHERE
+        n.indexrelid = $1
+        AND d.datname = pg_catalog.current_database()
+        AND l.locktype = 'relation'
+        AND l.pid = pg_catalog.pg_backend_pid()
+        AND l.mode = 'ShareUpdateExclusiveLock'
+        AND l.granted
+"#;
+
+/// The index `copy` copies, or the candidates for it: a client may
+/// hold a lock on any index (`COPIED_SQL`), the worker does not
+/// (`LOCKED_SQL`).
 fn copied_indexes(copy: pg_sys::Oid) -> Vec<pg_sys::Oid> {
+    let sql = if crate::worker::is_this_process() {
+        LOCKED_SQL
+    } else {
+        COPIED_SQL
+    };
+
     Spi::connect(|client| {
         client
-            .select(COPIED_SQL, None, &[copy.into()])
+            .select(sql, None, &[copy.into()])
             .expect("pg_cubelet: the copied index lookup failed")
             .filter_map(|row| {
                 row.get::<pg_sys::Oid>(1)
@@ -142,7 +172,11 @@ pub(crate) fn note_concurrent_copy(copy: pg_sys::Oid) {
     // and not here: a trigger would wait for a schedule another
     // transaction holds as long as the rebuild waits for its locks.
     if crate::worker::is_this_process() {
-        KEPT.with_borrow_mut(|kept| kept.push((copy, twins)));
+        KEPT.with_borrow_mut(|kept| {
+            kept.extend(
+                twins.into_iter().map(|copied| (copied, copy)),
+            )
+        });
 
         return;
     }

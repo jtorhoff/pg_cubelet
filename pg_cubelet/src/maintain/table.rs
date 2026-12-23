@@ -93,12 +93,16 @@ extension_sql!(
     r#"
         CREATE FUNCTION cubelet._maintenance_attempt(
             p_index_relid oid,
-            -- Whether to REINDEX an index found due.
+            -- Whether to REINDEX an index found due, blocking writes:
+            -- only with `cubelet.maintain_concurrently` off. A
+            -- function cannot run REINDEX CONCURRENTLY: by default
+            -- the worker does, after this has found the index due.
             p_rebuild boolean,
             -- A flat index's verdict (`maintain`, "Flat indexes"),
             -- NULL for one its search debt decides.
             p_flat_due boolean,
-            -- NULL: passed over, it or its table is locked.
+            -- NULL: passed over, a lock it needs is held; `error`
+            -- says which, if a wait for it ran out.
             OUT due boolean,
             OUT reindexed boolean,
             OUT gone boolean,
@@ -169,10 +173,9 @@ extension_sql!(
             END IF;
         EXCEPTION
             WHEN lock_not_available THEN
+                error := SQLERRM;
                 -- Outside the rebuild: passed over.
-                IF v_rebuilding THEN
-                    error := SQLERRM;
-                ELSE
+                IF NOT v_rebuilding THEN
                     due := NULL;
                 END IF;
             -- OTHERS leaves a cancel out, and what the REINDEX runs
@@ -206,7 +209,8 @@ pub(super) fn candidates() -> Vec<pg_sys::Oid> {
                         -- would make it valid.
                         AND NOT EXISTS (
                                 SELECT 1
-                                FROM pg_catalog.pg_index AS x
+                                FROM
+                                    pg_catalog.pg_index AS x
                                 JOIN
                                     pg_catalog.pg_class AS c
                                     ON c.oid = x.indexrelid
@@ -243,8 +247,8 @@ pub(super) enum Attempt {
     Gone,
     /// The check or the REINDEX raised this message.
     Failed(String),
-    /// Not checked: the table or the index is locked.
-    PassedOver,
+    /// Not checked: a lock it needs is held, by this message.
+    PassedOver(String),
     Checked(Outcome),
 }
 
@@ -281,12 +285,14 @@ pub(super) fn attempt(
             return Attempt::Gone;
         }
         let error = crate::spi::opt::<String>(&row, "error");
+        let Some(due) = crate::spi::opt::<bool>(&row, "due") else {
+            return Attempt::PassedOver(error.unwrap_or_else(|| {
+                "the index or its table is locked".to_string()
+            }));
+        };
         if let Some(message) = error {
             return Attempt::Failed(message);
         }
-        let Some(due) = crate::spi::opt::<bool>(&row, "due") else {
-            return Attempt::PassedOver;
-        };
         let reindexed = crate::spi::col::<bool>(&row, "reindexed");
         let outcome = match (due, reindexed) {
             (_, true) => Outcome::Rebuilt,
@@ -354,14 +360,14 @@ pub(super) fn held_by_another(index_relid: pg_sys::Oid) -> bool {
                     )
 
                     SELECT NOT EXISTS (
-                        SELECT 1
-                        FROM free
-                    ) AND EXISTS (
-                        SELECT 1
-                        FROM cubelet.index_maintenance AS m
-                        WHERE
-                            m.index_relid::OID = $1
-                    )
+                            SELECT 1
+                            FROM free
+                        ) AND EXISTS (
+                                  SELECT 1
+                                  FROM cubelet.index_maintenance AS m
+                                  WHERE
+                                      m.index_relid::OID = $1
+                              )
                 "#,
                 &[index_relid.into()],
             )
@@ -409,24 +415,6 @@ pub(super) fn move_to_copy(
     move_schedule(index_relid, copy);
 
     Some(copy)
-}
-
-/// Whether `index` exists and is valid.
-pub(super) fn is_valid(index: pg_sys::Oid) -> bool {
-    Spi::get_one_with_args::<bool>(
-        r#"
-            SELECT EXISTS (
-                SELECT 1
-                FROM pg_catalog.pg_index
-                WHERE
-                    indexrelid = $1
-                    AND indisvalid
-            )
-        "#,
-        &[index.into()],
-    )
-    .expect("pg_cubelet: the index's lookup failed")
-    .expect("pg_cubelet: EXISTS is NULL")
 }
 
 /// The valid, unscheduled pg_cubelet index that this worker's rebuild
@@ -534,6 +522,14 @@ pub(crate) fn record_failure(
     message: &str,
 ) {
     // Whatever becomes of the record.
+    log_failure(index_relid, message);
+    count_failure(index_relid, message);
+}
+
+pub(super) fn log_failure(
+    index_relid: pg_sys::Oid,
+    message: &str,
+) {
     log!(
         "pg_cubelet: maintenance of index {} failed: {message}",
         pg::relation_name(index_relid).map_or_else(
@@ -543,6 +539,13 @@ pub(crate) fn record_failure(
             }
         )
     );
+}
+
+/// [`record_failure`] without its line in the log.
+pub(super) fn count_failure(
+    index_relid: pg_sys::Oid,
+    message: &str,
+) {
     let attempts = Spi::get_one_with_args::<i32>(
         r#"
             WITH failed AS (

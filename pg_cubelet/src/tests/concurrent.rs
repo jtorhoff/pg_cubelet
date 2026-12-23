@@ -1883,6 +1883,48 @@ const WAITING_FOR_SNAPSHOTS: &str = "SELECT count(*) FROM \
      pg_stat_progress_create_index WHERE pid = %L AND phase = \
      'waiting for old snapshots'";
 
+/// Counts the locks backend `%L` waits for.
+const WAITING_FOR_A_LOCK: &str = r#"
+    SELECT COUNT(*)
+    FROM pg_locks
+    WHERE
+        pid = %L
+        AND NOT granted
+"#;
+
+/// Counts a row once index `%L` was checked.
+const CHECKED: &str = r#"
+    SELECT COUNT(*)
+    FROM cubelet.index_maintenance
+    WHERE
+        last_checked_at IS NOT NULL
+        AND index_relid = %L::REGCLASS
+"#;
+
+/// Counts a row once the rebuild of index `%L` is recorded.
+const RECORDED: &str = r#"
+    SELECT COUNT(*)
+    FROM cubelet.index_maintenance
+    WHERE
+        last_maintained_at IS NOT NULL
+        AND index_relid::OID = TO_REGCLASS(%L)
+"#;
+
+/// Counts a row once relation `%L` is dropped.
+const DROPPED: &str = r#"
+    SELECT COUNT(*)
+    FROM (
+        SELECT 1
+        WHERE
+            NOT EXISTS (
+                    SELECT 1
+                    FROM pg_class
+                    WHERE
+                        oid = %L
+                )
+    ) AS dropped
+"#;
+
 /// A worker round of `db` whose rebuild fails: an older snapshot
 /// holds it in its last wait, its copy built, until it is cancelled
 /// there.
@@ -1984,12 +2026,7 @@ fn sigterm_ends_a_plain_reindex() {
         &["BEGIN", "LOCK TABLE ric IN ROW EXCLUSIVE MODE"],
     );
     let (worker, pid) = start_round(db);
-    wait_until(
-        &conninfo,
-        "SELECT count(*) FROM pg_locks WHERE pid = %L AND NOT \
-         granted",
-        &[&pid],
-    );
+    wait_until(&conninfo, WAITING_FOR_A_LOCK, &[&pid]);
     let exited = terminated_promptly(&worker, pid);
     release();
     assert!(exited, "the REINDEX outlived a SIGTERM");
@@ -2157,12 +2194,7 @@ fn hold_a_rebuild(
         ],
     );
     let (worker, pid) = start_round(db);
-    wait_until(
-        &conninfo,
-        "SELECT count(*) FROM pg_locks WHERE pid = %L AND NOT \
-         granted",
-        &[&pid],
-    );
+    wait_until(&conninfo, WAITING_FOR_A_LOCK, &[&pid]);
 
     (conninfo, worker, pid)
 }
@@ -2323,10 +2355,19 @@ fn a_rebuild_whose_reason_is_gone_is_left_out() {
         )
     };
     for sql in [
-        "DO $d$ BEGIN PERFORM cubelet.schedule_maintenance(\
-         'zzz_idx', 'infinity'); END $d$",
-        "UPDATE cubelet.index_maintenance SET queue_parked = TRUE \
-         WHERE index_relid = 'zzz_idx'::REGCLASS",
+        r#"
+            DO $d$ BEGIN
+                PERFORM cubelet.schedule_maintenance('zzz_idx',
+                    'infinity');
+            END $d$
+        "#,
+        r#"
+            UPDATE cubelet.index_maintenance
+            SET
+                queue_parked = TRUE
+            WHERE
+                index_relid = 'zzz_idx'::REGCLASS
+        "#,
         "REINDEX INDEX zzz_idx",
         "",
     ] {
@@ -2344,12 +2385,7 @@ fn a_rebuild_whose_reason_is_gone_is_left_out() {
         // Holds the concurrent rebuild of the first in its last wait.
         hold(&conninfo, &OLD_SNAPSHOT);
         let (worker, pid) = start_round(db);
-        wait_until(
-            &conninfo,
-            "SELECT count(*) FROM pg_locks WHERE pid = %L AND NOT \
-             granted",
-            &[&pid],
-        );
+        wait_until(&conninfo, WAITING_FOR_A_LOCK, &[&pid]);
         if sql.is_empty() {
             open_schedule("zzz_idx", &conninfo);
         } else {
@@ -2421,26 +2457,21 @@ fn a_schedule_opened_during_the_rebuild_is_settled_later() {
     let before = oid();
     hold(&conninfo, &OLD_SNAPSHOT);
     let (worker, pid) = start_rounds(db, 4);
-    wait_until(
-        &conninfo,
-        "SELECT count(*) FROM pg_locks WHERE pid = %L AND NOT \
-         granted",
-        &[&pid],
-    );
+    wait_until(&conninfo, WAITING_FOR_A_LOCK, &[&pid]);
     open_schedule("ric_idx", &conninfo);
     release();
     // Another index is checked meanwhile, again and again.
     dblink_exec(
         &conninfo,
-        "UPDATE cubelet.index_maintenance SET last_checked_at = \
-         NULL WHERE index_relid = 'zzz_idx'::REGCLASS",
+        r#"
+            UPDATE cubelet.index_maintenance
+            SET
+                last_checked_at = NULL
+            WHERE
+                index_relid = 'zzz_idx'::REGCLASS
+        "#,
     );
-    wait_until(
-        &conninfo,
-        "SELECT count(*) FROM cubelet.index_maintenance WHERE \
-         last_checked_at IS NOT NULL AND index_relid = %L::REGCLASS",
-        &[&"zzz_idx"],
-    );
+    wait_until(&conninfo, CHECKED, &[&"zzz_idx"]);
     let (rebuilt, recorded) =
         (oid(), rebuilt_index(&conninfo, "ric_idx"));
     worker.wait_for_shutdown().expect("the rounds ended");
@@ -2467,20 +2498,10 @@ fn a_renamed_copy_gets_its_unsettled_schedule() {
         dblink_i64(&conninfo, "SELECT 'ric_idx'::REGCLASS::OID");
     hold(&conninfo, &OLD_SNAPSHOT);
     let (worker, pid) = start_rounds(db, 600);
-    wait_until(
-        &conninfo,
-        "SELECT count(*) FROM pg_locks WHERE pid = %L AND NOT \
-         granted",
-        &[&pid],
-    );
+    wait_until(&conninfo, WAITING_FOR_A_LOCK, &[&pid]);
     open_schedule("ric_idx", &conninfo);
     release();
-    wait_until(
-        &conninfo,
-        "SELECT count(*) FROM (SELECT 1 WHERE NOT EXISTS (SELECT \
-         FROM pg_class WHERE oid = %L)) AS dropped",
-        &[&before],
-    );
+    wait_until(&conninfo, DROPPED, &[&before]);
     dblink_exec(&conninfo, "ALTER INDEX ric_idx RENAME TO ric_new");
     hold(&conninfo, &["SET track_activities = off"]);
     assert_eq!(
@@ -2489,13 +2510,7 @@ fn a_renamed_copy_gets_its_unsettled_schedule() {
         "not recorded while it is held"
     );
     close_schedule();
-    wait_until(
-        &conninfo,
-        "SELECT count(*) FROM cubelet.index_maintenance WHERE \
-         last_maintained_at IS NOT NULL AND index_relid::OID = \
-         to_regclass(%L)",
-        &[&"ric_new"],
-    );
+    wait_until(&conninfo, RECORDED, &[&"ric_new"]);
     release();
     worker.terminate().wait_for_shutdown().expect("it ended");
     assert_eq!(all_schedules(&conninfo), 2, "none lost");
@@ -2503,11 +2518,23 @@ fn a_renamed_copy_gets_its_unsettled_schedule() {
 }
 
 /// An index that takes the due one's name while its rebuild waits
-/// is rebuilt in its place: each keeps its own schedule, and the due
-/// one is rebuilt in a later round. The two are twins.
+/// is rebuilt in its place: each keeps its own schedule at once, and
+/// the due one is rebuilt in a later round. The two are twins.
 #[pg_test]
 fn a_rebuild_of_a_swapped_name_is_the_other_indexs() {
-    let db = "cubelet_worker_swapped";
+    swap_names_under_a_rebuild("cubelet_worker_swapped", false);
+}
+
+/// An invalid one was no more replaced for that.
+#[pg_test]
+fn a_rebuild_of_an_invalid_indexs_name_is_the_other_indexs() {
+    swap_names_under_a_rebuild("cubelet_worker_swapinv", true);
+}
+
+fn swap_names_under_a_rebuild(
+    db: &str,
+    invalid: bool,
+) {
     let conninfo = two_schedules(db);
     dblink_exec(
         &conninfo,
@@ -2517,7 +2544,7 @@ fn a_rebuild_of_a_swapped_name_is_the_other_indexs() {
                 (small_n_threshold = 100);
 
             DO $d$ BEGIN
-                PERFORM cubelet.schedule_maintenance('zzz_two');
+                PERFORM cubelet.schedule_maintenance('zzz_two', 7);
             END $d$
         "#,
     );
@@ -2526,9 +2553,14 @@ fn a_rebuild_of_a_swapped_name_is_the_other_indexs() {
     }
     let two =
         dblink_i64(&conninfo, "SELECT 'zzz_two'::REGCLASS::OID");
+    let due =
+        dblink_i64(&conninfo, "SELECT 'zzz_idx'::REGCLASS::OID");
+    if invalid {
+        invalidate("zzz_idx", &conninfo);
+    }
     // The rebuild of `ric_idx` waits: `zzz_idx` is found due, next.
     hold(&conninfo, &OLD_SNAPSHOT);
-    let (worker, pid) = start_rounds(db, 600);
+    let (worker, pid) = start_round(db);
     wait_until(&conninfo, WAITING_FOR_SNAPSHOTS, &[&pid]);
     let swap = |sql: &str| {
         Spi::run_with_args(
@@ -2553,21 +2585,33 @@ fn a_rebuild_of_a_swapped_name_is_the_other_indexs() {
         &[&pid],
     );
     swap("COMMIT");
-    for index in ["zzz_idx", "zzz_old"] {
-        wait_until(
+    Spi::run("SELECT dblink_disconnect('ric_swap')")
+        .expect("disconnect the swapper");
+    worker.wait_for_shutdown().expect("the round ended");
+    let oid = |index: &str| {
+        dblink_i64(
             &conninfo,
-            "SELECT count(*) FROM cubelet.index_maintenance WHERE \
-             last_maintained_at IS NOT NULL AND index_relid::OID = \
-             to_regclass(%L)",
-            &[&index],
-        );
-    }
-    worker.terminate().wait_for_shutdown().expect("it ended");
-    assert_ne!(
-        dblink_i64(&conninfo, "SELECT 'zzz_idx'::REGCLASS::OID"),
-        two,
-        "the other was rebuilt"
+            &format_sql("SELECT %L::REGCLASS::OID", &[&index]),
+        )
+    };
+    assert_ne!(oid("zzz_idx"), two, "the other was rebuilt");
+    // Now: only that worker knew the copy.
+    assert_eq!(rebuilt_index(&conninfo, "zzz_idx"), 1, "recorded");
+    assert_eq!(
+        scheduled_where(
+            &conninfo,
+            "debt_threshold = 7 AND index_relid = \
+             'zzz_idx'::REGCLASS",
+        ),
+        1,
+        "its own schedule"
     );
+    assert_eq!(oid("zzz_old"), due, "premise: the due one was not");
+    assert_eq!(rebuilt_index(&conninfo, "zzz_old"), 0, "nor said so");
+
+    a_round(db);
+    assert_ne!(oid("zzz_old"), due, "rebuilt by the next worker");
+    assert_eq!(rebuilt_index(&conninfo, "zzz_old"), 1);
     assert_eq!(all_schedules(&conninfo), 3, "none lost");
     drop_scratch(db);
 }
@@ -2643,6 +2687,408 @@ fn a_rebuild_that_cannot_be_recorded_stands() {
     drop_scratch(db);
 }
 
+/// Leaves `index` as a `DROP INDEX CONCURRENTLY` cut short does.
+fn invalidate(
+    index: &str,
+    conninfo: &str,
+) {
+    dblink_exec(
+        conninfo,
+        &format_sql(
+            r#"
+                UPDATE pg_index
+                SET
+                    indisvalid = FALSE
+                WHERE
+                    indexrelid = %L::REGCLASS
+            "#,
+            &[&index],
+        ),
+    );
+}
+
+/// An invalid index (a `DROP INDEX CONCURRENTLY` cut short) is
+/// rebuilt, and keeps its schedule.
+#[pg_test]
+fn an_invalid_index_keeps_its_schedule_when_rebuilt() {
+    let db = "cubelet_worker_invalid";
+    let conninfo = new_schedule(db);
+    dblink_exec(&conninfo, &owe_sql("ric_idx"));
+    invalidate("ric_idx", &conninfo);
+    a_round(db);
+    assert_eq!(invalid_indexes(&conninfo), 0, "rebuilt");
+    assert_eq!(rebuilt_index(&conninfo, "ric_idx"), 1, "recorded");
+    a_round(db);
+    assert_eq!(all_schedules(&conninfo), 1, "and kept");
+    drop_scratch(db);
+}
+
+/// Schedules held on dead copies, however many, cost a round no wait.
+#[pg_test]
+fn held_swapped_out_schedules_cost_no_wait() {
+    let db = "cubelet_worker_swaps";
+    let conninfo = new_schedule(db);
+    concurrent_table(&conninfo, "many", 50);
+    dblink_exec(
+        &conninfo,
+        r#"
+            DO $d$ BEGIN
+                FOR n IN 1..15 LOOP
+                    EXECUTE FORMAT('CREATE INDEX %I ON many
+                        USING cubelet (embedding vector_l2_ops)',
+                        'many' || n);
+                    EXECUTE FORMAT('CREATE INDEX %I ON many
+                        USING cubelet (embedding vector_l2_ops)',
+                        'many' || n || '_ccold');
+                    INSERT INTO cubelet.index_maintenance (
+                        index_relid, scheduled_by)
+                    VALUES
+                        (FORMAT('%I', 'many' || n
+                            || '_ccold')::REGCLASS,
+                        CURRENT_USER::REGROLE);
+                END LOOP;
+            END $d$;
+
+            UPDATE pg_index AS x
+            SET
+                indisvalid = FALSE
+            FROM pg_class AS c
+            WHERE
+                c.oid = x.indexrelid
+                AND c.relname LIKE 'many%\_ccold'
+        "#,
+    );
+    hold(
+        &conninfo,
+        &[
+            "BEGIN",
+            r#"
+                DO $d$ BEGIN
+                    PERFORM 1
+                    FROM cubelet.index_maintenance
+                    WHERE
+                        index_relid <> 'ric_idx'::REGCLASS
+                    FOR UPDATE;
+                END $d$
+            "#,
+        ],
+    );
+    let start = std::time::Instant::now();
+    a_round(db);
+    let took = start.elapsed().as_secs();
+    let checked = scheduled_where(
+        &conninfo,
+        "last_checked_at IS NOT NULL AND index_relid = \
+         'ric_idx'::REGCLASS",
+    );
+    release();
+    assert_eq!(checked, 1, "another table's index is checked");
+    assert!(took < 10, "waited for the 15: {took} s");
+
+    a_round(db);
+    assert_eq!(
+        scheduled_where(
+            &conninfo,
+            "index_relid::TEXT LIKE 'many%\\_ccold'",
+        ),
+        0,
+        "moved once free"
+    );
+    assert_eq!(all_schedules(&conninfo), 16, "none lost");
+    drop_scratch(db);
+}
+
+/// A rebuild that fails after its swap, its old index still there, is
+/// a failed attempt of the copy.
+#[pg_test]
+fn a_rebuild_failed_after_its_swap_counts_on_the_copy() {
+    let db = "cubelet_worker_swap_fail";
+    let conninfo = new_schedule(db);
+    dblink_exec(&conninfo, &owe_sql("ric_idx"));
+    let oid =
+        || dblink_i64(&conninfo, "SELECT 'ric_idx'::REGCLASS::OID");
+    let before = oid();
+    // A lock and no snapshot: waited for only after the swap.
+    hold(
+        &conninfo,
+        &["BEGIN", "LOCK TABLE ric IN ACCESS SHARE MODE"],
+    );
+    let (worker, pid) = start_round(db);
+    wait_until(
+        &conninfo,
+        r#"
+            SELECT COUNT(*)
+            FROM pg_stat_progress_create_index
+            WHERE
+                pid = %L
+                AND phase = 'waiting for readers before marking dead'
+        "#,
+        &[&pid],
+    );
+    Spi::run_with_args("SELECT pg_cancel_backend($1)", &[pid.into()])
+        .expect("cancel the rebuild");
+    let ended = ends_within_30s(&worker);
+    let after = oid();
+    let counted = scheduled_where(
+        &conninfo,
+        "index_relid = 'ric_idx'::REGCLASS AND attempts = 1 AND \
+         last_error IS NOT NULL AND last_maintained_at IS NULL",
+    );
+    release();
+    assert!(ended, "the round waited for the reader");
+    worker.wait_for_shutdown().expect("the round ended");
+    assert_ne!(after, before, "premise: swapped");
+    assert_eq!(counted, 1);
+    drop_scratch(db);
+}
+
+/// The copy of a failed rebuild is dropped though its index was
+/// renamed as soon as the rebuild gave up its lock: every insert
+/// would write to it, and no round knows it by its name.
+#[pg_test]
+fn a_failed_rebuild_drops_the_copy_of_a_renamed_index() {
+    let db = "cubelet_worker_ren_fail";
+    let conninfo = new_schedule(db);
+    dblink_exec(&conninfo, &owe_sql("ric_idx"));
+    hold(&conninfo, &OLD_SNAPSHOT);
+    let (worker, pid) = start_round(db);
+    wait_until(&conninfo, WAITING_FOR_SNAPSHOTS, &[&pid]);
+    Spi::run_with_args(
+        "SELECT dblink_connect('ric_rename', $1)",
+        &[conninfo.as_str().into()],
+    )
+    .expect("connect the owner");
+    Spi::run(
+        "SELECT dblink_send_query('ric_rename', 'ALTER INDEX ric_idx \
+         RENAME TO ric_new')",
+    )
+    .expect("queue the rename");
+    wait_until(
+        &conninfo,
+        r#"
+            SELECT COUNT(*)
+            FROM pg_locks
+            WHERE
+                NOT granted
+                AND relation = %L::REGCLASS
+        "#,
+        &[&"ric_idx"],
+    );
+    Spi::run_with_args("SELECT pg_cancel_backend($1)", &[pid.into()])
+        .expect("cancel the rebuild");
+    release();
+    worker.wait_for_shutdown().expect("the round ended");
+    Spi::run("SELECT dblink_disconnect('ric_rename')")
+        .expect("disconnect the owner");
+    assert_eq!(
+        scheduled_where(
+            &conninfo,
+            "index_relid = 'ric_new'::REGCLASS AND attempts = 1",
+        ),
+        1
+    );
+    assert_eq!(invalid_indexes(&conninfo), 0, "its copy dropped");
+    drop_scratch(db);
+}
+
+/// A rebuild waits for its lock past the worker's own limit, in both
+/// modes: the database sets none.
+#[pg_test]
+fn a_rebuild_waits_longer_than_the_rest_of_a_round() {
+    let db = "cubelet_worker_patient";
+    let recorded = |conninfo: &str| {
+        scheduled_where(
+            conninfo,
+            "index_relid = 'ric_idx'::REGCLASS AND attempts = 0 AND \
+             last_maintained_at IS NOT NULL",
+        )
+    };
+    let long = || {
+        Spi::run("SELECT pg_sleep(3)").expect("sleep");
+    };
+    let (conninfo, worker, _) = hold_a_rebuild(db, "ric");
+    long();
+    release();
+    worker.wait_for_shutdown().expect("the plain round ended");
+    assert_eq!(recorded(&conninfo), 1, "plain");
+    drop_scratch(db);
+
+    let conninfo = new_schedule(db);
+    dblink_exec(&conninfo, &owe_sql("ric_idx"));
+    hold(&conninfo, &OLD_SNAPSHOT);
+    let (worker, pid) = start_round(db);
+    wait_until(&conninfo, WAITING_FOR_SNAPSHOTS, &[&pid]);
+    long();
+    release();
+    worker.wait_for_shutdown().expect("the round ended");
+    assert_eq!(recorded(&conninfo), 1, "concurrent");
+    drop_scratch(db);
+}
+
+/// A plain REINDEX that waits past the database's `lock_timeout` is
+/// a failed attempt, not an index passed over.
+#[pg_test]
+fn a_plain_rebuild_that_times_out_is_a_failed_attempt() {
+    let db = "cubelet_worker_ri_late";
+    let conninfo = new_schedule(db);
+    dblink_exec(&conninfo, &owe_sql("ric_idx"));
+    dblink_exec(
+        &conninfo,
+        &format_sql(
+            r#"
+                ALTER DATABASE %I SET cubelet.maintain_concurrently
+                    = off;
+
+                ALTER DATABASE %I SET lock_timeout = '500ms'
+            "#,
+            &[&db, &db],
+        ),
+    );
+    hold(
+        &conninfo,
+        &["BEGIN", "LOCK TABLE ric IN ROW EXCLUSIVE MODE"],
+    );
+    a_round(db);
+    let failed = scheduled_where(
+        &conninfo,
+        "attempts = 1 AND last_error LIKE '%lock timeout%'",
+    );
+    release();
+    assert_eq!(failed, 1);
+    drop_scratch(db);
+}
+
+/// The note of a rebuild goes with its record: an index created later
+/// by the name of a dropped one does not get its schedule.
+#[pg_test]
+fn a_recorded_rebuild_leaves_no_note() {
+    let db = "cubelet_worker_noted";
+    let conninfo = new_schedule(db);
+    dblink_exec(&conninfo, &owe_sql("ric_idx"));
+    a_round(db);
+    assert_eq!(rebuilt_index(&conninfo, "ric_idx"), 1, "premise");
+    dblink_exec(
+        &conninfo,
+        r#"
+            DROP INDEX ric_idx;
+
+            CREATE INDEX ric_idx ON ric
+                USING cubelet (embedding vector_l2_ops) WITH
+                (small_n_threshold = 100)
+        "#,
+    );
+    a_round(db);
+    assert_eq!(all_schedules(&conninfo), 0, "purged");
+    drop_scratch(db);
+}
+
+/// A noted rebuild whose copy was dropped too: an index of its name
+/// on another table does not get the schedule.
+#[pg_test]
+fn a_noted_rebuild_finds_no_other_tables_index() {
+    let db = "cubelet_worker_decoy";
+    let conninfo = new_schedule(db);
+    dblink_exec(
+        &conninfo,
+        r#"
+            UPDATE cubelet.index_maintenance
+            SET
+                rebuild_table = 'ric'::REGCLASS,
+                rebuild_name = 'ric_idx';
+
+            CREATE SCHEMA other;
+
+            CREATE TABLE other.ric AS
+                SELECT *
+                FROM public.ric
+                LIMIT 50;
+
+            CREATE INDEX ric_idx ON other.ric
+                USING cubelet (embedding vector_l2_ops);
+
+            DROP INDEX public.ric_idx
+        "#,
+    );
+    a_round(db);
+    assert_eq!(all_schedules(&conninfo), 0, "purged");
+    drop_scratch(db);
+}
+
+/// A copy whose schedule is held is not a dropped twin's: that one's
+/// schedule is purged.
+#[pg_test]
+fn a_dropped_twins_schedule_does_not_move_to_a_held_copy() {
+    drop_a_twin_of_a_held_copy("cubelet_worker_twins", false);
+}
+
+/// Nor an invalid twin's (a `DROP INDEX CONCURRENTLY` under way).
+#[pg_test]
+fn an_invalid_twins_schedule_does_not_move_to_a_held_copy() {
+    drop_a_twin_of_a_held_copy("cubelet_worker_twininv", true);
+}
+
+fn drop_a_twin_of_a_held_copy(
+    db: &str,
+    invalid: bool,
+) {
+    let conninfo = two_schedules(db);
+    dblink_exec(
+        &conninfo,
+        r#"
+            CREATE INDEX ric_two ON ric
+                USING cubelet (embedding vector_l2_ops) WITH
+                (small_n_threshold = 100);
+
+            DO $d$ BEGIN
+                PERFORM cubelet.schedule_maintenance('ric_two', 7);
+            END $d$
+        "#,
+    );
+    if invalid {
+        invalidate("ric_two", &conninfo);
+    }
+    dblink_exec(&conninfo, &owe_sql("ric_idx"));
+    let before =
+        dblink_i64(&conninfo, "SELECT 'ric_idx'::REGCLASS::OID");
+    hold(&conninfo, &OLD_SNAPSHOT);
+    let (worker, pid) = start_rounds(db, 600);
+    wait_until(&conninfo, WAITING_FOR_SNAPSHOTS, &[&pid]);
+    open_schedule("ric_idx", &conninfo);
+    release();
+    wait_until(&conninfo, DROPPED, &[&before]);
+    // A round later the worker has tried to record the rebuild.
+    dblink_exec(
+        &conninfo,
+        r#"
+            UPDATE cubelet.index_maintenance
+            SET
+                last_checked_at = NULL
+            WHERE
+                index_relid = 'zzz_idx'::REGCLASS
+        "#,
+    );
+    wait_until(&conninfo, CHECKED, &[&"zzz_idx"]);
+    dblink_exec(&conninfo, "DROP INDEX ric_two");
+    wait_until(
+        &conninfo,
+        r#"
+            SELECT 3 - COUNT(*)
+            FROM cubelet.index_maintenance
+        "#,
+        &[],
+    );
+    close_schedule();
+    wait_until(&conninfo, RECORDED, &[&"ric_idx"]);
+    worker.terminate().wait_for_shutdown().expect("it ended");
+    assert_eq!(
+        scheduled_where(&conninfo, "debt_threshold = 7"),
+        0,
+        "the twin's is purged"
+    );
+    assert_eq!(all_schedules(&conninfo), 2);
+    drop_scratch(db);
+}
+
 /// A lock on the whole table of schedules costs a round, not the
 /// worker, and a schedule left on a dead copy is not rebuilt.
 #[pg_test]
@@ -2657,15 +3103,14 @@ fn a_locked_schedule_table_costs_a_round() {
              EXCLUSIVE MODE",
         ],
     );
-    let (worker, _) = start_round(db);
-    let ended = ends_within_30s(&worker);
+    let (worker, pid) = start_rounds(db, 600);
+    wait_until(&conninfo, WAITING_FOR_A_LOCK, &[&pid]);
+    // Past the worker's limit.
+    Spi::run("SELECT pg_sleep(1.5)").expect("sleep");
     release();
-    assert!(ended, "the round waited for the table");
-    worker.wait_for_shutdown().expect("the round ended");
-    assert_eq!(
-        scheduled_where(&conninfo, "last_checked_at IS NULL"),
-        1
-    );
+    // The same worker goes on.
+    wait_until(&conninfo, CHECKED, &[&"ric_idx"]);
+    worker.terminate().wait_for_shutdown().expect("it ended");
 
     // Two dead copies with a schedule, the first one's held.
     for index in ["aaa_idx", "ric_idx"] {
@@ -2707,11 +3152,37 @@ fn a_locked_schedule_table_costs_a_round() {
         );
         dblink_exec(&conninfo, &owe_sql(&format!("{index}_ccold")));
     }
+    // And one that is free, but whose index no copy replaced.
+    dblink_exec(
+        &conninfo,
+        r#"
+            CREATE INDEX bbb_idx_ccold ON ric
+                USING cubelet (embedding vector_l2_ops) WITH
+                (small_n_threshold = 100);
+
+            UPDATE pg_index
+            SET
+                indisvalid = FALSE
+            WHERE
+                indexrelid = 'bbb_idx_ccold'::REGCLASS;
+
+            INSERT INTO cubelet.index_maintenance (
+                index_relid, scheduled_by)
+            VALUES
+                ('bbb_idx_ccold'::REGCLASS, CURRENT_USER::REGROLE)
+        "#,
+    );
+    dblink_exec(&conninfo, &owe_sql("bbb_idx_ccold"));
     let file = || {
-        dblink_i64(
-            &conninfo,
-            "SELECT pg_relation_filenode('aaa_idx_ccold')::BIGINT",
-        )
+        ["aaa_idx_ccold", "bbb_idx_ccold"].map(|index| {
+            dblink_i64(
+                &conninfo,
+                &format_sql(
+                    "SELECT pg_relation_filenode(%L)::BIGINT",
+                    &[&index],
+                ),
+            )
+        })
     };
     let before = file();
     hold(
@@ -2774,16 +3245,21 @@ fn held_flat_indexes_starve_no_other() {
     let mut open = vec!["BEGIN"];
     open.extend(held.iter().map(String::as_str));
     hold(&conninfo, &open);
+    let scheduled = || {
+        scheduled_where(
+            &conninfo,
+            "index_relid = 'flat5_idx'::REGCLASS",
+        )
+    };
+    a_round(db);
+    let first = scheduled();
     let (worker, _) = start_rounds(db, 2);
     let ended = ends_within_30s(&worker);
-    let scheduled = scheduled_where(
-        &conninfo,
-        "index_relid = 'flat5_idx'::REGCLASS",
-    );
+    let second = scheduled();
     release();
     assert!(ended, "the rounds waited for the schedules");
     worker.wait_for_shutdown().expect("the rounds ended");
-    assert_eq!(scheduled, 1);
+    assert_eq!((first, second), (0, 1), "a round waits for three");
     drop_scratch(db);
 }
 
@@ -3402,12 +3878,7 @@ fn sigterm_ends_a_drop_of_a_dead_copy() {
         &["BEGIN", "LOCK TABLE ric IN ACCESS SHARE MODE"],
     );
     let (worker, pid) = start_round(db);
-    wait_until(
-        &conninfo,
-        "SELECT count(*) FROM pg_locks WHERE pid = %L AND NOT \
-         granted",
-        &[&pid],
-    );
+    wait_until(&conninfo, WAITING_FOR_A_LOCK, &[&pid]);
     let exited = terminated_promptly(&worker, pid);
     release();
     assert!(exited, "the drop outlived a SIGTERM");

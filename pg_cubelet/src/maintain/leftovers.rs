@@ -97,12 +97,12 @@ pub(super) fn swapped_out() -> Vec<(pg_sys::Oid, pg_sys::Oid)> {
                     FROM pair AS p
                     WHERE
                         NOT EXISTS (
-                            SELECT 1
-                            FROM pair AS q
-                            WHERE
-                                q.new_relid = p.new_relid
-                                AND q.old_relid <> p.old_relid
-                        )
+                                SELECT 1
+                                FROM pair AS q
+                                WHERE
+                                    q.new_relid = p.new_relid
+                                    AND q.old_relid <> p.old_relid
+                            )
                 "#,
                 None,
                 &[],
@@ -119,7 +119,7 @@ pub(super) fn swapped_out() -> Vec<(pg_sys::Oid, pg_sys::Oid)> {
 }
 
 /// Moves the schedule of `old` to `new`, which replaced it in a
-/// `REINDEX CONCURRENTLY` ([`swapped_out`], `table::purge_gone`).
+/// `REINDEX CONCURRENTLY` ([`swapped_out`], `table::move_to_copy`).
 pub(super) fn move_schedule(
     old: pg_sys::Oid,
     new: pg_sys::Oid,
@@ -160,7 +160,7 @@ pub(super) fn leftovers(due: &Due) -> Vec<String> {
         client
             .select(
                 r#"
-                    SELECT
+                    SELECT DISTINCT
                         pg_catalog.format(
                             'DROP INDEX CONCURRENTLY %I.%I',
                             ln.nspname,
@@ -189,9 +189,11 @@ pub(super) fn leftovers(due: &Due) -> Vec<String> {
                             ) AS base
                     ) AS b
                     WHERE
-                        -- By its oid if it was renamed since.
-                        n.indexrelid = COALESCE(
-                            pg_catalog.to_regclass($1)::OID, $5)
+                        -- The index and its copy by oid too: a
+                        -- rename since leaves neither the name.
+                        n.indexrelid IN (
+                            pg_catalog.to_regclass($1)::OID, $5, $6
+                        )
                         AND n.indrelid = $2
                         AND NOT l.indisvalid
                         AND l.indexrelid <> ALL ($3)
@@ -219,6 +221,7 @@ pub(super) fn leftovers(due: &Due) -> Vec<String> {
                     due.table_relid.into(),
                     due.invalid_before.clone().into(),
                     due.name.as_str().into(),
+                    due.index_relid.into(),
                     super::carry::kept_copy(due.index_relid).into(),
                 ],
             )

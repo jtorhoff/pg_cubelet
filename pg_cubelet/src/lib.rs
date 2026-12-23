@@ -335,7 +335,7 @@ mod cubelet {
     /// than a fresh index's would (`cubelet.index_overread`):
     /// `CONCURRENTLY` unless `cubelet.maintain_concurrently` is off.
     /// `'infinity'`: never, but for a flat index, which is rebuilt
-    /// once it has outgrown its `small_n_threshold`. Re-running it
+    /// once grown to twice its `small_n_threshold`. Re-running it
     /// updates the threshold and clears any park (see `maintain`).
     #[pg_extern]
     fn schedule_maintenance(

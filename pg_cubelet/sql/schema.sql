@@ -432,12 +432,16 @@ CREATE EVENT TRIGGER pg_cubelet_on_create_vector
 --   _settle_debt
 CREATE FUNCTION cubelet._maintenance_attempt(
     p_index_relid oid,
-    -- Whether to REINDEX an index found due.
+    -- Whether to REINDEX an index found due, blocking writes:
+    -- only with `cubelet.maintain_concurrently` off. A
+    -- function cannot run REINDEX CONCURRENTLY: by default
+    -- the worker does, after this has found the index due.
     p_rebuild boolean,
     -- A flat index's verdict (`maintain`, "Flat indexes"),
     -- NULL for one its search debt decides.
     p_flat_due boolean,
-    -- NULL: passed over, it or its table is locked.
+    -- NULL: passed over, a lock it needs is held; `error`
+    -- says which, if a wait for it ran out.
     OUT due boolean,
     OUT reindexed boolean,
     OUT gone boolean,
@@ -508,10 +512,9 @@ AS $$
             END IF;
         EXCEPTION
             WHEN lock_not_available THEN
+                error := SQLERRM;
                 -- Outside the rebuild: passed over.
-                IF v_rebuilding THEN
-                    error := SQLERRM;
-                ELSE
+                IF NOT v_rebuilding THEN
                     due := NULL;
                 END IF;
             -- OTHERS leaves a cancel out, and what the REINDEX runs
