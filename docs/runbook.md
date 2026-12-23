@@ -35,7 +35,8 @@ Checklist, in order:
    `_PG_init`, during preload).
 2. **Enabled?** `SHOW cubelet.worker_enabled;` — `off` means the launcher never spawns anything.
    `ALTER SYSTEM SET cubelet.worker_enabled = on;` then `SELECT pg_reload_conf();` (it's `SIGHUP`,
-   not a plain `SET`).
+   not a plain `SET`). `SHOW cubelet.databases;`: unless it is empty, only the databases it names get a
+   worker. In a database it leaves out that needs one, `cubelet.doctor()` warns, with the SQL that adds it.
 3. **Launcher actually running?**
    ```sql
    SELECT EXISTS (

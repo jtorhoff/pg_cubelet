@@ -132,6 +132,12 @@ pg_pinecone's history.
   SQL, and so is one edge case that differed: between the names a blank is only an ASCII one (U+00A0 next
   to a bare name is now part of it, as in a statement; the old parser skipped it).
 
+- **`cubelet.schedule_maintenance` refuses an index on a temporary table** (0A000), which only its own session
+  can read. Such a schedule failed each of the worker's rounds until it parked, and
+  `cubelet.maintenance_status()` in every other session.
+- **`cubelet.doctor()` warns where `cubelet.databases` leaves the database out** while it needs the maintenance
+  worker; `worker` was `ok` for as long as the launcher ran. The hint has the SQL that adds it. A
+  `shared_preload_libraries` entry with a path (`$libdir/pg_cubelet`) no longer counts as not preloaded.
 - **The SQL in a HINT is quoted by Postgres.** Every name a message or HINT shows, and the statement it
   suggests, comes from Postgres's `format()`, as do the statements pg_cubelet runs; values go in as
   parameters. A name that needs quoting is quoted as `quote_ident` would. The HINT after a `REINDEX

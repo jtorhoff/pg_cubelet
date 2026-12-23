@@ -11,7 +11,7 @@ use crate::{
     engine::{features::Feature, metapage},
     opclass::{VectorType, opclass_names},
     maintain::{FlatGrowth, flat_growth},
-    worker,
+    worker::{self, LeftOut},
 };
 
 /// `(check_name, status, detail, hint)`.
@@ -65,9 +65,15 @@ pub(crate) fn doctor() -> Vec<DoctorRow> {
     let outgrown: &[String] =
         indexes.as_ref().map_or(&[], |i| i.outgrown.as_slice());
     let auto_maintain = AUTO_MAINTAIN.get();
-    let wants_worker = auto_maintain
-        && (schedules.count.is_none_or(|n| n > 0)
-            || !outgrown.is_empty());
+    // `None`: this role cannot see whether anything is scheduled.
+    let needs_worker = if !auto_maintain {
+        Some(false)
+    } else if !outgrown.is_empty() {
+        Some(true)
+    } else {
+        schedules.count.map(|n| n > 0)
+    };
+    let wants_worker = needs_worker.unwrap_or(true);
 
     // `pg_settings` shows NULL where `current_setting` would raise
     // for a role without the grant.
@@ -94,17 +100,43 @@ pub(crate) fn doctor() -> Vec<DoctorRow> {
     ));
 
     rows.extend(listing_rows(&indexes));
-    rows.push(worker_check(
-        worker::launcher_lock_held(),
-        WORKER_ENABLED.get(),
-        preloaded,
-        wants_worker,
-        outgrown,
-    ));
+    let running = launcher_running();
+    let left_out = worker::left_out(&crate::pg::database_name());
+    rows.push(match left_out {
+        Some(left_out) if running => left_out_check(
+            needs_worker,
+            outgrown,
+            &serve_hint(&left_out),
+        ),
+        _ => worker_check(
+            running,
+            WORKER_ENABLED.get(),
+            preloaded,
+            wants_worker,
+            outgrown,
+        ),
+    });
     rows.push(maintenance_check(&schedules, auto_maintain));
     rows.push(cpu_paths_check(&CpuPaths::read()));
 
     rows
+}
+
+#[cfg(feature = "pg_test")]
+thread_local! {
+    /// TEST-ONLY: has [`doctor`] see a running launcher, which the
+    /// test cluster keeps off.
+    pub(crate) static TEST_LAUNCHER_RUNS: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+fn launcher_running() -> bool {
+    #[cfg(feature = "pg_test")]
+    if TEST_LAUNCHER_RUNS.get() {
+        return true;
+    }
+
+    worker::launcher_lock_held()
 }
 
 /// What one SIMD path runs in this backend.
@@ -430,10 +462,18 @@ fn version_check(
     }
 }
 
+/// Whether `shared_preload_libraries` names pg_cubelet: alone or by a
+/// path (`$libdir/pg_cubelet`), with the platform's suffix or not.
 fn is_preloaded(setting: &str) -> bool {
     setting.split(',').any(|lib| {
         let lib = lib.trim().trim_matches('"');
-        lib.strip_suffix(".so").unwrap_or(lib) == "pg_cubelet"
+        let file = lib.rsplit('/').next().unwrap_or(lib);
+        let name = [".so", ".dylib", ".dll"]
+            .iter()
+            .find_map(|suffix| file.strip_suffix(suffix))
+            .unwrap_or(file);
+
+        name == "pg_cubelet"
     })
 }
 
@@ -909,26 +949,76 @@ fn worker_check(
     };
 
     if wants_worker {
-        // With one outgrown, perhaps nothing is scheduled.
-        let stalled = if outgrown.is_empty() {
-            "scheduled maintenance does not run".to_owned()
-        } else {
-            format!(
-                "maintenance does not run, and a flat index that \
-                 outgrew its small_n_threshold is not rebuilt ({})",
-                outgrown.join(", ")
-            )
-        };
+        let stalled = stalled(outgrown);
 
         warn("worker", format!("{detail}; {stalled}"), hint)
     } else {
-        ok(
+        ok("worker", format!("{detail} ({NOT_NEEDED})"))
+    }
+}
+
+const NOT_NEEDED: &str = "nothing needs it: no scheduled maintenance \
+                          is due to run";
+
+/// What does not run without a worker.
+fn stalled(outgrown: &[String]) -> String {
+    // With one outgrown, perhaps nothing is scheduled.
+    if outgrown.is_empty() {
+        return "scheduled maintenance does not run".to_owned();
+    }
+
+    format!(
+        "maintenance does not run, and a flat index that outgrew \
+         its small_n_threshold is not rebuilt ({})",
+        outgrown.join(", ")
+    )
+}
+
+/// [`worker_check`] where a launcher runs but `cubelet.databases`
+/// leaves this database out, which may be meant: a warning only if
+/// the database is known to need the worker (`None`: unknown).
+fn left_out_check(
+    needs_worker: Option<bool>,
+    outgrown: &[String],
+    hint: &str,
+) -> DoctorRow {
+    let detail = "launcher running, but cubelet.databases does not \
+                  name this database";
+
+    match needs_worker {
+        Some(true) => {
+            let stalled = stalled(outgrown);
+
+            warn("worker", format!("{detail}; {stalled}"), hint)
+        }
+        Some(false) => {
+            ok("worker", format!("{detail} ({NOT_NEEDED})"))
+        }
+        None => ok(
             "worker",
             format!(
-                "{detail} (nothing needs it: no scheduled \
-                 maintenance is due to run)"
+                "{detail} (this role cannot see whether anything \
+                 is scheduled)"
             ),
-        )
+        ),
+    }
+}
+
+/// How to have this database served.
+fn serve_hint(left_out: &LeftOut) -> String {
+    match left_out {
+        LeftOut::Add(names) => crate::spi::format_sql(
+            "ALTER SYSTEM SET cubelet.databases = %L, then SELECT \
+             pg_reload_conf()",
+            &[names],
+        ),
+        LeftOut::Unlistable => {
+            "the list cannot hold this database's name (it has a \
+             comma or an outer blank, or is not UTF-8); to serve \
+             every database: ALTER SYSTEM SET cubelet.databases = \
+             '', then SELECT pg_reload_conf()"
+                .to_owned()
+        }
     }
 }
 
@@ -1600,7 +1690,10 @@ mod tests {
         assert!(is_preloaded("pg_stat_statements, pg_cubelet"));
         assert!(is_preloaded("\"pg_cubelet\",auto_explain"));
         assert!(is_preloaded("pg_cubelet.so"));
+        assert!(is_preloaded("$libdir/pg_cubelet"));
+        assert!(is_preloaded("a, \"/usr/lib/pg_cubelet.dylib\""));
         assert!(!is_preloaded(""));
+        assert!(!is_preloaded("/opt/pg_cubelet/other"));
         assert!(!is_preloaded("pg_cubelet_other,cubelet"));
     }
 
@@ -1660,6 +1753,22 @@ mod tests {
             not_preloaded.2.contains("not preloaded"),
             "{not_preloaded:?}"
         );
+    }
+
+    /// Leaving a database out of `cubelet.databases` may be meant:
+    /// only a known need of the worker makes it a warning.
+    #[test]
+    fn a_database_left_out_warns_only_if_it_needs_the_worker() {
+        let warned = left_out_check(Some(true), &[], "list it");
+        assert_eq!(status_of(&warned), "warn");
+        assert!(warned.2.contains("cubelet.databases"), "{warned:?}");
+        assert_eq!(hint_of(&warned), "list it");
+
+        let unneeded = left_out_check(Some(false), &[], "list it");
+        assert_eq!(status_of(&unneeded), "ok");
+        let unseen = left_out_check(None, &[], "list it");
+        assert_eq!(status_of(&unseen), "ok");
+        assert!(unseen.2.contains("cannot see"), "{unseen:?}");
     }
 
     #[test]

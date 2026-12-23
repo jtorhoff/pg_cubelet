@@ -93,7 +93,21 @@ pub(crate) fn worker_enabled() -> bool {
     WORKER_ENABLED.get()
 }
 
+#[cfg(feature = "pg_test")]
+thread_local! {
+    /// TEST-ONLY: `cubelet.databases` as this backend reads it, which
+    /// only a reload sets for real.
+    pub(crate) static TEST_DATABASES:
+        std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 fn databases_csv() -> String {
+    #[cfg(feature = "pg_test")]
+    if let Some(csv) = TEST_DATABASES.with_borrow(Clone::clone) {
+        return csv;
+    }
+
     WORKER_DATABASES
         .get()
         .map(|c| c.to_string_lossy().into_owned())
@@ -107,6 +121,45 @@ pub(crate) fn parse_databases_list(csv: &str) -> Vec<String> {
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .collect()
+}
+
+/// Why a database that a set `cubelet.databases` does not name is
+/// not named: what to do about it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LeftOut {
+    /// It can be: the list with it added.
+    Add(String),
+    /// The list cannot hold its name, which has a comma or an outer
+    /// blank, or is not UTF-8.
+    Unlistable,
+}
+
+/// Whether `cubelet.databases` keeps the worker from `database`, a
+/// name as `to_string_lossy` gives it.
+pub(crate) fn left_out(database: &str) -> Option<LeftOut> {
+    left_out_of(&databases_csv(), database)
+}
+
+fn left_out_of(
+    csv: &str,
+    database: &str,
+) -> Option<LeftOut> {
+    // The launcher matches no name that is not UTF-8.
+    let is_utf8 = !database.contains(char::REPLACEMENT_CHARACTER);
+    let is_named = |csv: &str| {
+        is_utf8
+            && parse_databases_list(csv).iter().any(|n| n == database)
+    };
+    if parse_databases_list(csv).is_empty() || is_named(csv) {
+        return None;
+    }
+    let added = format!("{csv},{database}");
+
+    Some(if is_named(&added) {
+        LeftOut::Add(added)
+    } else {
+        LeftOut::Unlistable
+    })
 }
 
 /// Whether `_PG_init` registers the launcher: only while preloading
@@ -925,6 +978,29 @@ mod tests {
     fn parse_databases_list_empty_string_is_empty() {
         assert!(parse_databases_list("").is_empty());
         assert!(parse_databases_list("   ").is_empty());
+    }
+
+    #[test]
+    fn a_database_the_list_leaves_out_is_added_if_it_can_be() {
+        for csv in ["", " , ", "other, app"] {
+            assert_eq!(left_out_of(csv, "app"), None, "{csv:?}");
+        }
+        assert_eq!(
+            left_out_of("other, App", "app"),
+            Some(LeftOut::Add("other, App,app".to_string()))
+        );
+        // Added, these would name others, or none.
+        for name in ["a,b", " app", "caf\u{FFFD}"] {
+            assert_eq!(
+                left_out_of("other", name),
+                Some(LeftOut::Unlistable),
+                "{name:?}"
+            );
+        }
+        assert_eq!(
+            left_out_of("caf\u{FFFD}", "caf\u{FFFD}"),
+            Some(LeftOut::Unlistable)
+        );
     }
 
     #[test]

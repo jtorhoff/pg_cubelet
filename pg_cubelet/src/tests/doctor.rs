@@ -570,3 +570,39 @@ fn doctor_reports_an_index_whose_block_0_cannot_be_read() {
     assert!(detail.contains("SQLSTATE XX001"), "{detail}");
     assert_eq!(read_locks(), before, "the rollback gave them back");
 }
+
+/// A running launcher that `cubelet.databases` keeps from this
+/// database is a warning once an index is scheduled, with the SQL
+/// that adds the database.
+#[pg_test]
+fn doctor_warns_where_the_list_leaves_out_this_database() {
+    install_am_opclasses();
+    crate::doctor::TEST_LAUNCHER_RUNS.set(true);
+    crate::worker::TEST_DATABASES.set(Some("other,it's".to_string()));
+    let row = || {
+        let (status, detail, hint) =
+            doctor_check(&doctor_rows(), "worker");
+        assert!(detail.contains("cubelet.databases"), "{detail}");
+
+        (status, hint)
+    };
+    assert_eq!(row(), ("ok".to_string(), None), "nothing scheduled");
+
+    build_index_with_drift("doc_left", 1, 1000, 0);
+    run_sql("SELECT cubelet.schedule_maintenance('doc_left_idx')");
+    run_sql("SET cubelet.auto_maintain = on");
+    let hint = format_sql(
+        "ALTER SYSTEM SET cubelet.databases = %L, then SELECT \
+         pg_reload_conf()",
+        &[&format!("other,it's,{}", crate::pg::database_name())],
+    );
+    assert_eq!(row(), ("warn".to_string(), Some(hint)));
+
+    crate::worker::TEST_DATABASES.set(None);
+    let (status, detail, _) = doctor_check(&doctor_rows(), "worker");
+    assert_eq!(
+        (status.as_str(), detail.as_str()),
+        ("ok", "launcher running")
+    );
+    crate::doctor::TEST_LAUNCHER_RUNS.set(false);
+}

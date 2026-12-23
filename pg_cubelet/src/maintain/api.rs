@@ -5,7 +5,7 @@
 
 use pgrx::{PgRelation, prelude::*, spi::Spi};
 
-use super::{ACCESS_SHARE, Drift, compute_drift, require_native_index};
+use super::{ACCESS_SHARE, Drift, compute_drift, open_native};
 use crate::{
     engine::{buffer::OpenIndex, metapage},
     errors, pg,
@@ -43,9 +43,23 @@ pub(crate) fn schedule_maintenance(
     idx: PgRelation,
     debt_threshold: f64,
 ) {
+    let open = open_native(&idx, "cubelet.schedule_maintenance");
+    let index = open.index();
+    if index.is_temporary() {
+        errors::unsupported(format!(
+            "cubelet.schedule_maintenance: index {} is on a \
+             temporary table, which the maintenance worker cannot \
+             read",
+            index.qualified_name()
+        ))
+        .hint(format!(
+            "rebuild it in the session that made it: {}",
+            index.reindex_hint()
+        ))
+        .raise();
+    }
     // 55000 for an index this build cannot read.
-    let _ =
-        require_native_index(&idx, "cubelet.schedule_maintenance");
+    metapage::read(index);
     require_table_owner(&idx, "cubelet.schedule_maintenance");
     // `infinity` passes: never. NaN does not.
     if debt_threshold.is_nan() || debt_threshold <= 0.0 {
@@ -187,8 +201,9 @@ pub(crate) fn maintenance_status() -> Vec<MaintenanceStatusRow> {
 
 /// `(index_name, drift)` for `index_relid` — `drift = None` (and a
 /// `'<dropped:OID>'` name) if it no longer resolves, and `None` for
-/// an index this build cannot read, so one such index leaves the
-/// other rows and its own `last_error` readable.
+/// an index this build cannot read or a temporary one, which only its
+/// session can, so one such index leaves the other rows and its own
+/// `last_error` readable.
 fn live_drift(index_relid: pg_sys::Oid) -> (String, Option<Drift>) {
     let exists = Spi::get_one_with_args::<bool>(
         r#"
@@ -217,7 +232,7 @@ fn live_drift(index_relid: pg_sys::Oid) -> (String, Option<Drift>) {
         return (name, None);
     };
     let index = open.index();
-    if !metapage::peek(index).1 {
+    if index.is_temporary() || !metapage::peek(index).1 {
         return (index.name(), None);
     }
     let meta = metapage::read(index);
