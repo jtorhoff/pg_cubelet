@@ -24,11 +24,12 @@ use super::{
 /// short.
 pub(crate) const MIN_LISTS: usize = 4_000;
 
-/// Groups whose lists a row is compared with. Measured on 1M rows of
-/// MiniLM 384-d in 10,000 lists, 200 groups, over every list: 16
-/// groups take a seventh of the time, 1.6% of the rows get another
-/// list, and a scan reads 0.6% more rows at recall@10 0.95; 8 take
-/// a thirteenth, and read 5.6% more.
+/// Groups whose lists a row is compared with. Measured
+/// (`bench/vector/kernels`' `groups`: 1M rows of MiniLM 384-d in
+/// 10,000 lists and 200 groups, three seeds, over every list): 16
+/// groups take a seventh of the time, 1.5% of the rows get another
+/// list, and a scan reads 1.9% more rows (0.2 to 4.4) at recall@10
+/// 0.95; 8 groups 4.8% more, 32 1.1%.
 pub(crate) const SEARCHED: usize = 16;
 
 /// Rows bucketed by group at a time: enough that a group's share

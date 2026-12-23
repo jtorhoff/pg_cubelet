@@ -8,7 +8,7 @@ pg_pinecone's history.
 - **Builds of large tables are faster.** From 4,000 lists on (16M rows at the automatic list count), a build
   compares each row with the lists of its 16 nearest groups of lists, not with every list. With 1M rows of
   `halfvec(384)` in 10,000 lists, what 100M rows get, the build's pass over the rows took 12 s, not 60 s (M1,
-  four threads); 1.6% of the rows land in another list than their nearest, and a search reads 0.6% more rows for
+  four threads). 1.5% of the rows land in another list than their nearest, and a search reads 1.9% more rows for
   recall@10 0.95.
 - **Loading rows into an index no longer slows down as a list grows.** Each inserted row walked its list from the
   first page to the last, so a load into one long list, as into an index made on an empty table, took time with
