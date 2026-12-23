@@ -35,11 +35,13 @@
 //! used again.
 //!
 //! ## Concurrency
-//! The chain walk locks one page at a time, shared, so it holds up no
-//! scan. The page without a `next_block` is locked again,
-//! exclusively, and `next_block` read again under that lock before
-//! the page is taken for the tail: it only goes `INVALID -> valid`,
-//! so a page that grew a `next` forwards the walk. Racing extenders
+//! The chain walk locks one page at a time: the page last seen to be
+//! the tail exclusively, as it most likely still is, any other
+//! shared, so as not to hold up scans. A shared page without a
+//! `next_block` is locked again, exclusively, and `next_block` read
+//! again under that lock before the page is taken for the tail: it
+//! only goes `INVALID -> valid`, so a page that grew a `next`
+//! forwards the walk. Racing extenders
 //! of one tail serialize on its lock; extenders of different tails
 //! get different pages (`buffer::Index::allocate`: a freed page's
 //! conditional lock, or the relation extension lock). The counter
@@ -219,10 +221,11 @@ thread_local! {
     pub(crate) static TEST_BEFORE_APPEND:
         std::cell::Cell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::Cell::new(None) };
-}
-
-#[cfg(feature = "pg_test")]
-thread_local! {
+    /// TEST-ONLY: runs once, after an insert saw a page to be the
+    /// tail and before it locks that page to append.
+    pub(crate) static TEST_BEFORE_TAIL_LOCK:
+        std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
     /// TEST-ONLY: the list pages inserts read while it is `Some`,
     /// and whether each was locked exclusively.
     pub(crate) static TEST_READS:
@@ -420,6 +423,13 @@ pub(crate) fn append_to_chain(
             // The tail, until the lock is given up: a concurrent
             // extender may link a new one before it is taken again.
             lock = Lock::Exclusive;
+            #[cfg(feature = "pg_test")]
+            {
+                drop(tail);
+                if let Some(other) = TEST_BEFORE_TAIL_LOCK.take() {
+                    other();
+                }
+            }
             continue;
         }
         // Under the tail's lock, which a split holds from its seal to

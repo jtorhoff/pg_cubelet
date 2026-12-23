@@ -426,8 +426,8 @@ fn insert_reads(
     TEST_READS.take().expect("reads were noted")
 }
 
-/// `{table}_idx`, flat, of one list of a row, then `rows` more
-/// inserted; the blocks of the list, in chain order.
+/// `{table}_idx`, built on the empty table, then `rows` rows
+/// inserted; the blocks of its one list, in chain order.
 fn one_long_list(
     table: &str,
     vectors: &[Vec<f32>],
@@ -451,12 +451,7 @@ fn one_long_list(
     );
     insert_more_vectors(table, vectors, 0, rows);
 
-    list_blocks(&index)
-}
-
-/// The blocks of `index`'s first list, in chain order.
-fn list_blocks(index: &str) -> Vec<pg_sys::BlockNumber> {
-    let open = open_index_oid(am_format_oid(index));
+    let open = open_index_oid(am_format_oid(&index));
     let meta = crate::engine::metapage::read(open.index());
 
     crate::engine::vacuum::debug_list_pages(open.index(), &meta)
@@ -466,9 +461,9 @@ fn list_blocks(index: &str) -> Vec<pg_sys::BlockNumber> {
         .collect()
 }
 
-/// A load into one list reads its pages about once, however long it
-/// grows: an insert starts at the page the last one ended on, not at
-/// the list's head.
+/// A load into one list reads a page a row, however long the list
+/// grows: an insert starts at the page the last one ended on, also
+/// when that one added it, not at the list's head.
 #[pg_test]
 fn a_load_does_not_walk_its_list_for_every_row() {
     let vectors = deterministic_clustered_vectors(83, 3_000, 8, 4);
@@ -478,7 +473,7 @@ fn a_load_does_not_walk_its_list_for_every_row() {
     });
     assert!(blocks.len() >= 20, "{} pages", blocks.len());
     assert!(
-        reads.len() <= 3_000 + 3 * blocks.len(),
+        reads.len() <= 3_000 + blocks.len(),
         "{} reads of {} pages for 3,000 rows",
         reads.len(),
         blocks.len()
@@ -486,8 +481,8 @@ fn a_load_does_not_walk_its_list_for_every_row() {
     assert_eq!(listed_tids("tail_load_idx").len(), 3_000);
 }
 
-/// An insert that does walk the list, as a session's first does,
-/// locks no page but the last against readers.
+/// An insert that walks the list from its head, as a session's first
+/// does, locks no page but the last against readers.
 #[pg_test]
 fn an_insert_locks_only_the_tail_exclusively() {
     let vectors = deterministic_clustered_vectors(89, 1_001, 8, 4);
@@ -507,6 +502,54 @@ fn an_insert_locks_only_the_tail_exclusively() {
     // Seen to be the last, then locked to append.
     want.extend([(*tail, false), (*tail, true)]);
     assert_eq!(reads, want);
+}
+
+/// Another insert may add pages after a walk saw the tail and before
+/// it locked it: the walk goes on to the new one, and no row of
+/// either is lost.
+#[pg_test]
+fn an_insert_follows_a_tail_extended_before_it_is_locked() {
+    let table = "tail_race";
+    let vectors = deterministic_clustered_vectors(101, 801, 8, 4);
+    let blocks = one_long_list(table, &vectors, 400);
+    let seen = *blocks.last().expect("a list");
+    {
+        let open = open_index_oid(am_format_oid("tail_race_idx"));
+        open.index().invalidate_relcache();
+    }
+    crate::pg::command_counter_increment();
+
+    let others = vectors.clone();
+    crate::engine::insert::TEST_BEFORE_TAIL_LOCK.set(Some(Box::new(
+        move || insert_more_vectors("tail_race", &others, 401, 801),
+    )));
+    let reads = insert_reads(|| {
+        insert_more_vectors(table, &vectors, 400, 401)
+    });
+
+    let relocked = reads
+        .iter()
+        .rposition(|&read| read == (seen, true))
+        .expect("the page seen to be the tail, locked");
+    assert!(
+        reads.len() > relocked + 2,
+        "it was the tail no more: {:?}",
+        &reads[relocked..]
+    );
+    assert_eq!(listed_tids("tail_race_idx"), heap_tids(table));
+}
+
+/// The rows of `table`, as [`listed_tids`] gives an index's.
+fn heap_tids(table: &str) -> Vec<String> {
+    Spi::get_one::<Vec<String>>(&format_sql(
+        r#"
+            SELECT ARRAY_AGG(ctid::TEXT ORDER BY ctid::TEXT)
+            FROM %I
+        "#,
+        &[&table],
+    ))
+    .expect("heap tids")
+    .unwrap()
 }
 
 /// Where a list ended is a hint: an insert that finds more pages
@@ -588,14 +631,11 @@ fn an_insert_checks_where_it_last_saw_the_tail() {
             assert_eq!(known, 1, "case {place}");
         });
     }
-    let listed = listed_tids(&index);
-    let heap = Spi::get_one::<Vec<String>>(&format_sql(
-        "SELECT array_agg(ctid::TEXT ORDER BY ctid::TEXT) FROM %I",
-        &[&table],
-    ))
-    .expect("heap tids")
-    .unwrap();
-    assert_eq!(listed, heap, "every row once");
+    assert_eq!(
+        listed_tids(&index),
+        heap_tids(table),
+        "every row once"
+    );
 }
 
 /// An index built flat counts as one once VACUUM has split its list:
