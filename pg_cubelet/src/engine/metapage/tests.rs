@@ -417,6 +417,21 @@ fn dimension_and_list_bounds_still_apply() {
     assert!(untrusted_field_problem(&m).unwrap().contains("dim"));
 }
 
+/// Over the reloption's maximum, a stored multiplier means a damaged
+/// page: its pool could overflow.
+#[test]
+fn a_rescore_multiplier_no_build_stores_is_corrupt() {
+    let mut m = meta(8);
+    m.rescore_multiplier = MAX_RESCORE_MULTIPLIER;
+    assert_eq!(untrusted_field_problem(&m), None);
+    assert_eq!(m.default_pool(), 100_000);
+    for damaged in [MAX_RESCORE_MULTIPLIER + 1, u32::MAX] {
+        m.rescore_multiplier = damaged;
+        let problem = untrusted_field_problem(&m).unwrap();
+        assert!(problem.contains("rescore_multiplier"), "{problem}");
+    }
+}
+
 #[test]
 fn the_refusal_text_names_the_index_the_format_and_reindex() {
     let text = format_message("docs_idx", at(2, 0));

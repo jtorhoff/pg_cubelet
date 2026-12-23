@@ -827,3 +827,42 @@ fn reindex_after_the_advised_statement_is_silent() {
     });
     assert!(plain_storage_notices(&reports).is_empty(), "now PLAIN");
 }
+
+/// The largest `rescore_multiplier` the reloption takes is one a
+/// scan reads back: past the metapage's own limit the index would
+/// count as corrupt.
+#[pg_test]
+fn am_the_largest_rescore_multiplier_is_readable() {
+    install_am_opclasses();
+    let vectors = build_index_with_drift("pool_max", 1, 500, 0);
+    run_sql(
+        r#"
+            DROP INDEX pool_max_idx;
+
+            CREATE INDEX pool_max_idx ON pool_max
+                USING cubelet (embedding vector_l2_ops) WITH
+                (small_n_threshold = 100, rescore_multiplier = 1000)
+        "#,
+    );
+    let pool = Spi::get_one::<i32>(
+        r#"
+            SELECT pool
+            FROM cubelet.index_calibration('pool_max_idx')
+        "#,
+    )
+    .expect("index_calibration");
+    assert_eq!(pool, Some(100_000));
+    let nearest =
+        |exact| nearest_ids("pool_max", &vectors[0], 5, exact);
+    assert_eq!(nearest(false), nearest(true));
+
+    let error = sql_error(
+        "CREATE INDEX ON pool_max USING cubelet (embedding \
+         vector_l2_ops) WITH (rescore_multiplier = 1001)",
+    );
+    assert_sql_error(
+        &error,
+        "22023",
+        &["1001", "rescore_multiplier"],
+    );
+}

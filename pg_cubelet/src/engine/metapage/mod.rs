@@ -44,6 +44,7 @@ use super::{
     buffer::{self, Image, Index, Lock},
     filter::FilterKind,
     metric::Metric,
+    options::MAX_RESCORE_MULTIPLIER,
 };
 
 mod layout;
@@ -827,6 +828,13 @@ fn untrusted_field_problem(meta: &MetaPage) -> Option<String> {
     // Every index has a list, an empty one too.
     if meta.n_lists == 0 {
         return Some("n_lists is 0".to_string());
+    }
+    if meta.rescore_multiplier > MAX_RESCORE_MULTIPLIER {
+        return Some(format!(
+            "rescore_multiplier {} exceeds the maximum \
+             {MAX_RESCORE_MULTIPLIER}",
+            meta.rescore_multiplier
+        ));
     }
     // Any other codec would have the readers slice codes of the wrong
     // width.
