@@ -81,8 +81,7 @@ fn sample_and_train(
     } else {
         Sample::zeroed(fit.native(), dim_n, 0)
     };
-    let unit =
-        empty.held() == Held::FP8E3M4 && ctx.metric == Metric::Cosine;
+    let unit = ctx.metric == Metric::Cosine;
     let mut sampler =
         Sampler::new(places, query_rows, fit, empty, unit);
     let mut later = LaterBatches::new(ctx.memory.spill());
@@ -266,8 +265,10 @@ fn batch_fit(
     n_lists: u32,
     full: usize,
 ) -> Fit {
-    let of =
-        |memory| Fit::of(ctx.half, seen, n_lists, ctx.dim_n, memory);
+    // A row normalized for cosine is no longer of FP16s: as `f32`s
+    // a `halfvec` trains as a `vector` of its values does.
+    let half = ctx.half && ctx.metric != Metric::Cosine;
+    let of = |memory| Fit::of(half, seen, n_lists, ctx.dim_n, memory);
     let whole = of(ctx.memory.bytes());
     let mut fit = of(ctx.memory.batch(full, full <= whole.own()));
     // One batch as E3M4 too, where that holds the sample.
