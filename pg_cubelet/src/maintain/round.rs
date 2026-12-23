@@ -15,7 +15,7 @@ use pgrx::{prelude::*, spi::Spi};
 use super::{
     carry::kept_copy,
     debt::begin_tests,
-    leftovers::{move_schedule, swapped_out},
+    leftovers::{is_building, move_schedule, swapped_out},
     outgrown::{
         FlatVerdict, Found, WAITS_PER_ROUND, schedule_outgrown,
         verdict,
@@ -118,6 +118,9 @@ pub(super) fn last_held(index: pg_sys::Oid) -> u64 {
 pub(super) fn freed(index: pg_sys::Oid) {
     HELD.with_borrow_mut(|held| held.remove(&Some(index)));
 }
+
+/// Why an index is passed over beside a build ([`is_building`]).
+pub(super) const BUILDING: &str = "an index build runs on its table";
 
 /// What a round does first: the indexes for it to [`check`], each in
 /// a transaction of its own. None while `cubelet.auto_maintain` is
@@ -254,7 +257,10 @@ pub(crate) fn check(
         }
     };
     let put_off = is_put_off(index_relid);
-    match attempt(index_relid, rebuild && !put_off, flat) {
+    let rebuild = rebuild && !put_off;
+    // A concurrent rebuild asks when its turn comes.
+    let building = rebuild && is_building(index_relid);
+    match attempt(index_relid, rebuild && !building, flat) {
         Attempt::Gone => purge_gone(index_relid),
         Attempt::Failed(failure) => {
             log_failure(index_relid, &failure.message);
@@ -290,6 +296,11 @@ pub(crate) fn check(
                 return Checked::Rebuilt;
             }
             Outcome::Due if put_off => {}
+            Outcome::Due if building => {
+                note_held(Some(index_relid), BUILDING);
+
+                return Checked::Nothing;
+            }
             Outcome::Due => match due(index_relid, flat) {
                 Some(due) => return Checked::Due(due),
                 None => purge_gone(index_relid),

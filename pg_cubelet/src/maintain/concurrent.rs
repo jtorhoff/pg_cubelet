@@ -21,7 +21,9 @@ use pgrx::{bgworkers::BackgroundWorker, prelude::*, spi::Spi};
 use super::{
     GIVE_UPS_PER_ROUND, carry,
     leftovers::{self, DeadCopy, dead_copies, is_building},
-    round::{self, Due, is_contention, note_held, unless_held},
+    round::{
+        self, BUILDING, Due, is_contention, note_held, unless_held,
+    },
     table::{self, Failure, Pause},
 };
 use crate::{
@@ -164,11 +166,8 @@ fn rebuild(due: Due) -> Ended {
         if !round::still_due(&due) {
             return None;
         }
-        if is_building(due.table_relid) {
-            note_held(
-                Some(due.index_relid),
-                "an index build runs on its table",
-            );
+        if is_building(due.index_relid) {
+            note_held(Some(due.index_relid), BUILDING);
 
             return None;
         }

@@ -235,10 +235,10 @@ pub(super) fn leftovers(due: &Due) -> Vec<DbText> {
     })
 }
 
-/// Whether an index build runs on `table`, of which a client's
-/// `REINDEX CONCURRENTLY` is one: a rebuild would wait for it, and
-/// its copy is not dead.
-pub(super) fn is_building(table: pg_sys::Oid) -> bool {
+/// Whether an index build runs on `index`'s table, of which a
+/// client's `REINDEX CONCURRENTLY` is one: a rebuild would wait for
+/// it, and its copy is not dead.
+pub(super) fn is_building(index: pg_sys::Oid) -> bool {
     Spi::get_one_with_args::<bool>(
         r#"
             SELECT EXISTS (
@@ -248,12 +248,15 @@ pub(super) fn is_building(table: pg_sys::Oid) -> bool {
                 JOIN
                     pg_catalog.pg_class AS t
                     ON p.relid IN (t.oid, t.reltoastrelid)
+                JOIN
+                    pg_catalog.pg_index AS x
+                    ON x.indrelid = t.oid
                 WHERE
                     p.datname = pg_catalog.current_database()
-                    AND t.oid = $1
+                    AND x.indexrelid = $1
             )
         "#,
-        &[table.into()],
+        &[index.into()],
     )
     .expect("pg_cubelet: the running build lookup failed")
     .expect("pg_cubelet: EXISTS is NULL")

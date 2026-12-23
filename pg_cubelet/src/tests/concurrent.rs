@@ -3424,9 +3424,7 @@ fn a_round_gives_up_three_times() {
         let second = failed();
         release();
         assert_eq!((first, second), (3, 4), "{concurrently}");
-        if concurrently == "on" {
-            assert_eq!(healthy, 1, "the one that never failed");
-        }
+        assert_eq!(healthy, 1, "{concurrently}: it never failed");
     }
     drop_scratch(db);
 }
@@ -4524,8 +4522,26 @@ fn a_round_spares_a_copy_while_its_table_builds() {
     }
     let kept = existing(&conninfo, &["ric_idx_ccnew"]);
     let passed_over =
-        scheduled_where(&conninfo, "attempts = 0 AND debt > 0");
+        || scheduled_where(&conninfo, "attempts = 0 AND debt > 0");
+    let concurrent = passed_over();
+    let concurrently = |on: &str| {
+        dblink_exec(
+            &conninfo,
+            &format_sql(
+                "ALTER DATABASE %I SET cubelet.maintain_concurrently \
+                 = %L",
+                &[&db, &on],
+            ),
+        );
+    };
+    // Nor does a plain REINDEX wait, all writers behind it.
+    concurrently("off");
+    let (plain, _) = start_round(db);
+    let ended = ends_within_30s(&plain);
+    let plainly = passed_over();
+    concurrently("on");
     release();
+    assert!(ended, "a plain REINDEX waits for the build");
     worker.wait_for_shutdown().expect("the round ended");
     wait_for_build(&conninfo, "false");
     Spi::run(
@@ -4539,7 +4555,7 @@ fn a_round_spares_a_copy_while_its_table_builds() {
     .expect("the build ended");
     assert!(!waited, "the round tried to drop the copy");
     assert_eq!(kept, "ric_idx_ccnew", "kept during the build");
-    assert_eq!(passed_over, 1, "no failure counted");
+    assert_eq!((concurrent, plainly), (1, 1), "none counted");
 
     let (worker, _) = start_round(db);
     worker.wait_for_shutdown().expect("the next round ended");

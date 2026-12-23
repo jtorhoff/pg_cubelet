@@ -212,7 +212,8 @@ extension_sql!(
         [cubelet, "pg_cubelet_index_maintenance", _settle_debt],
 );
 
-/// The schedules a round attempts: every one not parked.
+/// The schedules a round attempts: every one not parked, those that
+/// failed last (`super::GIVE_UPS_PER_ROUND`).
 pub(super) fn candidates() -> Vec<pg_sys::Oid> {
     Spi::connect(|client| {
         client
@@ -238,7 +239,7 @@ pub(super) fn candidates() -> Vec<pg_sys::Oid> {
                                     AND c.relname
                                     ~ '_cc(new|old)[0-9]{0,9}$'
                             )
-                    ORDER BY index_relid::OID
+                    ORDER BY attempts, index_relid::OID
                 "#,
                 None,
                 &[],
