@@ -55,6 +55,9 @@ const DEFAULT_N_LISTS: i32 = 0; // auto
 /// `0` = not set: the pool is calibrated at build time, or
 /// [`FALLBACK_POOL`] when it is not.
 const DEFAULT_RESCORE_MULTIPLIER: i32 = 0;
+/// The largest `rescore_multiplier` a build stores; the metapage's
+/// reader refuses a larger one, which could overflow the pool.
+pub(crate) const MAX_RESCORE_MULTIPLIER: u32 = 1_000;
 /// The uncalibrated pool (`rescore_multiplier` 10), kept for the
 /// scans calibration does not cover and for indexes it skipped.
 pub(crate) const FALLBACK_POOL: u32 = 1_000;
@@ -127,7 +130,7 @@ pub(crate) fn init() {
                 .as_ptr(),
             DEFAULT_RESCORE_MULTIPLIER,
             0,
-            1000,
+            MAX_RESCORE_MULTIPLIER as i32,
             pg_sys::AccessExclusiveLock as i32,
         );
         pg_sys::add_real_reloption(

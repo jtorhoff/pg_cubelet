@@ -111,9 +111,10 @@ pg_pinecone's history.
     `autovacuum_work_mem`); where that holds fewer than 256 rows, the limit is 256.
   - The metapage (tag 6) and list pages (layout 4) changed: an index a development build wrote needs a
     REINDEX.
-- **A damaged column in the metapage is an error, not a crash.** Scans and inserts trusted the column numbers
+- **A damaged metapage field is an error, not a crash.** Scans and inserts trusted the column numbers
   and the filter's type stored in the index; they must now match the index's own columns, else XX002 with a
-  REINDEX hint.
+  REINDEX hint. A stored `rescore_multiplier` over the reloption's maximum of 1,000, whose rescore pool could
+  overflow, is refused the same way.
 - **The vector and the filter column may be domains**, over `vector(n)` or `halfvec(n)` and over a filter type.
   A build refused both, so an index whose column `ALTER TABLE` made a domain could not be rebuilt; with one
   over `halfvec`, its inserts and searches failed too (`malformed`). A domain was also taken for the filter
