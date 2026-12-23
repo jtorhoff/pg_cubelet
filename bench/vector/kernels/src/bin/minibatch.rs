@@ -12,7 +12,7 @@
 //! - `whole`: Lloyd's iterations on every sample row at once, which
 //!   takes the memory and ten times the time.
 //!
-//! Every row is then assigned as the build assigns it, and held-out
+//! Every row then goes to its nearest list, and held-out
 //! queries probe the lists in a scan's order (nearest centroid
 //! first, by the index's metric).
 //!

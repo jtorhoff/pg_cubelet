@@ -1253,7 +1253,8 @@ fn a_build_in_batches_trains_as_its_batches_do() {
 
 /// A build over many lists puts each row in the list its nearest
 /// groups give it, by L2 and by cosine, whatever the parallelism,
-/// and some in another than the nearest.
+/// and some in another than the nearest; one of a list too few
+/// puts every row in the nearest.
 #[pg_test]
 fn a_build_of_many_lists_assigns_by_groups() {
     use crate::engine::{
@@ -1268,12 +1269,15 @@ fn a_build_of_many_lists_assigns_by_groups() {
     let index = format!("{table}_idx");
     let n_groups = default_groups(lists);
     assert!(n_groups as usize > 2 * SEARCHED, "premise");
-    Spi::run(&format_sql(
-        "CREATE TABLE %I (id BIGINT PRIMARY KEY, embedding \
-         VECTOR(%L))",
+    run_fmt(
+        r#"
+            CREATE TABLE %I (
+                id BIGINT PRIMARY KEY,
+                embedding VECTOR(%L)
+            )
+        "#,
         &[&table, &dim],
-    ))
-    .expect("create table");
+    );
     // Spread out, so that a row's nearest list can lie in none of
     // its groups.
     let mut rng = crate::engine::rng::SplitMix64::new(11);
@@ -1286,7 +1290,8 @@ fn a_build_of_many_lists_assigns_by_groups() {
             .select(
                 &format_sql(
                     r#"
-                        SELECT ctid::TEXT AS at,
+                        SELECT
+                            ctid::TEXT AS at,
                             embedding::REAL[] AS v
                         FROM %I
                     "#,
@@ -1314,13 +1319,16 @@ fn a_build_of_many_lists_assigns_by_groups() {
         ("vector_l2_ops", Metric::L2),
         ("vector_cosine_ops", Metric::Cosine),
     ] {
-        for parallelism in [0, 3] {
+        for (parallelism, least) in
+            [(0, lists), (3, lists), (3, lists + 1)]
+        {
+            let grouped = lists >= least;
             Spi::run(&format_sql(
                 "SET cubelet.build_parallelism = %L",
                 &[&parallelism],
             ))
             .expect("set build_parallelism");
-            TEST_GROUPED_LISTS.set(Some(lists));
+            TEST_GROUPED_LISTS.set(Some(least));
             let create = format_sql(
                 "CREATE INDEX %I ON %I USING cubelet (embedding %I) \
                  WITH (seed = %L, n_lists = %L)",
@@ -1330,10 +1338,12 @@ fn a_build_of_many_lists_assigns_by_groups() {
                 Spi::run(&create).expect("create index");
             });
             TEST_GROUPED_LISTS.set(None);
-            assert!(
-                messages.iter().any(|m| m.contains("nearest of")
-                    && m.contains("groups of lists")),
-                "premise, {ops}: {messages:?}"
+            assert_eq!(
+                messages
+                    .iter()
+                    .any(|m| m.contains("groups of lists")),
+                grouped,
+                "{ops}: {messages:?}"
             );
             let built = rq_decode(&index, false);
             let km = KMeans {
@@ -1346,6 +1356,9 @@ fn a_build_of_many_lists_assigns_by_groups() {
             groups.assign_rows(&vectors, SEARCHED, &mut want);
             km.assign_rows(&vectors, metric, &mut nearest);
             assert_ne!(want, nearest, "premise, {ops}");
+            if !grouped {
+                want = nearest;
+            }
             let mut got: Vec<(String, usize)> = built
                 .lists
                 .iter()
@@ -1360,7 +1373,7 @@ fn a_build_of_many_lists_assigns_by_groups() {
             let mut want: Vec<(String, usize)> =
                 rows.iter().map(|r| r.0.clone()).zip(want).collect();
             want.sort();
-            assert!(got == want, "{ops}, {parallelism}");
+            assert!(got == want, "{ops}, {parallelism}, {least}");
             Spi::run(&format_sql("DROP INDEX %I", &[&index]))
                 .expect("drop");
         }

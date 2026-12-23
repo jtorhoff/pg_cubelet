@@ -9,8 +9,8 @@
 //!
 //! `train`: `KMeans::train_sample` over every row (a batch of the
 //! build's sample is at most 100,000). `assign`: each row's nearest
-//! centroid, as the build's assign pass finds it, on `threads`
-//! threads.
+//! centroid, as the build's assign pass finds it below
+//! `groups::MIN_LISTS` lists, on `threads` threads.
 
 // At the root, as `super::` in them expects their siblings.
 // `distance.rs` allows its own dead code outside tests.
@@ -80,8 +80,8 @@ fn mixture(
     out
 }
 
-/// Each row's nearest centroid, on `threads` threads: as the build's
-/// assign pass finds it (`assign_rows`), or for `exact` by
+/// Each row's nearest centroid, on `threads` threads: by the
+/// engine's blocked search (`assign_rows`), or for `exact` by
 /// `assign`'s exact distances, one row at a time.
 fn assign_all(
     km: &KMeans,

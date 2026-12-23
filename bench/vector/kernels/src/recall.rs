@@ -98,7 +98,7 @@ pub(crate) fn truth(
     .collect()
 }
 
-/// Every row's list, as the build's assign pass finds it.
+/// Every row's nearest list, every centroid compared.
 pub(crate) fn assign(
     km: &KMeans,
     base: &[&[f32]],

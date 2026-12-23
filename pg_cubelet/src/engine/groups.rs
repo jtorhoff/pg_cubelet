@@ -13,11 +13,8 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    kmeans::{
-        CentroidTerms, KMeans, centroid_terms, draw_sample, nan_last,
-        nearest_n_rows, nearest_rows,
-    },
-    metric::{Metric, exact_distance},
+    kmeans::{KMeans, Keyed, draw_sample},
+    metric::Metric,
 };
 
 /// Fewest lists assigned by groups: below, every centroid is
@@ -47,16 +44,14 @@ pub(crate) fn default_groups(n_lists: usize) -> u32 {
 struct Group<'a> {
     /// Ascending.
     lists: Vec<usize>,
-    centroids: Vec<&'a [f32]>,
-    terms: CentroidTerms,
+    centroids: Keyed<&'a [f32]>,
 }
 
 /// The centroids of an index in groups.
 pub(crate) struct Groups<'a> {
-    centers: Vec<Vec<f32>>,
-    terms: CentroidTerms,
+    centers: Keyed<Vec<f32>>,
+    /// One a center.
     groups: Vec<Group<'a>>,
-    metric: Metric,
 }
 
 impl<'a> Groups<'a> {
@@ -92,33 +87,26 @@ impl<'a> Groups<'a> {
         for (list, &group) in group_of.iter().enumerate() {
             lists[group].push(list);
         }
-        // An empty group would take a place among a row's nearest.
+        // An empty group has nothing to compare a row with, and
+        // would take a place among its nearest.
         let (centers, groups): (Vec<_>, Vec<_>) = top
             .centroids
             .into_iter()
             .zip(lists)
             .filter(|(_, lists)| !lists.is_empty())
             .map(|(center, lists)| {
-                let centroids: Vec<&[f32]> =
-                    lists.iter().map(|&l| all[l]).collect();
-                let terms = centroid_terms(&centroids, metric);
+                let centroids = Keyed::new(
+                    lists.iter().map(|&l| all[l]).collect(),
+                    metric,
+                );
 
-                (
-                    center,
-                    Group {
-                        lists,
-                        centroids,
-                        terms,
-                    },
-                )
+                (center, Group { lists, centroids })
             })
             .unzip();
 
         Groups {
-            terms: centroid_terms(&centers, metric),
-            centers,
+            centers: Keyed::new(centers, metric),
             groups,
-            metric,
         }
     }
 
@@ -145,11 +133,8 @@ impl<'a> Groups<'a> {
         for (rows, out) in
             rows.chunks(BUCKET_ROWS).zip(out.chunks_mut(BUCKET_ROWS))
         {
-            nearest_n_rows(
+            self.centers.nearest_n_rows(
                 rows,
-                &self.centers,
-                &self.terms,
-                self.metric,
                 searched,
                 |row, near| {
                     for &g in near {
@@ -166,19 +151,9 @@ impl<'a> Groups<'a> {
                 members.extend(bucket.iter().map(|&row| rows[row]));
                 nearest.clear();
                 nearest.resize(bucket.len(), 0);
-                nearest_rows(
-                    &members,
-                    &group.centroids,
-                    &group.terms,
-                    self.metric,
-                    &mut nearest,
-                );
+                group.centroids.nearest_rows(&members, &mut nearest);
                 for (&row, &at) in bucket.iter().zip(&nearest) {
-                    let d = nan_last(exact_distance(
-                        self.metric,
-                        rows[row],
-                        group.centroids[at],
-                    ));
+                    let d = group.centroids.exact(rows[row], at);
                     let (least, list) = best[row];
                     let found = group.lists[at];
                     if d.total_cmp(&least)
@@ -200,7 +175,7 @@ impl<'a> Groups<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::rng::SplitMix64;
+    use crate::engine::{metric::exact_distance, rng::SplitMix64};
 
     const METRICS: [Metric; 3] =
         [Metric::L2, Metric::Cosine, Metric::Ip];
@@ -242,13 +217,109 @@ mod tests {
                     &centroids[c],
                 );
 
-                (nan_last(d), c)
+                // NaN last, whatever its sign bit.
+                (
+                    if d.is_nan() {
+                        f32::INFINITY
+                    } else {
+                        d
+                    },
+                    c,
+                )
             })
             .collect();
         ranked
             .sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
 
         ranked.into_iter().map(|r| r.1).collect()
+    }
+
+    /// `groups`' lists, a group each.
+    fn lists_of(groups: &Groups<'_>) -> Vec<Vec<usize>> {
+        groups.groups.iter().map(|g| g.lists.clone()).collect()
+    }
+
+    /// The centers [`Groups::new`] trains and leaves, one a group.
+    fn centers_of(groups: &Groups<'_>) -> Vec<Vec<f32>> {
+        groups.centers.centroids().to_vec()
+    }
+
+    /// Every list is in the group of its exact nearest center, and
+    /// no other.
+    #[test]
+    fn a_list_is_in_the_group_of_its_nearest_center() {
+        for offset in [0.0, 1000.0] {
+            let km = KMeans {
+                centroids: random_rows(7, 90, 20, offset),
+            };
+            for metric in METRICS {
+                let groups = Groups::new(&km, 12, metric, 3, 1);
+                let centers = centers_of(&groups);
+                assert!(centers.len() > 6, "premise, {metric:?}");
+                let mut found = 0;
+                for (g, lists) in
+                    lists_of(&groups).into_iter().enumerate()
+                {
+                    for l in lists {
+                        let near = nearest(
+                            metric,
+                            &km.centroids[l],
+                            &centers,
+                            0..centers.len(),
+                        );
+                        assert_eq!(near[0], g, "{metric:?} {offset}");
+                        found += 1;
+                    }
+                }
+                assert_eq!(found, 90, "{metric:?} {offset}");
+            }
+        }
+    }
+
+    /// Rows past one bucketing of [`BUCKET_ROWS`] are assigned as
+    /// those of the first.
+    #[test]
+    fn rows_past_the_first_bucketing_get_their_own_lists() {
+        let rows = random_rows(8, 2 * BUCKET_ROWS + 5, 8, 0.0);
+        let km = KMeans {
+            centroids: random_rows(9, 40, 8, 0.0),
+        };
+        let groups = Groups::new(&km, 8, Metric::L2, 3, 1);
+        let (mut all, mut grouped) =
+            (vec![0; rows.len()], vec![0; rows.len()]);
+        km.assign_rows(&refs(&rows), Metric::L2, &mut all);
+        groups.assign_rows(&refs(&rows), groups.len(), &mut grouped);
+        assert!(grouped == all);
+
+        let last = &rows[rows.len() - 7..];
+        let (mut alone, mut beside) =
+            (vec![0; 7], vec![0; rows.len()]);
+        groups.assign_rows(&refs(last), 2, &mut alone);
+        groups.assign_rows(&refs(&rows), 2, &mut beside);
+        assert_eq!(alone, beside[rows.len() - 7..]);
+    }
+
+    /// Equal centroids, as of a table of few distinct vectors: no
+    /// group is left empty, more groups are searched than there
+    /// are, and a tie goes to the lower list.
+    #[test]
+    fn equal_centroids_leave_no_empty_group() {
+        let distinct = random_rows(10, 3, 20, 0.0);
+        let km = KMeans {
+            centroids: (0..90)
+                .map(|c| distinct[c % 3].clone())
+                .collect(),
+        };
+        let rows = random_rows(11, 50, 20, 0.0);
+        for metric in METRICS {
+            let groups = Groups::new(&km, 12, metric, 3, 1);
+            assert!(groups.len() <= 3, "{metric:?}");
+            let (mut all, mut grouped) = (vec![0; 50], vec![0; 50]);
+            km.assign_rows(&refs(&rows), metric, &mut all);
+            groups.assign_rows(&refs(&rows), SEARCHED, &mut grouped);
+            assert_eq!(grouped, all, "{metric:?}");
+            assert!(all.iter().all(|&l| l < 3), "{metric:?}");
+        }
     }
 
     /// Every list is in one group, and searching every group finds
@@ -265,11 +336,7 @@ mod tests {
             };
             for metric in METRICS {
                 let groups = Groups::new(&km, 12, metric, 3, 1);
-                let mut lists: Vec<usize> = groups
-                    .groups
-                    .iter()
-                    .flat_map(|g| g.lists.iter().copied())
-                    .collect();
+                let mut lists = lists_of(&groups).concat();
                 lists.sort_unstable();
                 assert!(lists.into_iter().eq(0..90), "{metric:?}");
                 let (mut all, mut grouped) =
@@ -290,12 +357,16 @@ mod tests {
     #[test]
     fn a_row_gets_the_nearest_list_of_its_nearest_groups() {
         for offset in [0.0, 1000.0] {
-            let rows = random_rows(4, 101, 20, offset);
+            let mut rows = random_rows(4, 101, 20, offset);
+            // Every distance overflows, or none tells apart.
+            rows.push(vec![1e19; 20]);
+            rows.push(vec![0.0; 20]);
             let km = KMeans {
                 centroids: random_rows(5, 90, 20, offset),
             };
             for metric in METRICS {
                 let groups = Groups::new(&km, 12, metric, 3, 1);
+                let centers = centers_of(&groups);
                 for searched in [1, 3] {
                     let mut got = vec![0; rows.len()];
                     groups.assign_rows(
@@ -307,8 +378,8 @@ mod tests {
                         let near = nearest(
                             metric,
                             row,
-                            &groups.centers,
-                            0..groups.len(),
+                            &centers,
+                            0..centers.len(),
                         );
                         let among = near[..searched]
                             .iter()
@@ -340,11 +411,13 @@ mod tests {
             centroids: random_rows(6, 300, 20, 0.0),
         };
         let lists = |parallelism| -> Vec<Vec<usize>> {
-            Groups::new(&km, 35, Metric::L2, 9, parallelism)
-                .groups
-                .into_iter()
-                .map(|g| g.lists)
-                .collect()
+            lists_of(&Groups::new(
+                &km,
+                35,
+                Metric::L2,
+                9,
+                parallelism,
+            ))
         };
 
         assert_eq!(lists(4), lists(0));
