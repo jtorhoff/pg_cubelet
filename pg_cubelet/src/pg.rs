@@ -647,6 +647,16 @@ impl DbText {
     pub(crate) fn as_c_str(&self) -> &std::ffi::CStr {
         &self.0
     }
+
+    /// Whether it shows as it is, for someone to copy.
+    pub(crate) fn is_shown_whole(&self) -> bool {
+        self.0.to_str().is_ok()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn of(bytes: &[u8]) -> Self {
+        Self(CString::new(bytes).expect("no NUL"))
+    }
 }
 
 impl std::fmt::Display for DbText {

@@ -17,13 +17,14 @@
 //! has in the way is passed over ([`round::unless_held`]), said once
 //! in the log, and asked again the next round. Only a rebuild itself
 //! waits, ten minutes or as its database is set to, and the drops
-//! of its copies a few seconds ([`concurrent`]).
+//! of its copies a few seconds ([`concurrent`]). One that gave up
+//! is tried again after a pause, longer each time (`table::put_off`).
 //!
 //! ## Text
 //! A database need not be UTF-8, and pgrx raises on reading other
-//! text into a `String`, which ends the worker. So a name or a
-//! statement it reads to use is a `DbText`, one it only shows comes
-//! from `pg::relation_name`.
+//! text into a `String`, which ends the worker. So it reads a name,
+//! a statement or a message as a `DbText`, or a name to show by
+//! `pg::relation_name`.
 //!
 //! ## Flat indexes
 //! An index built flat, on too few rows to cluster, has one list and

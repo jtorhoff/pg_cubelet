@@ -22,10 +22,11 @@ use super::{
     carry,
     leftovers::{self, DeadCopy, dead_copies},
     round::{self, Due, is_contention, note_held, unless_held},
-    table,
+    table::{self, Failure},
 };
 use crate::{
     guard::{self, Caught},
+    pg::DbText,
     worker::{limit_lock_waits, top_level::run_top_level},
 };
 
@@ -90,7 +91,7 @@ const DROP_FAILURES_PER_ROUND: u32 = 3;
 /// outside a transaction.
 pub(crate) fn drop_dead_copies() {
     let dead = BackgroundWorker::transaction(|| {
-        unless_held(None, dead_copies)
+        unless_held(None, || dead_copies(None))
     })
     .unwrap_or_default();
     if dead.is_empty() {
@@ -112,65 +113,90 @@ fn drop_each(dead: Vec<DeadCopy>) {
         if let Err(e) = run_top_level(drop, copy.owner()) {
             warning!(
                 "pg_cubelet: dropping a dead index copy failed: {}; \
-                 the next round retries, or run {drop} as the \
-                 table's owner",
-                e.message
+                 the next round retries, or {}",
+                e.message,
+                by_hand(drop)
             );
             failed.push(copy.table());
         }
     }
 }
 
+/// How to run `drop`: with a name that is not UTF-8 it would show
+/// another, and its `IF EXISTS` pass over that.
+fn by_hand(drop: &DbText) -> String {
+    if drop.is_shown_whole() {
+        return format!("run {drop} as the table's owner");
+    }
+
+    "drop it as the table's owner: SELECT \
+     indexrelid::pg_catalog.regclass FROM pg_catalog.pg_index WHERE \
+     NOT indisvalid lists the invalid indexes"
+        .to_string()
+}
+
 fn rebuild(due: Due) -> bool {
     // `bookkeeping` reports an error: the next round asks.
-    let goes_on = bookkeeping(&due, || {
-        let still_due = round::still_due(&due) && !left_a_copy(&due);
-        if still_due {
-            table::note_rebuild(
-                due.index_relid,
-                Some((due.table_relid, &due.name)),
-            );
+    let copies = bookkeeping(&due, || {
+        if !round::still_due(&due) {
+            return None;
         }
+        table::note_rebuild(
+            due.index_relid,
+            Some((due.table_relid, &due.name)),
+        );
 
-        still_due
+        Some(dead_copies(Some(due.index_relid)))
     });
-    if !goes_on.unwrap_or(false) {
+    let Ok(Some(copies)) = copies else {
         return false;
-    }
+    };
     let failure =
-        with_lock_timeout(REBUILD_LOCK_WAIT_MS, false, || {
-            run_top_level(due.statement(), due.owner())
-        })
-        .err()
-        .map(|caught| {
-            let mut message = caught.message;
-            with_lock_timeout(DROP_LOCK_WAIT_MS, true, || {
-                drop_leftovers(&due, &mut message)
-            });
-
-            message
-        });
+        drop_first(&copies).and_then(|()| reindex(&due)).err();
 
     settle(due, failure)
 }
 
-/// Whether the last rebuild of `due` failed and its copy is not
-/// dropped yet: what that waits for is likely in this one's way too,
-/// and each would leave another copy, as large as the index.
-fn left_a_copy(due: &Due) -> bool {
-    let left = table::has_failed(due.index_relid)
-        && dead_copies()
-            .iter()
-            .any(|copy| copy.index() == due.index_relid);
-    if left {
-        note_held(
-            Some(due.index_relid),
-            "the copy that its failed rebuild left cannot be \
-             dropped yet",
-        );
+/// Drops the `copies` an earlier rebuild of an index left before the
+/// next one: what keeps one from its drop is likely in the way of
+/// the rebuild too, and each that fails would leave another copy as
+/// large as the index.
+fn drop_first(copies: &[DeadCopy]) -> Result<(), Failure> {
+    if copies.is_empty() {
+        return Ok(());
     }
 
-    left
+    with_lock_timeout(DROP_LOCK_WAIT_MS, true, || {
+        copies.iter().try_for_each(|copy| {
+            run_top_level(copy.statement(), copy.owner())
+        })
+    })
+    .map_err(|caught| Failure {
+        message: format!(
+            "not rebuilt, as the copy that a failed rebuild left \
+             cannot be dropped: {}",
+            caught.message
+        ),
+        put_off: true,
+    })
+}
+
+fn reindex(due: &Due) -> Result<(), Failure> {
+    with_lock_timeout(REBUILD_LOCK_WAIT_MS, false, || {
+        run_top_level(due.statement(), due.owner())
+    })
+    .map_err(|caught| {
+        let mut message = caught.message;
+        with_lock_timeout(DROP_LOCK_WAIT_MS, true, || {
+            drop_leftovers(due, &mut message)
+        });
+
+        Failure {
+            message,
+            put_off: caught.code
+                == PgSqlErrorCode::ERRCODE_LOCK_NOT_AVAILABLE,
+        }
+    })
 }
 
 /// Drops the copies the failed rebuild of `due` left, and adds to its
@@ -194,9 +220,9 @@ fn drop_leftovers(
         if let Err(e) = run_top_level(&drop, due.owner()) {
             warning!(
                 "pg_cubelet: the failed rebuild's copy is left: {}; \
-                 a later round drops it, or run {drop} as the \
-                 table's owner",
-                e.message
+                 a later round drops it, or {}",
+                e.message,
+                by_hand(&drop)
             );
             message.push_str(&format!(
                 "; dropping its leftover copy failed: {}",
@@ -206,7 +232,7 @@ fn drop_leftovers(
     }
 }
 
-/// Records how the rebuild of `due` ended (`failure`: its message)
+/// Records how the rebuild of `due` ended (`failure`: why it failed)
 /// and moves its schedule to the copy. True for a rebuild that
 /// succeeded. While another transaction holds the schedule nothing is
 /// recorded, and a failure is only in the server log. After a success
@@ -214,13 +240,13 @@ fn drop_leftovers(
 /// and the note of its rebuild (`table::purge_gone`).
 fn settle(
     due: Due,
-    failure: Option<String>,
+    failure: Option<Failure>,
 ) -> bool {
-    let settled = |failure: Option<&str>| {
+    let settled = |failure: Option<&Failure>| {
         bookkeeping(&due, || round::settle(&due, failure))
     };
     let succeeded = failure.is_none();
-    let Err(e) = settled(failure.as_deref()) else {
+    let Err(e) = settled(failure.as_ref()) else {
         carry::recorded(due.index_relid);
         settle_other(&due);
 
@@ -232,12 +258,20 @@ fn settle(
     // Unrecorded, a failing rebuild would never park: retry once, as
     // a failure.
     let message = match &failure {
-        Some(f) => format!("{f}; recording it failed: {}", e.message),
+        Some(f) => format!(
+            "{}; recording it failed: {}",
+            f.message, e.message
+        ),
         None => {
             format!("recording the rebuild failed: {}", e.message)
         }
     };
-    if settled(Some(&message)).is_err() {
+    let failure = Failure {
+        message,
+        put_off: failure.is_some_and(|f| f.put_off),
+    };
+    if settled(Some(&failure)).is_err() {
+        let message = failure.message;
         warning!(
             "pg_cubelet: {} is not recorded, so its schedule will \
              neither count it nor park: {message}; \
@@ -298,4 +332,19 @@ fn report(
         due.statement(),
         caught.message
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DbText, by_hand};
+
+    #[test]
+    fn a_name_that_does_not_show_is_not_offered_to_run() {
+        let whole = by_hand(&DbText::of(b"DROP INDEX a"));
+        assert!(whole.contains("run DROP INDEX a as"), "{whole}");
+
+        let cut = by_hand(&DbText::of(b"DROP INDEX \xe9"));
+        assert!(!cut.contains("DROP INDEX"), "{cut}");
+        assert!(cut.contains("NOT indisvalid"), "{cut}");
+    }
 }

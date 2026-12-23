@@ -326,13 +326,21 @@ drop `<index>_ccold` yourself after that round, or set the schedule again with
 rebuild waits for, all the others do. A `REINDEX CONCURRENTLY` waits before its build for the transactions
 that write to the table, after it for every transaction in the database with an older snapshot (a `pg_dump`, a
 long report, a session idle in a `REPEATABLE READ` transaction), and at the end for those that read the table.
-`pg_stat_progress_create_index` shows the phase and `pg_blocking_pids(pid)` whom it waits for. It waits 10
-minutes for each, or for as long as the database's `lock_timeout` says if that is set:
-`ALTER DATABASE app SET lock_timeout = '1h'` for one whose transactions run that long (it also applies to the
-sessions of that database). A rebuild that gives up is a failed attempt, and its work is lost. If its copy cannot
-be dropped either, because the same transaction reads the table, the index is passed over until that is done,
-so that no second copy is built and no further failure counted: the server log says so once, and `last_error`
-in `cubelet.maintenance_status()` keeps the timeout. The rest of the round goes on.
+`pg_stat_progress_create_index` shows the phase and `pg_blocking_pids(pid)` whom it waits for.
+
+It waits 10 minutes for each such transaction, or as long as the database's `lock_timeout` says if that is set.
+Then it gives up, which is a failed attempt (below), and its work is lost, so the next attempt waits: 10 minutes
+after the first failure in a row, then 20, 40 and so on up to a day (`retry_after` in
+`cubelet.index_maintenance`). The table's other indexes wait with it, those of other tables do not. With the
+default `cubelet.maintenance_max_attempts` a schedule parks once a rebuild has been in someone's way for about
+three days. To try at once, call `cubelet.schedule_maintenance` again, with the threshold it had.
+
+A rebuild that gave up may leave its copy, if the same transaction reads the table: the next attempt drops that
+first, and fails without building another if it cannot, as `last_error` in `cubelet.maintenance_status()` says.
+
+Where transactions run for longer than 10 minutes as a rule, let the rebuilds wait longer:
+`ALTER DATABASE app SET lock_timeout = '1h'`. It holds for every new session of that database, and for the
+worker from its next start (`pg_terminate_backend` it, and the launcher starts another).
 
 With `cubelet.maintain_concurrently = off` the worker runs a plain `REINDEX INDEX`, which takes the
 **same locks as any plain `REINDEX INDEX`**: it blocks writes to the table and reads that would use

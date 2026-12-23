@@ -21,9 +21,10 @@ use super::{
         verdict,
     },
     table::{
-        Attempt, Outcome, attempt, candidates, count_failure,
-        held_by_another, log_failure, move_to_copy, note_rebuild,
-        purge_gone, record_failure, record_success,
+        Attempt, Failure, Outcome, attempt, candidates,
+        count_failure, held_by_another, is_put_off, log_failure,
+        move_to_copy, note_rebuild, purge_gone, record_failure,
+        record_success,
     },
 };
 use crate::{guard, pg::DbText, spi::format_sql, worker::wake};
@@ -249,10 +250,12 @@ pub(crate) fn check(
             return Checked::Nothing;
         }
     };
-    match attempt(index_relid, rebuild, flat) {
+    let put_off = is_put_off(index_relid);
+    match attempt(index_relid, rebuild && !put_off, flat) {
         Attempt::Gone => purge_gone(index_relid),
-        Attempt::Failed(message) => {
-            record_failure(index_relid, &message)
+        Attempt::Failed(failure) => {
+            log_failure(index_relid, &failure.message);
+            count_failure(index_relid, &failure);
         }
         Attempt::PassedOver(why) => {
             note_held(Some(index_relid), &why);
@@ -280,6 +283,7 @@ pub(crate) fn check(
 
                 return Checked::Rebuilt;
             }
+            Outcome::Due if put_off => {}
             Outcome::Due => match due(index_relid, flat) {
                 Some(due) => return Checked::Due(due),
                 None => purge_gone(index_relid),
@@ -419,8 +423,9 @@ fn due(
 /// Whether `due` is to be rebuilt still, when its turn comes: the
 /// rebuilds before it can take hours, in which its owner may have
 /// rebuilt it, raised the `debt_threshold` of one with lists or ended
-/// its schedule. Not either while another transaction holds that, in
-/// which the rebuild could not be recorded.
+/// its schedule, or one on its table was put off. Not either while
+/// another transaction holds the schedule, in which the rebuild could
+/// not be recorded.
 pub(super) fn still_due(due: &Due) -> bool {
     if held_by_another(due.index_relid) {
         note_held(Some(due.index_relid), "its schedule is locked");
@@ -441,6 +446,8 @@ pub(super) fn still_due(due: &Due) -> bool {
                     c.oid = $1
                     AND c.relfilenode = $2
                     AND NOT m.queue_parked
+                    AND (m.retry_after IS NULL
+                        OR m.retry_after <= NOW())
                     AND (NOT $3 OR m.debt >= m.debt_threshold)
             )
         "#,
@@ -454,16 +461,16 @@ pub(super) fn still_due(due: &Due) -> bool {
     .expect("pg_cubelet: EXISTS is NULL")
 }
 
-/// Records how `due`'s rebuild ended (`failure`: its message), on
-/// the copy if that replaced the index.
+/// Records how `due`'s rebuild ended, on the copy if that replaced
+/// the index.
 pub(super) fn settle(
     due: &Due,
-    failure: Option<&str>,
+    failure: Option<&Failure>,
 ) {
     // Before anything that may wait: a held schedule rolls back the
     // record, and the log is then all there is of the failure.
-    if let Some(message) = failure {
-        log_failure(due.index_relid, message);
+    if let Some(failure) = failure {
+        log_failure(due.index_relid, &failure.message);
     }
     let copy = move_to_copy(due.index_relid, false);
     let keyed = copy.unwrap_or(due.index_relid);
@@ -478,7 +485,7 @@ pub(super) fn settle(
     }
 
     match (failure, copy) {
-        (Some(message), _) => count_failure(keyed, message),
+        (Some(failure), _) => count_failure(keyed, failure),
         (None, Some(copy)) => record_success(copy, true, 0.0),
         (None, None) => record_failure(
             keyed,

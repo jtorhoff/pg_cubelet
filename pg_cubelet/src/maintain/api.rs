@@ -35,7 +35,8 @@ pub(super) fn require_table_owner(
 }
 
 /// Implements `cubelet.schedule_maintenance`: upserts the schedule
-/// and clears a park (the only way to retry one). Requires table
+/// and clears a park (the only way to retry one) and the pause after
+/// a rebuild that gave up on a lock. Requires table
 /// ownership (see [`require_table_owner`]); `scheduled_by` records
 /// the caller. A new threshold keeps the debt run up so far.
 pub(crate) fn schedule_maintenance(
@@ -70,7 +71,8 @@ pub(crate) fn schedule_maintenance(
                 = EXCLUDED.debt_threshold,
                 scheduled_by = EXCLUDED.scheduled_by,
                 queue_parked = FALSE, parked_reason = NULL,
-                attempts = 0, last_error = NULL
+                attempts = 0, last_error = NULL,
+                retry_after = NULL
         "#,
         &[idx.oid().into(), debt_threshold.into()],
     )

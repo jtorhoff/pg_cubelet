@@ -315,6 +315,7 @@ AS $$MODULE_PATHNAME$$, $$install_opclasses_wrapper$$;
 -- the schedule could not be moved at its end.
 -- `inserted_since_build` and the records in the lists at
 -- the last test, NULL before one.
+-- No rebuild before: the last one gave up on a lock.
 CREATE TABLE cubelet.index_maintenance (
     index_relid regclass PRIMARY KEY,
     debt_threshold double precision NOT NULL DEFAULT 1
@@ -340,7 +341,8 @@ CREATE TABLE cubelet.index_maintenance (
     rebuild_table oid,
     rebuild_name name,
     tested_inserted bigint,
-    tested_records bigint
+    tested_records bigint,
+    retry_after timestamp with time zone
 );
 
 REVOKE ALL ON cubelet.index_maintenance FROM public;
@@ -448,7 +450,9 @@ CREATE FUNCTION cubelet._maintenance_attempt(
     OUT due boolean,
     OUT reindexed boolean,
     OUT gone boolean,
-    OUT error text
+    OUT error text,
+    -- Whether the REINDEX gave up on a lock.
+    OUT timed_out boolean
 )
 LANGUAGE plpgsql SET search_path TO pg_catalog, pg_temp
 AS $$
@@ -463,6 +467,7 @@ AS $$
             reindexed := FALSE;
             gone := FALSE;
             error := NULL;
+            timed_out := FALSE;
             -- Resolves the CURRENT schema-qualified name AND the
             -- underlying table's CURRENT owner straight from the
             -- catalogs rather than `p_index_relid::regclass::text`
@@ -496,8 +501,8 @@ AS $$
                 (p_index_relid, p_rebuild));
             IF due AND p_rebuild THEN
                 v_rebuilding := TRUE;
-                -- The rebuild waits longer than the worker does for
-                -- the rest (`worker::join`).
+                -- The rebuild has a limit of its own, not the
+                -- worker's (`worker::join`).
                 v_lock_timeout := pg_catalog.current_setting(
                     'lock_timeout');
                 PERFORM pg_catalog.set_config('lock_timeout',
@@ -517,6 +522,7 @@ AS $$
         EXCEPTION
             WHEN lock_not_available OR deadlock_detected THEN
                 error := SQLERRM;
+                timed_out := v_rebuilding AND SQLSTATE = '55P03';
                 -- Outside the rebuild: passed over.
                 IF NOT v_rebuilding THEN
                     due := NULL;

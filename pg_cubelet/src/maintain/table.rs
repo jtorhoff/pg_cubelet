@@ -72,7 +72,9 @@ extension_sql!(
             -- `inserted_since_build` and the records in the lists at
             -- the last test, NULL before one.
             tested_inserted BIGINT,
-            tested_records BIGINT
+            tested_records BIGINT,
+            -- No rebuild before: the last one gave up on a lock.
+            retry_after TIMESTAMP WITH TIME ZONE
         );
 
         REVOKE ALL ON cubelet.index_maintenance FROM PUBLIC;
@@ -116,7 +118,9 @@ extension_sql!(
             OUT due boolean,
             OUT reindexed boolean,
             OUT gone boolean,
-            OUT error text)
+            OUT error text,
+            -- Whether the REINDEX gave up on a lock.
+            OUT timed_out boolean)
             LANGUAGE plpgsql
             SET search_path = pg_catalog, pg_temp
             AS $$
@@ -131,6 +135,7 @@ extension_sql!(
             reindexed := FALSE;
             gone := FALSE;
             error := NULL;
+            timed_out := FALSE;
             -- Resolves the CURRENT schema-qualified name AND the
             -- underlying table's CURRENT owner straight from the
             -- catalogs rather than `p_index_relid::regclass::text`
@@ -164,8 +169,8 @@ extension_sql!(
                 (p_index_relid, p_rebuild));
             IF due AND p_rebuild THEN
                 v_rebuilding := TRUE;
-                -- The rebuild waits longer than the worker does for
-                -- the rest (`worker::join`).
+                -- The rebuild has a limit of its own, not the
+                -- worker's (`worker::join`).
                 v_lock_timeout := pg_catalog.current_setting(
                     'lock_timeout');
                 PERFORM pg_catalog.set_config('lock_timeout',
@@ -185,6 +190,7 @@ extension_sql!(
         EXCEPTION
             WHEN lock_not_available OR deadlock_detected THEN
                 error := SQLERRM;
+                timed_out := v_rebuilding AND SQLSTATE = '55P03';
                 -- Outside the rebuild: passed over.
                 IF NOT v_rebuilding THEN
                     due := NULL;
@@ -252,12 +258,20 @@ pub(super) enum Outcome {
     Rebuilt,
 }
 
+/// Why a rebuild failed.
+pub(super) struct Failure {
+    pub(super) message: String,
+    /// Another transaction was in the way: the next attempt waits
+    /// ([`put_off`]).
+    pub(super) put_off: bool,
+}
+
 /// How one `_maintenance_attempt` call ended.
 pub(super) enum Attempt {
     /// The index was dropped since it was scheduled.
     Gone,
-    /// The check or the REINDEX raised this message.
-    Failed(String),
+    /// The check or the REINDEX raised this.
+    Failed(Failure),
     /// Not checked: a lock it needs is held, by this message.
     PassedOver(String),
     Checked(Outcome),
@@ -304,7 +318,10 @@ pub(super) fn attempt(
             }));
         };
         if let Some(message) = error {
-            return Attempt::Failed(message);
+            return Attempt::Failed(Failure {
+                message,
+                put_off: crate::spi::col(&row, "timed_out"),
+            });
         }
         let reindexed = crate::spi::col::<bool>(&row, "reindexed");
         let outcome = match (due, reindexed) {
@@ -394,8 +411,8 @@ pub(super) fn held_by_another(index_relid: pg_sys::Oid) -> bool {
     held.unwrap_or(true)
 }
 
-/// Whether the last attempt of `index_relid` failed.
-pub(super) fn has_failed(index_relid: pg_sys::Oid) -> bool {
+/// Whether `index_relid`'s next rebuild waits ([`put_off`]).
+pub(super) fn is_put_off(index_relid: pg_sys::Oid) -> bool {
     Spi::get_one_with_args::<bool>(
         r#"
             SELECT EXISTS (
@@ -403,13 +420,58 @@ pub(super) fn has_failed(index_relid: pg_sys::Oid) -> bool {
                 FROM cubelet.index_maintenance
                 WHERE
                     index_relid::OID = $1
-                    AND attempts > 0
+                    AND retry_after > NOW()
             )
         "#,
         &[index_relid.into()],
     )
-    .expect("pg_cubelet: the schedule's failure lookup failed")
+    .expect("pg_cubelet: the schedule's pause lookup failed")
     .expect("pg_cubelet: EXISTS is NULL")
+}
+
+/// Minutes until the next rebuild after the `attempts`-th failure in
+/// a row: ten, twice as many each time, a day at most.
+fn pause_minutes(attempts: i32) -> i32 {
+    let doublings = attempts.clamp(1, 9) - 1;
+
+    (10 << doublings).min(24 * 60)
+}
+
+/// Has the rebuilds of `index_relid` and of its table's other indexes
+/// wait, as another transaction was in this one's way: it likely
+/// still is, for them too, and every other table's rebuilds wait
+/// meanwhile. A schedule held by another transaction is left out.
+fn put_off(
+    index_relid: pg_sys::Oid,
+    attempts: i32,
+) {
+    Spi::run_with_args(
+        r#"
+            UPDATE cubelet.index_maintenance AS m
+            SET
+                retry_after = GREATEST(m.retry_after, NOW() + $2
+                    * INTERVAL '1 minute')
+            WHERE
+                m.index_relid IN (
+                    SELECT o.index_relid
+                    FROM
+                        cubelet.index_maintenance AS o
+                    JOIN
+                        pg_catalog.pg_index AS x
+                        ON x.indexrelid = o.index_relid::OID
+                    WHERE
+                        x.indrelid = (
+                                SELECT i.indrelid
+                                FROM pg_catalog.pg_index AS i
+                                WHERE
+                                    i.indexrelid = $1
+                            )
+                    FOR UPDATE OF o SKIP LOCKED
+                )
+        "#,
+        &[index_relid.into(), pause_minutes(attempts).into()],
+    )
+    .expect("pg_cubelet: putting a rebuild off failed");
 }
 
 /// Notes on the schedule of `index_relid` that the worker rebuilds
@@ -562,7 +624,13 @@ pub(crate) fn record_failure(
 ) {
     // Whatever becomes of the record.
     log_failure(index_relid, message);
-    count_failure(index_relid, message);
+    count_failure(
+        index_relid,
+        &Failure {
+            message: message.to_string(),
+            put_off: false,
+        },
+    );
 }
 
 pub(super) fn log_failure(
@@ -583,9 +651,9 @@ pub(super) fn log_failure(
 /// [`record_failure`] without its line in the log.
 pub(super) fn count_failure(
     index_relid: pg_sys::Oid,
-    message: &str,
+    failure: &Failure,
 ) {
-    let message = &*pg::storable(message);
+    let message = &*pg::storable(&failure.message);
     let attempts = Spi::get_one_with_args::<i32>(
         r#"
             WITH failed AS (
@@ -613,6 +681,9 @@ pub(super) fn count_failure(
     let Some(attempts) = attempts else {
         return;
     };
+    if failure.put_off {
+        put_off(index_relid, attempts);
+    }
 
     if attempts >= crate::gucs::MAINTENANCE_MAX_ATTEMPTS.get() {
         Spi::run_with_args(
@@ -654,6 +725,8 @@ pub(super) fn record_success(
                     ELSE last_maintained_at END,
                 debt = CASE WHEN $3 THEN 0 ELSE debt END,
                 overread = CASE WHEN $3 THEN 0 ELSE overread END,
+                retry_after = CASE WHEN $3 THEN NULL
+                    ELSE retry_after END,
                 rebuild_table = NULL,
                 rebuild_name = NULL
             WHERE
@@ -697,4 +770,19 @@ pub(crate) fn schedule_by_worker(
         &[index_relid.into(), pg::current_user().into()],
     )
     .expect("pg_cubelet: scheduling an outgrown index failed")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pause_minutes;
+
+    #[test]
+    fn a_pause_doubles_up_to_a_day() {
+        let pauses: Vec<i32> = (1..=5).map(pause_minutes).collect();
+        assert_eq!(pauses, [10, 20, 40, 80, 160]);
+        assert_eq!(pause_minutes(8), 1_280);
+        for later in [9, 10, i32::MAX] {
+            assert_eq!(pause_minutes(later), 1_440, "{later}");
+        }
+    }
 }

@@ -240,18 +240,12 @@ pub(super) struct DeadCopy {
     /// Its `DROP INDEX CONCURRENTLY IF EXISTS` (`IF EXISTS`: a
     /// client may drop it first).
     statement: DbText,
-    /// The scheduled index.
-    index: pg_sys::Oid,
     /// The table's owner, as whom the drop runs.
     owner: pg_sys::Oid,
     table: pg_sys::Oid,
 }
 
 impl DeadCopy {
-    pub(super) fn index(&self) -> pg_sys::Oid {
-        self.index
-    }
-
     pub(super) fn owner(&self) -> pg_sys::Oid {
         self.owner
     }
@@ -270,9 +264,10 @@ impl DeadCopy {
 /// definition, itself unscheduled. A rebuild a shutdown cut short
 /// leaves one, as does anyone's failed `REINDEX CONCURRENTLY`;
 /// Postgres's docs say to drop it. Skips a table with an index
-/// build running, which may be the copy's own. Empty while
-/// `cubelet.auto_maintain` is off.
-pub(super) fn dead_copies() -> Vec<DeadCopy> {
+/// build running, which may be the copy's own. Only those `of` one
+/// index, if given, and then also beside a build: they are in the
+/// way of its rebuild. Empty while `cubelet.auto_maintain` is off.
+pub(super) fn dead_copies(of: Option<pg_sys::Oid>) -> Vec<DeadCopy> {
     if !crate::gucs::AUTO_MAINTAIN.get() {
         return Vec::new();
     }
@@ -287,7 +282,6 @@ pub(super) fn dead_copies() -> Vec<DeadCopy> {
                             ln.nspname,
                             lc.relname
                         ) AS statement,
-                        n.indexrelid AS index_relid,
                         t.relowner AS owner,
                         n.indrelid AS table_relid
                     FROM
@@ -320,6 +314,7 @@ pub(super) fn dead_copies() -> Vec<DeadCopy> {
                     ) AS b
                     WHERE
                         n.indisvalid
+                        AND ($1 IS NULL OR n.indexrelid = $1)
                         AND NOT l.indisvalid
                         AND STARTS_WITH(nc.relname, b.base)
                         -- Postgres clips a long name to fit the
@@ -347,7 +342,7 @@ pub(super) fn dead_copies() -> Vec<DeadCopy> {
                         -- A build in progress may be the copy's: a
                         -- REINDEX TABLE reports the TOAST table once
                         -- past its indexes.
-                        AND NOT EXISTS (
+                        AND ($1 IS NOT NULL OR NOT EXISTS (
                             SELECT 1
                             FROM
                                 pg_catalog
@@ -360,16 +355,15 @@ pub(super) fn dead_copies() -> Vec<DeadCopy> {
                                     = pg_catalog.current_database()
                                 AND p.relid IN (n.indrelid,
                                     t.reltoastrelid)
-                        )
+                        ))
                     ORDER BY ln.nspname, lc.relname
                 "#,
                 None,
-                &[],
+                &[of.into()],
             )
             .expect("pg_cubelet: dead copy lookup failed")
             .map(|row| DeadCopy {
                 statement: crate::spi::col(&row, "statement"),
-                index: crate::spi::col(&row, "index_relid"),
                 owner: crate::spi::col(&row, "owner"),
                 table: crate::spi::col(&row, "table_relid"),
             })
