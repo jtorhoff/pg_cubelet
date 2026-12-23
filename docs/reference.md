@@ -150,7 +150,7 @@ lets the scan keep going while the executor wants rows:
 | `auto` (default) | The first batch is `off`'s (the index's calibrated lists and pool) with the early stop: its top `pool / 10` rows (at least 10) are `off`'s, and it rescores fewer of the pool when the bound allows. Only if the executor drains it and asks for more, the scan starts over as `relaxed_order` (below) and leaves out the rows it already returned. |
 | `off` | One batch: the whole rescored pool (no early stop), so a `LIMIT` above it returns fewer rows, with no error. |
 | `relaxed_order` | Rescores the next `pool` candidates ([the index's pool](#native-engine-probe-count-pool-and-storage-plain)) of the probed lists per batch, best estimated distance first (all of them: an iterative scan has no [early stop](#native-engine-blocked-scan-and-error-bound-early-stop)), and probes the next `nprobe` lists (each once) only when none are left; ends quietly at `cubelet.max_scan_tuples` rescored rows or when the lists run out. |
-| `strict_order` | As `relaxed_order`, dropping a row closer than the last one returned. |
+| `strict_order` | As `relaxed_order`, dropping a row closer than the last one returned (past any whose distance is NaN). |
 
 **`auto`.** A query the first batch satisfies, which is nearly every `LIMIT 10`, runs as under
 `off`: the same lists and the same rows in the same order up to rank `pool / 10` (at least 10), at the
@@ -306,10 +306,11 @@ cubelet.create_index(tbl regclass, col text, metric text DEFAULT 'cosine',
 
 Runs `CREATE INDEX <index_name> ON tbl USING cubelet (col <opclass>[, filter_column])` as the caller:
 `metric` picks the operator class (`cosine`: `vector_cosine_ops`, `l2`: `vector_l2_ops`, `ip`:
-`vector_ip_ops`; `halfvec_..._ops` on a `halfvec` column), `index_name` defaults to `<table>_<col>_cubelet_idx` (cut to 63 bytes), and
-`filter_column` (`smallint`, `integer`, `bigint`, `text` or `varchar` with a deterministic collation, or a
-domain over one of them) is the one equality key a scan pushes down. A plain `CREATE INDEX ... USING cubelet` does the same and
-takes the reloptions too.
+`vector_ip_ops`; `halfvec_..._ops` on a `halfvec` column), `index_name` defaults to
+`<table>_<col>_cubelet_idx` (past 63 bytes, `<table>_<col>_<hash>_cubelet_idx` with the longer of table and column
+cut), and `filter_column` (`smallint`, `integer`, `bigint`, `text` or `varchar` with a deterministic collation, or a
+domain over one of them) is the one equality key a scan pushes down. A plain `CREATE INDEX ... USING cubelet` does
+the same and takes the reloptions too.
 
 ### Index format version
 
@@ -347,7 +348,7 @@ pg_cubelet UPDATE` rewrites no index. pg_cubelet has written no other format.
 | `version` | the loaded library against `pg_extension.extversion` | `warn`: they differ (the restart came without `ALTER EXTENSION UPDATE`), or the catalog version is unreadable |
 | `shared_preload_libraries` | whether it names `pg_cubelet` | `warn`: it does not while maintenance needs the worker (an index is scheduled, or a flat index waits for the worker to schedule or rebuild it), or the role may not read the setting |
 | `pgvector` | `CREATE EXTENSION vector` in this database | `fail`: not installed |
-| `operator_classes` | the access method's operator classes for pgvector's `vector`, and for `halfvec` where pgvector has it | `fail`: a `vector` one is missing (the hint names `cubelet._install_opclasses()`, or `CREATE EXTENSION vector` first); `warn`: only `halfvec` ones are, as when the opclasses could not be added as pgvector gained `halfvec` (`ALTER EXTENSION vector UPDATE` adds them) |
+| `operator_classes` | the access method's operator classes for pgvector's `vector`, and for `halfvec` where pgvector has it | `fail`: a `vector` one is missing from the extension's schema (the hint names `cubelet._install_opclasses()`, or `CREATE EXTENSION vector` first); `warn`: only `halfvec` ones are, as when the opclasses could not be added as pgvector gained `halfvec` (`ALTER EXTENSION vector UPDATE` adds them) |
 | `index_format` | every `pg_cubelet` index's block 0 (another session's temporary index is passed over, here and in `calibration`) | `fail`: an index of a format or page layout this build does not read (or a block 0 it does not know), refused until `REINDEX`; reading an index, or listing them, failed (the error is in the row); `warn`: an index locked by a running `REINDEX` or DDL, not checked |
 | `calibration` | whether too few live rows left a valid clustered index uncalibrated (`calib_fallback = too_few_live`) | `warn`: the last build of an index found too few live rows to calibrate; `VACUUM` its table and `REINDEX` it; or the role cannot `SELECT` from an index's table, not checked; listing the indexes failed, not checked |
 | `worker` | the launcher | `warn`: not running (`cubelet.worker_enabled` off, not preloaded, or down) while `cubelet.auto_maintain` is on and an index is scheduled, or a flat index waits for the worker to schedule or rebuild it into lists ([runbook](runbook.md#index-maintenance)): the detail names it |

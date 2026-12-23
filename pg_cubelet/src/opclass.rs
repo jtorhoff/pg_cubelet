@@ -9,13 +9,14 @@ use pgrx::{prelude::*, spi::Spi};
 use crate::{catalog, engine::metric::Metric, spi::format_sql};
 
 /// `CREATE OPERATOR CLASS` on a type in pgvector's schema, ordered
-/// by `$op`. Its args: the opclass, the schema and type, the
-/// operator's schema, then schema and type for each operand. No
-/// `%I` quotes an operator, so each has a template of its own.
+/// by `$op`. Its args: schema and name of the opclass and of the
+/// type, the operator's schema, then schema and type for each
+/// operand. No `%I` quotes an operator, so each has a template of
+/// its own.
 macro_rules! vector_opclass_ddl {
     ($op:literal) => {
         concat!(
-            "CREATE OPERATOR CLASS %I FOR TYPE %I.%I USING ",
+            "CREATE OPERATOR CLASS %I.%I FOR TYPE %I.%I USING ",
             "cubelet AS OPERATOR 1 %I.",
             $op,
             " (%I.%I, %I.%I) FOR ORDER BY float_ops",
@@ -59,9 +60,10 @@ macro_rules! vector_opclass_ddl {
 /// is repeatable on demand once vector is installed, and an event
 /// trigger runs it when `vector` is created after pg_cubelet (the
 /// order `pg_restore` creates them in). Only what is missing is
-/// created, so a second call is a no-op. What a call creates outside
-/// the extension's own script joins the extension: a dump leaves it
-/// out and a restore creates it again.
+/// created, so a second call is a no-op. All go into the extension's
+/// schema, whatever the caller's `search_path`. What a call creates
+/// outside the extension's own script joins the extension: a dump
+/// leaves it out and a restore creates it again.
 #[pg_extern(
     sql = r#"
         CREATE FUNCTION cubelet._install_opclasses() RETURNS VOID
@@ -83,6 +85,7 @@ fn install_opclasses() {
 
         return;
     };
+    let schema = catalog::extension_namespace();
     let mut types = vec![VectorType::Vector];
     if halfvec_type(&ns) {
         types.push(VectorType::Halfvec);
@@ -92,7 +95,7 @@ fn install_opclasses() {
     {
         let opclass = oc.name;
         let ty = oc.ty.name();
-        if opclass_exists(opclass) {
+        if opclass_exists(&schema, opclass) {
             continue;
         }
         // pgvector's distance operator for the metric.
@@ -104,7 +107,10 @@ fn install_opclasses() {
         run_ddl(
             &format_sql(
                 template,
-                &[&opclass, &ns, &ty, &ns, &ns, &ty, &ns, &ty],
+                &[
+                    &schema, &opclass, &ns, &ty, &ns, &ns, &ty, &ns,
+                    &ty,
+                ],
             ),
             &format!("create operator class {opclass}"),
         );
@@ -115,10 +121,13 @@ fn install_opclasses() {
     // pgvector qualification needed. One family for the three int
     // widths so the cross-type `=` operators below are usable as
     // index quals.
-    let new_family = !opfamily_exists("integer_ops");
+    let new_family = !opfamily_exists(&schema, "integer_ops");
     if new_family {
         run_ddl(
-            "CREATE OPERATOR FAMILY integer_ops USING cubelet",
+            &format_sql(
+                "CREATE OPERATOR FAMILY %I.integer_ops USING cubelet",
+                &[&schema],
+            ),
             "create operator family integer_ops",
         );
         made.push("integer_ops");
@@ -128,14 +137,15 @@ fn install_opclasses() {
         ("int4_ops", "int4"),
         ("int8_ops", "int8"),
     ] {
-        if opclass_exists(opclass) {
+        if opclass_exists(&schema, opclass) {
             continue;
         }
         run_ddl(
             &format_sql(
-                "CREATE OPERATOR CLASS %I DEFAULT FOR TYPE %I USING \
-                 cubelet FAMILY integer_ops AS OPERATOR 1 = (%I, %I)",
-                &[&opclass, &ty, &ty, &ty],
+                "CREATE OPERATOR CLASS %I.%I DEFAULT FOR TYPE %I \
+                 USING cubelet FAMILY %I.integer_ops AS OPERATOR 1 = \
+                 (%I, %I)",
+                &[&schema, &opclass, &ty, &schema, &ty, &ty],
             ),
             &format!("create operator class {opclass}"),
         );
@@ -143,22 +153,29 @@ fn install_opclasses() {
     }
     if new_family {
         run_ddl(
-            "ALTER OPERATOR FAMILY integer_ops USING cubelet ADD \
-             OPERATOR 1 = (int2, int4), OPERATOR 1 = (int2, int8), \
-             OPERATOR 1 = (int4, int2), OPERATOR 1 = (int4, int8), \
-             OPERATOR 1 = (int8, int2), OPERATOR 1 = (int8, int4)",
+            &format_sql(
+                "ALTER OPERATOR FAMILY %I.integer_ops USING cubelet \
+                 ADD OPERATOR 1 = (int2, int4), OPERATOR 1 = (int2, \
+                 int8), OPERATOR 1 = (int4, int2), OPERATOR 1 = \
+                 (int4, int8), OPERATOR 1 = (int8, int2), OPERATOR 1 \
+                 = (int8, int4)",
+                &[&schema],
+            ),
             "add cross-type integer operators",
         );
     }
-    if !opclass_exists("text_ops") {
+    if !opclass_exists(&schema, "text_ops") {
         run_ddl(
-            "CREATE OPERATOR CLASS text_ops DEFAULT FOR TYPE text \
-             USING cubelet AS OPERATOR 1 = (text, text)",
+            &format_sql(
+                "CREATE OPERATOR CLASS %I.text_ops DEFAULT FOR TYPE \
+                 text USING cubelet AS OPERATOR 1 = (text, text)",
+                &[&schema],
+            ),
             "create operator class text_ops",
         );
         made.push("text_ops");
     }
-    join_extension(&made);
+    join_extension(&schema, &made);
 }
 
 /// Runs `sql`; a failure is an internal error, "failed to `what`".
@@ -323,7 +340,11 @@ pub(crate) fn halfvec_type(ns: &str) -> bool {
     .unwrap_or(false)
 }
 
-pub(crate) fn opclass_exists(name: &str) -> bool {
+/// Whether `cubelet` has an operator class `schema`.`name`.
+pub(crate) fn opclass_exists(
+    schema: &str,
+    name: &str,
+) -> bool {
     Spi::get_one_with_args::<bool>(
         r#"
             SELECT EXISTS (
@@ -333,19 +354,26 @@ pub(crate) fn opclass_exists(name: &str) -> bool {
                 JOIN
                     pg_catalog.pg_am AS a
                     ON a.oid = c.opcmethod
+                JOIN
+                    pg_catalog.pg_namespace AS n
+                    ON n.oid = c.opcnamespace
                 WHERE
                     a.amname = 'cubelet'
-                    AND c.opcname = $1
-                    AND pg_catalog.pg_opclass_is_visible(c.oid)
+                    AND n.nspname = $1
+                    AND c.opcname = $2
             )
         "#,
-        &[name.into()],
+        &[schema.into(), name.into()],
     )
     .expect("pg_cubelet: operator class lookup failed")
     .unwrap_or(false)
 }
 
-fn opfamily_exists(name: &str) -> bool {
+/// [`opclass_exists`] for an operator family.
+fn opfamily_exists(
+    schema: &str,
+    name: &str,
+) -> bool {
     Spi::get_one_with_args::<bool>(
         r#"
             SELECT EXISTS (
@@ -355,24 +383,30 @@ fn opfamily_exists(name: &str) -> bool {
                 JOIN
                     pg_catalog.pg_am AS a
                     ON a.oid = f.opfmethod
+                JOIN
+                    pg_catalog.pg_namespace AS n
+                    ON n.oid = f.opfnamespace
                 WHERE
                     a.amname = 'cubelet'
-                    AND f.opfname = $1
-                    AND pg_catalog.pg_opfamily_is_visible(f.oid)
+                    AND n.nspname = $1
+                    AND f.opfname = $2
             )
         "#,
-        &[name.into()],
+        &[schema.into(), name.into()],
     )
     .expect("pg_cubelet: operator family lookup failed")
     .unwrap_or(false)
 }
 
-/// Makes the operator classes and families named `names` members of
-/// the extension. The extension's own script does that for what it
-/// creates; a call from anywhere else (the event trigger, the remedy
-/// by hand) has to, or a dump would carry them and a restore would
-/// meet them twice.
-fn join_extension(names: &[&str]) {
+/// Makes the operator classes and families named `names` in `schema`
+/// members of the extension. The extension's own script does that
+/// for what it creates; a call from anywhere else (the event
+/// trigger, the remedy by hand) has to, or a dump would carry them
+/// and a restore would meet them twice.
+fn join_extension(
+    schema: &str,
+    names: &[&str],
+) {
     if names.is_empty() || crate::pg::creating_extension() {
         return;
     }
@@ -398,7 +432,7 @@ fn join_extension(names: &[&str]) {
                     WHERE
                         a.amname = 'cubelet'
                         AND c.opcname = ANY ($1)
-                        AND pg_catalog.pg_opclass_is_visible(c.oid)
+                        AND n.nspname = $6
                         AND NOT EXISTS (
                             SELECT 1
                             FROM pg_catalog.pg_depend AS d
@@ -423,7 +457,7 @@ fn join_extension(names: &[&str]) {
                     WHERE
                         a.amname = 'cubelet'
                         AND f.opfname = ANY ($1)
-                        AND pg_catalog.pg_opfamily_is_visible(f.oid)
+                        AND n.nspname = $6
                         AND NOT EXISTS (
                             SELECT 1
                             FROM pg_catalog.pg_depend AS d
@@ -445,6 +479,7 @@ fn join_extension(names: &[&str]) {
                      %I.%I USING cubelet"
                         .into(),
                     "add operator family %I.%I".into(),
+                    schema.into(),
                 ],
             )
             .expect(
@@ -473,8 +508,7 @@ fn join_extension(names: &[&str]) {
 // `halfvec`. `SECURITY DEFINER` because `CREATE EXTENSION
 // vector` is open to a database owner and `CREATE OPERATOR CLASS` is
 // not; a failure is a WARNING, never a failed `CREATE EXTENSION
-// vector`. The opclasses go where `CREATE EXTENSION pg_cubelet` put
-// them: its own schema.
+// vector`.
 extension_sql!(
     r#"
         CREATE FUNCTION cubelet._on_create_vector()
@@ -483,8 +517,6 @@ extension_sql!(
             SECURITY DEFINER
             SET search_path = pg_catalog, pg_temp
             AS $$
-        DECLARE
-            v_schema text;
         BEGIN
             IF NOT EXISTS (
                 SELECT
@@ -497,18 +529,6 @@ extension_sql!(
                     AND object_identity = 'vector') THEN
                 RETURN;
             END IF;
-            SELECT
-                n.nspname
-            INTO
-                v_schema
-            FROM
-                pg_extension e
-                JOIN pg_namespace n ON n.oid = e.extnamespace
-            WHERE
-                e.extname = 'pg_cubelet';
-            PERFORM
-                pg_catalog.set_config('search_path',
-                    pg_catalog.format('%I, pg_temp', v_schema), TRUE);
             BEGIN
                 PERFORM
                     cubelet._install_opclasses ();

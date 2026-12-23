@@ -11,6 +11,22 @@ pg_pinecone's history.
   of 20,000 rows each, 64-d, into such an index took 3.6 s for the first and 8.9 s for the sixth; now each takes
   3.1 to 3.2 s (M1, a debug build of Postgres). An insert also no longer locks each page on its way against
   searches, at most the list's last page and the one it starts from.
+- **pg_cubelet can be installed in a schema that is not on the `search_path`.** After `CREATE EXTENSION pg_cubelet
+  SCHEMA ext`, `cubelet.create_index` failed with 42704 for any caller without `ext` on theirs, while
+  `cubelet.doctor()` found nothing missing. `cubelet._install_opclasses()`, the remedy the error named, went by the
+  caller's `search_path` too: it failed, or put missing operator classes in the caller's own schema. All three now
+  go by the extension's schema.
+- **`cubelet.create_index` names the indexes of a table with a long name.** The default name was cut at 63 bytes
+  from the end, so it could lose the suffix and the column: a table name of 63 bytes gave the table's own name,
+  and every call failed (42P07). Such a name is now `<table>_<col>_<hash>_cubelet_idx`, the longer of table and
+  column cut to fit. Names of up to 63 bytes are as before.
+- **`ORDER BY` two distances on one column no longer fails.** The planner took the index for `ORDER BY embedding
+  <-> a, embedding <-> b`, and the scan, which takes one distance, raised an error (0A000). Such a query now
+  sorts.
+- **`strict_order` no longer loses its place at a NaN distance.** After a batch that ended in one, which a vector
+  whose distance overflows can have, the scan could return rows closer than the last number before it.
+- **`VACUUM VERBOSE` counts every index row it removed.** When a VACUUM ran out of memory for dead rows and swept
+  the index more than once, it reported the last sweep's rows only.
 - **A build no longer leaves the table a wrong row count.** `CREATE INDEX` and `REINDEX` told Postgres that the
   table had as many rows as the index, which leaves out rows without a vector: with 95% of 200,000 vectors NULL,
   the planner took the table for 10,000 rows until the next `ANALYZE`, in every query on it. They now report the

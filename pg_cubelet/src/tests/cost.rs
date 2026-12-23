@@ -601,3 +601,57 @@ fn am_costestimate_prices_a_constant_key_by_its_selectivity() {
     );
     Spi::run("DEALLOCATE am_cost_selectivity_q").expect("deallocate");
 }
+
+/// The scan takes one distance, but Postgres offers the index every
+/// `ORDER BY` distance on its column: a path with two is disabled,
+/// so the query sorts instead of failing.
+#[pg_test]
+fn am_costestimate_leaves_two_distances_to_a_sort() {
+    let table = "am_cost_two_distances";
+    let index = format!("{table}_idx");
+    am_format_native(table, false);
+    // So the index path would win, were it not disabled.
+    Spi::run("SET enable_seqscan = off").expect("set");
+
+    let one = explain_lines(&format_sql(
+        r#"
+            SELECT id
+            FROM %I
+            ORDER BY embedding <-> '[1,2,3,4]'
+            LIMIT 5
+        "#,
+        &[&table],
+    ))
+    .join("\n");
+    assert!(one.contains(&index), "one distance: {one}");
+
+    let two = format_sql(
+        r#"
+            SELECT id
+            FROM %I
+            ORDER BY
+                embedding <-> '[1,2,3,4]',
+                embedding <-> '[4,3,2,1]'
+            LIMIT 5
+        "#,
+        &[&table],
+    );
+    let plan = explain_lines(&two).join("\n");
+    assert!(!plan.contains(&index), "two distances: {plan}");
+
+    // `+ 0` matches no operator class.
+    let sorted = format_sql(
+        r#"
+            SELECT id
+            FROM %I
+            ORDER BY
+                (embedding <-> '[1,2,3,4]') + 0,
+                (embedding <-> '[4,3,2,1]') + 0
+            LIMIT 5
+        "#,
+        &[&table],
+    );
+    let ids = rq_ids(&two);
+    assert_eq!(ids.len(), 5);
+    assert_eq!(ids, rq_ids(&sorted));
+}
