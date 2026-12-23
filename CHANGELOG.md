@@ -83,9 +83,9 @@ pg_pinecone's history.
 - **A terminated launcher is started again.** `pg_terminate_backend` ended all maintenance until the next restart
   of Postgres, with nothing in the server log.
 - **The server log says when a maintenance worker cannot start.** With every `max_worker_processes` slot taken,
-  a database got no worker, nothing said so and `cubelet.doctor()` was `ok`. A database that has waited 30 s
-  for a slot is now a WARNING, at most once an hour. An insert's request for a round is no longer lost when
-  its worker finds no slot: the launcher tries again at its next tick.
+  a database got no worker and nothing said so. A WARNING now names the databases that have waited 60 naps of
+  `cubelet.worker_naptime_ms` (2 minutes by default) for a slot, at most once an hour. An insert's request for
+  a round is no longer lost when its worker finds no slot: the launcher tries again at its next tick.
 - **`DROP EXTENSION` ends the worker without an ERROR** in the server log: it no longer looks for the dropped
   tables, and a drop waits for the check under way.
 - **The launcher frees the handles of the workers it spawned**, about 30 bytes each that it kept for as long as
