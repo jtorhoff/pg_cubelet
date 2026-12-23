@@ -359,8 +359,8 @@ pub(crate) fn base_typmod(
     base
 }
 
-/// Column `attnum` of `relid`'s collation; Postgres raises if there
-/// is no such column.
+/// Column `attnum`'s collation in `relid`, a table or an index;
+/// Postgres raises if there is no such column.
 pub(crate) fn column_collation(
     relid: pg_sys::Oid,
     attnum: i16,

@@ -157,6 +157,7 @@ pub(crate) fn check(
     // The optional filter key column: validated at DDL time.
     let filter = validate_filter_column(
         heap_relid,
+        index_relid,
         shape.key_columns.get(1).copied(),
         &columns,
         &display,
@@ -232,29 +233,24 @@ pub(crate) fn bad_filter_type(
     )
 }
 
-/// Rejects a text/varchar filter column with a nondeterministic
-/// collation (see [`validate_filter_column`]). Takes a plain bool so
-/// a test can drive both outcomes: the test Postgres has no ICU.
-pub(crate) fn reject_nondeterministic_filter_collation(
-    is_deterministic: bool,
+fn nondeterministic_filter(
     column: &str,
     display: &str,
-) {
-    if !is_deterministic {
-        errors::unsupported(format!(
-            "pg_cubelet: filter column \"{column}\" of {display} \
-             uses a nondeterministic collation"
-        ))
-        .hint(
-            "a pg_cubelet filter column's stored value is a hash of \
-             its exact bytes, and nondeterministic collation \
-             equality (\"equal but not byte-identical\", e.g. ICU \
-             case/accent-insensitive) can never be honored by a \
-             byte hash; use a deterministic collation (the default, \
-             or any COLLATE without ICU's deterministic=false)",
-        )
-        .raise();
-    }
+) -> SqlError {
+    errors::unsupported(format!(
+        "pg_cubelet: filter column {} of {display} is indexed with a \
+         nondeterministic collation",
+        format_sql("%I", &[&column])
+    ))
+    .hint(format_sql(
+        "a filter matches a value's exact bytes, so a search would \
+         miss the rows that differ in bytes but compare equal. Give \
+         the column a deterministic collation in the index: DROP \
+         INDEX one that has another, CREATE INDEX ... USING cubelet \
+         (embedding <opclass>, %I COLLATE \"C\"), and filter in \
+         that one: WHERE %I = ... COLLATE \"C\"",
+        &[&column, &column],
+    ))
 }
 
 /// The optional filter key (index column 2) of the index being built,
@@ -264,6 +260,7 @@ pub(crate) fn reject_nondeterministic_filter_collation(
 /// `None` for an index without one.
 fn validate_filter_column(
     heap_relid: pg_sys::Oid,
+    index_relid: pg_sys::Oid,
     f_attnum: Option<i16>,
     columns: &[catalog::ColumnCatalog],
     display: &str,
@@ -298,15 +295,13 @@ fn validate_filter_column(
         // Text filter values are compared by byte hash; a
         // nondeterministic collation makes `=` true for
         // byte-different strings, so mode L and mode H would
-        // drop rows Postgres considers matches.
-        let is_deterministic = crate::pg::collation_is_deterministic(
-            crate::pg::column_collation(heap_relid, f_attnum),
-        );
-        reject_nondeterministic_filter_collation(
-            is_deterministic,
-            &fcol.name,
-            display,
-        );
+        // drop rows Postgres considers matches. The index's own
+        // collation: the planner takes the index only for a filter
+        // in that one, whatever the table column's is.
+        let collation = crate::pg::column_collation(index_relid, 2);
+        if !crate::pg::collation_is_deterministic(collation) {
+            nondeterministic_filter(&fcol.name, display).raise();
+        }
     }
 
     Some(FilterSpec {
