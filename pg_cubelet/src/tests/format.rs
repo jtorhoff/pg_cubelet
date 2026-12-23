@@ -477,6 +477,68 @@ fn am_format_vacuum_keeps_the_index_statistics() {
     );
 }
 
+/// A VACUUM short of memory for its dead rows sweeps the index more
+/// than once, over one set of stats: `tuples_removed` counts what
+/// every sweep dropped, `num_index_tuples` what the last one left.
+#[pg_test]
+fn am_format_vacuum_adds_up_the_rows_its_sweeps_removed() {
+    /// Dead: the row at line pointer `state` of each table page.
+    unsafe extern "C-unwind" fn at_offset(
+        tid: *mut pg_sys::ItemPointerData,
+        state: *mut std::ffi::c_void,
+    ) -> bool {
+        // SAFETY: the sweep's TID, and the offset passed below.
+        unsafe { (*tid).ip_posid == *state.cast::<u16>() }
+    }
+    const LOCK: pg_sys::LOCKMODE =
+        pg_sys::RowExclusiveLock as pg_sys::LOCKMODE;
+
+    let table = "am_fmt_vacsweeps";
+    let rows = am_format_native(table, false).len() as f64;
+    let pages = Spi::get_one::<i64>(
+        r#"
+            SELECT COUNT(*)
+            FROM am_fmt_vacsweeps
+            WHERE
+                ctid::TEXT LIKE '%,1)'
+        "#,
+    )
+    .expect("page count")
+    .expect("a page count") as f64;
+
+    // SAFETY: as `vacuum_pass`; the second sweep gets the stats of
+    // the first, as from VACUUM.
+    let swept = unsafe {
+        let index_rel = pg_sys::index_open(
+            am_format_oid("am_fmt_vacsweeps_idx"),
+            LOCK,
+        );
+        let heap_rel = pg_sys::table_open(am_format_oid(table), LOCK);
+        let mut info: pg_sys::IndexVacuumInfo = std::mem::zeroed();
+        info.index = index_rel;
+        info.heaprel = heap_rel;
+        info.message_level = pg_sys::DEBUG1 as i32;
+        let mut stats = std::ptr::null_mut();
+        let swept = [1u16, 2].map(|mut offset| {
+            stats = pg_sys::index_bulk_delete(
+                &mut info,
+                stats,
+                Some(at_offset),
+                (&raw mut offset).cast(),
+            );
+
+            ((*stats).tuples_removed, (*stats).num_index_tuples)
+        });
+        pg_sys::table_close(heap_rel, LOCK);
+        pg_sys::index_close(index_rel, LOCK);
+        swept
+    };
+    assert_eq!(
+        swept,
+        [(pages, rows - pages), (2.0 * pages, rows - 2.0 * pages)]
+    );
+}
+
 /// `index_format` takes a pg_cubelet index only, and reports a
 /// block 0 it does not know as NULL.
 #[pg_test]

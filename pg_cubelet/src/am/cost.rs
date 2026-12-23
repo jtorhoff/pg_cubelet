@@ -17,10 +17,11 @@ pub(super) struct PlannedPath<'a> {
     planner: std::marker::PhantomData<&'a pg_sys::PlannerInfo>,
     root: *mut pg_sys::PlannerInfo,
     path: *mut pg_sys::IndexPath,
-    /// The path has an order-by operator: without one it is a bare
-    /// `WHERE tenant = 5`, which this index cannot serve (rows with a
-    /// NULL vector are not in it).
-    has_order_by: bool,
+    /// The path has exactly one order-by operator. Without one it is
+    /// a bare `WHERE tenant = 5`, which this index cannot serve (rows
+    /// with a NULL vector are not in it); with two it is an `ORDER
+    /// BY` of two distances, and a scan takes one.
+    one_order_by: bool,
     index_oid: pg_sys::Oid,
     /// The path pushes a key on the filter column.
     pushed_key: bool,
@@ -49,7 +50,9 @@ impl<'a> PlannedPath<'a> {
                 planner: std::marker::PhantomData,
                 root,
                 path,
-                has_order_by: !(*path).indexorderbys.is_null(),
+                one_order_by: pg_sys::list_length(
+                    (*path).indexorderbys,
+                ) == 1,
                 index_oid: (*indexinfo).indexoid,
                 pushed_key,
                 planner_rows: (*rel).tuples,
@@ -123,10 +126,10 @@ fn indexed_component_bytes(index: pg_sys::Oid) -> u32 {
 /// detoasts go unpriced (`engine::cost`).
 ///
 /// Disabled for `cubelet.am_enabled = off`, a zero-block index and a
-/// path without an order-by operator; `ambeginscan` refuses such a
-/// scan if every other path is disabled too.
+/// path without exactly one order-by operator; `ambeginscan` refuses
+/// such a scan if every other path is disabled too.
 fn price(path: &PlannedPath<'_>) -> Priced {
-    if !gucs::AM_ENABLED.get() || !path.has_order_by {
+    if !gucs::AM_ENABLED.get() || !path.one_order_by {
         return Priced::Disabled;
     }
     let Some(open) = OpenIndex::open(
