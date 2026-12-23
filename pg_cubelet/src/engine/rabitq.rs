@@ -1,8 +1,9 @@
 //! RaBitQ codes, the unbiased distance estimator and its error bound.
 //!
-//! Papers: Gao & Long, RaBitQ, SIGMOD 2024; Gao, Vu, Xu, Long,
-//! extended RaBitQ, 2025. Clean-room from the papers: no code from
-//! any proprietary or third-party implementation.
+//! Papers: Gao & Long, RaBitQ, SIGMOD 2024; Gao, Gou, Xu, Yang,
+//! Long & Wong, extended RaBitQ, SIGMOD 2025 (arXiv:2409.09913).
+//! Clean-room from the papers: no code from any proprietary or
+//! third-party implementation.
 //!
 //! All in the rotated, padded frame (`D` from
 //! [`super::rotation::padded_dim`]: the dimension padded to a
