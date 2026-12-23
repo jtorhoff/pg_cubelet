@@ -413,6 +413,231 @@ fn the_insert_that_outgrows_a_flat_index_hands_over_its_rows() {
     );
 }
 
+/// The list pages that `body`'s inserts read, each with whether it
+/// was locked exclusively.
+fn insert_reads(
+    body: impl FnOnce()
+) -> Vec<(pg_sys::BlockNumber, bool)> {
+    use crate::engine::insert::TEST_READS;
+
+    TEST_READS.set(Some(Vec::new()));
+    body();
+
+    TEST_READS.take().expect("reads were noted")
+}
+
+/// `{table}_idx`, built on the empty table, then `rows` rows
+/// inserted; the blocks of its one list, in chain order.
+fn one_long_list(
+    table: &str,
+    vectors: &[Vec<f32>],
+    rows: usize,
+) -> Vec<pg_sys::BlockNumber> {
+    install_am_opclasses();
+    run_fmt(
+        r#"
+            CREATE TABLE %I (
+                id BIGINT PRIMARY KEY,
+                embedding VECTOR(8)
+            )
+        "#,
+        &[&table],
+    );
+    let index = format!("{table}_idx");
+    run_fmt(
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops)",
+        &[&index, &table],
+    );
+    insert_more_vectors(table, vectors, 0, rows);
+
+    let open = open_index_oid(am_format_oid(&index));
+    let meta = crate::engine::metapage::read(open.index());
+
+    crate::engine::vacuum::debug_list_pages(open.index(), &meta)
+        .into_iter()
+        .filter(|(list, ..)| *list == 0)
+        .map(|(_, block, ..)| block as pg_sys::BlockNumber)
+        .collect()
+}
+
+/// A load into one list reads a page a row, however long the list
+/// grows: an insert starts at the page the last one ended on, also
+/// when that one added it, not at the list's head.
+#[pg_test]
+fn a_load_does_not_walk_its_list_for_every_row() {
+    let vectors = deterministic_clustered_vectors(83, 3_000, 8, 4);
+    let mut blocks = Vec::new();
+    let reads = insert_reads(|| {
+        blocks = one_long_list("tail_load", &vectors, 3_000)
+    });
+    assert!(blocks.len() >= 20, "{} pages", blocks.len());
+    assert!(
+        reads.len() <= 3_000 + blocks.len(),
+        "{} reads of {} pages for 3,000 rows",
+        reads.len(),
+        blocks.len()
+    );
+    assert_eq!(listed_tids("tail_load_idx").len(), 3_000);
+}
+
+/// An insert that walks the list from its head, as a session's first
+/// does, locks no page but the last against readers.
+#[pg_test]
+fn an_insert_locks_only_the_tail_exclusively() {
+    let vectors = deterministic_clustered_vectors(89, 1_001, 8, 4);
+    let blocks = one_long_list("tail_locks", &vectors, 1_000);
+    let (tail, rest) = blocks.split_last().expect("a list");
+    assert!(rest.len() >= 5, "{blocks:?}");
+    {
+        let open = open_index_oid(am_format_oid("tail_locks_idx"));
+        open.index().invalidate_relcache();
+    }
+    crate::pg::command_counter_increment();
+
+    let reads = insert_reads(|| {
+        insert_more_vectors("tail_locks", &vectors, 1_000, 1_001)
+    });
+    let mut want: Vec<_> = rest.iter().map(|&b| (b, false)).collect();
+    // Seen to be the last, then locked to append.
+    want.extend([(*tail, false), (*tail, true)]);
+    assert_eq!(reads, want);
+}
+
+/// Another insert may add pages after a walk saw the tail and before
+/// it locked it: the walk goes on to the new one, and no row of
+/// either is lost.
+#[pg_test]
+fn an_insert_follows_a_tail_extended_before_it_is_locked() {
+    let table = "tail_race";
+    let vectors = deterministic_clustered_vectors(101, 801, 8, 4);
+    let blocks = one_long_list(table, &vectors, 400);
+    let seen = *blocks.last().expect("a list");
+    {
+        let open = open_index_oid(am_format_oid("tail_race_idx"));
+        open.index().invalidate_relcache();
+    }
+    crate::pg::command_counter_increment();
+
+    let others = vectors.clone();
+    crate::engine::insert::TEST_BEFORE_TAIL_LOCK.set(Some(Box::new(
+        move || insert_more_vectors("tail_race", &others, 401, 801),
+    )));
+    let reads = insert_reads(|| {
+        insert_more_vectors(table, &vectors, 400, 401)
+    });
+
+    let relocked = reads
+        .iter()
+        .rposition(|&read| read == (seen, true))
+        .expect("the page seen to be the tail, locked");
+    assert!(
+        reads.len() > relocked + 2,
+        "it was the tail no more: {:?}",
+        &reads[relocked..]
+    );
+    assert_eq!(listed_tids("tail_race_idx"), heap_tids(table));
+}
+
+/// The rows of `table`, as [`listed_tids`] gives an index's.
+fn heap_tids(table: &str) -> Vec<String> {
+    Spi::get_one::<Vec<String>>(&format_sql(
+        r#"
+            SELECT ARRAY_AGG(ctid::TEXT ORDER BY ctid::TEXT)
+            FROM %I
+        "#,
+        &[&table],
+    ))
+    .expect("heap tids")
+    .unwrap()
+}
+
+/// Where a list ended is a hint: an insert that finds more pages
+/// after it walks on, and one that finds a page of another list, or
+/// none of a list, starts over at the head.
+#[pg_test]
+fn an_insert_checks_where_it_last_saw_the_tail() {
+    install_am_opclasses();
+    let table = "tail_hints";
+    run_fmt(
+        r#"
+            CREATE TABLE %I (
+                id BIGINT PRIMARY KEY,
+                embedding VECTOR(8)
+            )
+        "#,
+        &[&table],
+    );
+    let vectors = deterministic_clustered_vectors(97, 2_010, 8, 4);
+    bulk_insert_vectors(table, &vectors[..2_000]);
+    let index = format!("{table}_idx");
+    run_fmt(
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops) WITH (n_lists = 2, seed = 5)",
+        &[&index, &table],
+    );
+    let oid = am_format_oid(&index);
+    let with_directory = |f: &dyn Fn(
+        &crate::engine::cache::Directory,
+        &crate::engine::metapage::MetaPage,
+    )| {
+        let open = open_index_oid(oid);
+        let meta = crate::engine::metapage::read(open.index());
+        f(
+            &crate::engine::scan::cached_directory(
+                open.index(),
+                &meta,
+            ),
+            &meta,
+        );
+    };
+    let mut rows = 2_000;
+    let mut insert = || {
+        insert_more_vectors(table, &vectors, rows, rows + 1);
+        rows += 1;
+    };
+    // Each list's head (behind its tail), the other's head, and a
+    // directory page.
+    for place in 0..3 {
+        with_directory(&|directory, meta| {
+            assert_eq!(directory.n_entries(), 2);
+            for entry in 0..2 {
+                let block = match place {
+                    0 => directory.list_head(entry),
+                    1 => directory.list_head(1 - entry),
+                    _ => meta.centroid_dir_start,
+                };
+                directory.set_tail_hint(entry, block);
+            }
+        });
+        insert();
+        // The list it went to is known to its end again.
+        with_directory(&|directory, meta| {
+            let open = open_index_oid(oid);
+            let pages = crate::engine::vacuum::debug_list_pages(
+                open.index(),
+                meta,
+            );
+            let known = (0..2)
+                .filter(|&entry| {
+                    let tail = pages
+                        .iter()
+                        .rfind(|(list, ..)| *list == entry as i32)
+                        .map(|(_, block, ..)| *block as u32);
+
+                    directory.tail_hint(entry) == tail
+                })
+                .count();
+            assert_eq!(known, 1, "case {place}");
+        });
+    }
+    assert_eq!(
+        listed_tids(&index),
+        heap_tids(table),
+        "every row once"
+    );
+}
+
 /// An index built flat counts as one once VACUUM has split its list:
 /// the insert that takes it to twice its threshold still warns and
 /// hands over its rows, as splits do not stand in for a rebuild.

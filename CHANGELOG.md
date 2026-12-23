@@ -5,6 +5,12 @@
 pg_cubelet's first release. Entries are relative to pg_pinecone 0.13.0; the ones below this section are
 pg_pinecone's history.
 
+- **Loading rows into an index no longer slows down as a list grows.** Each inserted row walked its list from the
+  first page to the last, so a load into one long list, as into an index made on an empty table, took time with
+  the square of its rows. A session now goes on from the page its last insert into the list ended on. Six loads
+  of 20,000 rows each, 64-d, into such an index took 3.6 s for the first and 8.9 s for the sixth; now each takes
+  3.1 to 3.2 s (M1, a debug build of Postgres). An insert also no longer locks each page on its way against
+  searches, at most the list's last page and the one it starts from.
 - **A build no longer leaves the table a wrong row count.** `CREATE INDEX` and `REINDEX` told Postgres that the
   table had as many rows as the index, which leaves out rows without a vector: with 95% of 200,000 vectors NULL,
   the planner took the table for 10,000 rows until the next `ANALYZE`, in every query on it. They now report the
