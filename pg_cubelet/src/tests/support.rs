@@ -1,5 +1,13 @@
 // Fixtures and helpers the `#[pg_test]` files share.
 
+/// The first page of the directory's first group.
+fn first_group_block(
+    index: crate::engine::buffer::Index,
+    meta: &crate::engine::metapage::MetaPage,
+) -> pg_sys::BlockNumber {
+    crate::engine::chain::Walker::new(index).dir_blocks(meta)[0].block
+}
+
 /// Opens a `cubelet` index for a test, by OID.
 fn open_index_oid(
     oid: pg_sys::Oid
@@ -1631,6 +1639,8 @@ struct RqRecord {
 struct RqPages {
     dim: usize,
     seed: u64,
+    /// Each group's center and how many lists it has.
+    centers: Vec<(Vec<f32>, usize)>,
     centroids: Vec<Vec<f32>>,
     lists: Vec<Vec<RqRecord>>,
 }
@@ -1695,14 +1705,15 @@ fn rq_block_geometry(
 /// u32, n u32)`, padding to byte 40, then `codes` (blocks of `lanes`
 /// records, byte-interleaved), rnorm f32, dot f32, rc f32, pb u16,
 /// tids (block u32 + offset u16), [fvals i64, fnulls u8], each with
-/// room for a full page, `n` live. Directory: `(next, n)` then per
-/// entry `dim` f32, `list_head u32`, `chain_id u32`.
+/// room for a full page, `n` live. Directory: `(next, n, chain_id)`
+/// then per entry `dim` f32, `list_head u32`, `chain_id u32`, in two
+/// levels: the center pages' entries name the groups' chains.
 fn rq_decode(
     index: &str,
     filtered: bool,
 ) -> RqPages {
     rq_assert_format_3(index);
-    let (dim, seed, directory, flat) = {
+    let (dim, seed, center_pages, flat) = {
         let rel_open = open_index_oid(am_format_oid(index));
         let rel = rel_open.index();
         let meta = crate::engine::metapage::read(rel);
@@ -1710,7 +1721,7 @@ fn rq_decode(
         (
             meta.dim as usize,
             meta.seed,
-            meta.centroid_dir_start,
+            (meta.centers_start, meta.centers_chain),
             meta.is_flat(),
         )
     };
@@ -1731,22 +1742,40 @@ fn rq_decode(
             && (24 + RQ_CODES_AT).is_multiple_of(64)
     );
 
-    let (mut centroids, mut heads) = (Vec::new(), Vec::new());
-    let mut block = directory;
-    while block != invalid {
-        let page = rq_page(index, block);
-        let body = &page[24..];
-        let (next, n) = (u32_at(body, 0), u32_at(body, 4) as usize);
-        for entry in 0..n {
-            let at = 8 + entry * (dim * 4 + 8);
-            centroids.push(
-                (0..dim)
+    // The entries of one chain: centroid, first block, chain id.
+    let entries = |(head, chain): (u32, u32)| {
+        let mut out: Vec<(Vec<f32>, u32, u32)> = Vec::new();
+        let mut block = head;
+        while block != invalid {
+            let page = rq_page(index, block);
+            let body = &page[24..];
+            assert_eq!(u32_at(body, 8), chain, "block {block}");
+            out.extend((0..u32_at(body, 4) as usize).map(|entry| {
+                let at = 12 + entry * (dim * 4 + 8);
+                let centroid = (0..dim)
                     .map(|i| f32_at(body, at + 4 * i))
-                    .collect::<Vec<f32>>(),
-            );
-            heads.push(u32_at(body, at + 4 * dim));
+                    .collect();
+
+                (
+                    centroid,
+                    u32_at(body, at + 4 * dim),
+                    u32_at(body, at + 4 * dim + 4),
+                )
+            }));
+            block = u32_at(body, 0);
         }
-        block = next;
+
+        out
+    };
+    let mut centers = Vec::new();
+    let (mut centroids, mut heads) = (Vec::new(), Vec::new());
+    for (center, head, chain) in entries(center_pages) {
+        let lists = entries((head, chain));
+        centers.push((center, lists.len()));
+        for (centroid, head, _) in lists {
+            centroids.push(centroid);
+            heads.push(head);
+        }
     }
 
     let lists = heads
@@ -1848,6 +1877,7 @@ fn rq_decode(
 
     RqPages {
         dim,
+        centers,
         seed,
         centroids,
         lists,

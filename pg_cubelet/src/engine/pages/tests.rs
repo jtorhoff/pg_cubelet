@@ -15,20 +15,20 @@ fn dir_page_count_matches_naive_division() {
     assert_eq!(dir_page_count(10 * per_page, 8), 10);
 }
 
-/// Pages of `usable` bytes: an 8-byte header, then entries of `dim`
-/// f32s, a list head and a list count. At 8 dimensions an entry is
-/// 40 bytes, so 128 bytes hold 3 and 127 hold 2.
+/// Pages of `usable` bytes: a 12-byte header, then entries of `dim`
+/// f32s, a list head and a chain id. At 8 dimensions an entry is
+/// 40 bytes, so 132 bytes hold 3 and 131 hold 2.
 #[test]
 fn dir_page_count_within_counts_whole_entries_after_the_header() {
     for (n_lists, usable, pages) in [
-        (0, 128, 1),
-        (1, 128, 1),
-        (3, 128, 1),
-        (4, 128, 2),
-        (6, 128, 2),
-        (3, 127, 2),
-        (1, 48, 1),
-        (2, 48, 2),
+        (0, 132, 1),
+        (1, 132, 1),
+        (3, 132, 1),
+        (4, 132, 2),
+        (6, 132, 2),
+        (3, 131, 2),
+        (1, 52, 1),
+        (2, 52, 2),
     ] {
         assert_eq!(
             dir_page_count_within(n_lists, 8, usable),
@@ -973,7 +973,7 @@ fn dir_page_parse_survives_random_and_mutated_pages() {
     let mut rng = Rng::new(0xD1F);
     let (mut parsed_ok, mut refused) = (0usize, 0usize);
     for round in 0..10_000 {
-        let dim = [1usize, 8, 128, 768, 2038][rng.below(5)];
+        let dim = [1usize, 8, 128, 768, 2037][rng.below(5)];
         let entry = dir_entry_size(dim);
         let capacity = (USABLE - DIR_HEADER_SIZE) / entry;
         let mut page = Box::new(Page([0; 8192]));

@@ -76,8 +76,9 @@ has to follow the restart immediately. Within a cycle:
   pages bumps `LAYOUT_VERSION` instead, the second byte of the same word (pg_cubelet 0.1.0 writes layout 4), and no
   format number is spent: no release wrote the older layout, so a build refuses it like any format it does not
   read. Once a format ships, a layout change takes a new format, with its own `metapage::Format` variant.
-  The metapage struct itself carries a layout tag (`META_TAG`, 6): a change to the metapage's own fields that
-  a reader could misread takes a new tag, which keeps reading the released ones.
+  The metapage struct itself carries a layout tag (`META_TAG`, 7): a change to the metapage's own fields that
+  a reader could misread takes a new tag, which keeps reading the released ones. While the format is unreleased,
+  so does a change to the centroid directory's pages.
 - A changed operator class or access method is hand-written (`SELECT cubelet._install_opclasses();` is
   idempotent and adds missing opclasses, with the new library: the update runs after the restart). Existing
   indexes keep the opclasses they were built with. A member added to an existing operator class cannot pass

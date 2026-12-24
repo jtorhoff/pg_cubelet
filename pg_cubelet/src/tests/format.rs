@@ -569,8 +569,8 @@ fn am_format_index_format_rejects_other_relations_and_unknown_pages()
     assert_eq!(am_format_of("am_fmt_misc_idx"), (None, false));
 }
 
-/// A layout tag other than 4 (pg_pinecone's 2 and 3, an older one
-/// no release wrote) is unknown: refused like a corrupt block 0.
+/// A layout tag other than 7 (pg_pinecone's 2 and 3, older ones no
+/// release wrote) is unknown: refused like a corrupt block 0.
 #[pg_test]
 fn am_format_pg_pinecone_layout_tags_are_unknown() {
     let table = "am_fmt_pinecone";
@@ -587,7 +587,7 @@ fn am_format_pg_pinecone_layout_tags_are_unknown() {
     );
     let literal = vector_literal(&vectors[7]);
 
-    for tag in [1, 2, 3, 4, 5] {
+    for tag in [1, 2, 3, 4, 5, 6] {
         am_format_write(&index, 0, tag);
         assert_eq!(am_format_of(&index), (None, false), "tag {tag}");
         Spi::run("SET enable_seqscan = OFF")
@@ -646,7 +646,7 @@ fn scan_cached_directory_rejects_oversized_n_entries() {
         assert!(!meta.is_flat(), "fixture sanity: clustered build");
         crate::engine::scan::test_corrupt_directory_n_entries(
             index,
-            meta.centroid_dir_start,
+            first_group_block(index, &meta),
             u32::MAX / 2,
         );
         drop(index_open);
@@ -992,7 +992,7 @@ fn the_directory_walks_refuse_more_entries_than_n_lists() {
         // the page itself parses and the bound across pages fires.
         crate::engine::scan::test_corrupt_directory_n_entries(
             index,
-            meta.centroid_dir_start,
+            first_group_block(index, &meta),
             3,
         );
     }
@@ -1032,7 +1032,7 @@ fn the_directory_walks_refuse_fewer_entries_than_n_lists() {
         let meta = crate::engine::metapage::read(index);
         crate::engine::scan::test_corrupt_directory_n_entries(
             index,
-            meta.centroid_dir_start,
+            first_group_block(index, &meta),
             1,
         );
     }

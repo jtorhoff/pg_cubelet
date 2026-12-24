@@ -605,7 +605,7 @@ fn an_insert_checks_where_it_last_saw_the_tail() {
                 let block = match place {
                     0 => directory.list_head(entry),
                     1 => directory.list_head(1 - entry),
-                    _ => meta.centroid_dir_start,
+                    _ => meta.centers_start,
                 };
                 directory.set_tail_hint(entry, block);
             }
@@ -744,10 +744,10 @@ fn am_insert_chain_extension_stays_exact() {
         .expect("size query")
         .expect("not null")
     };
-    // metapage + 1 directory page + 1 list page.
+    // metapage + 1 center page + 1 directory page + 1 list page.
     assert_eq!(
         blocks(&format!("{table}_idx")),
-        3,
+        4,
         "pre-insert block count"
     );
 
@@ -762,7 +762,7 @@ fn am_insert_chain_extension_stays_exact() {
     .expect("bulk insert through aminsert");
     assert_eq!(
         blocks(&format!("{table}_idx")),
-        8,
+        9,
         "800 records at 150/page must have extended the chain by \
          exactly five pages"
     );

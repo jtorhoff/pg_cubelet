@@ -2996,19 +2996,19 @@ fn a_failed_builds_hint_names_what_to_run_again() {
     );
     let again = "run the failed statement again";
     // The first list's head: past the metapage, any stats page and
-    // the directory's one. Eight lists: calibration reads only the
+    // the directory's two. Eight lists: calibration reads only the
     // lists its queries probe, and its one level of eight probes
     // them all. The seed keeps the runs alike.
     for (block, sql, index) in [
         (
-            2,
+            3,
             "CREATE INDEX torn_rows_idx ON torn_rows USING cubelet \
              (embedding vector_l2_ops) WITH (small_n_threshold = \
              100, n_lists = 8, seed = 6)",
             Some("torn_rows_idx"),
         ),
         (
-            2,
+            3,
             r#"
                 TRUNCATE torn_new;
 
@@ -3025,19 +3025,19 @@ fn a_failed_builds_hint_names_what_to_run_again() {
             Some("torn_new_idx"),
         ),
         (
-            3,
+            4,
             "ALTER TABLE torn_text ALTER COLUMN tag TYPE TEXT \
              COLLATE \"C\"",
             Some("torn_text_idx"),
         ),
         (
-            3,
+            4,
             "ALTER TABLE torn_text ALTER COLUMN tag TYPE TEXT \
              COLLATE \"C\" USING tag || 'x'",
             Some("torn_text_idx"),
         ),
         (
-            2,
+            3,
             "CREATE INDEX torn_part_idx ON torn_part USING cubelet \
              (embedding vector_l2_ops) WITH (small_n_threshold = \
              100, n_lists = 8, seed = 6)",
@@ -3078,7 +3078,7 @@ fn a_failed_builds_hint_names_what_to_run_again() {
         ),
         ("CLUSTER torn_text USING torn_text_id", &rewritten),
     ] {
-        tear_list_page(3, 0);
+        tear_list_page(4, 0);
         let error = sql_error(sql);
         crate::engine::build::TEST_PAGE_ENTRIES.set(None);
         assert_sql_error(&error, "XX002", &["0 rows, not"]);

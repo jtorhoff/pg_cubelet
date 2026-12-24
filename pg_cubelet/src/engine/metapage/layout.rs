@@ -2,10 +2,10 @@
 //! fields mean is in the parent module.
 
 /// The payload's layout tag, its first word.
-pub(super) const META_TAG: u32 = 6;
+pub(super) const META_TAG: u32 = 7;
 /// Offset of the `format_version` word in the metapage payload: the
-/// last of its 112 bytes.
-pub(crate) const FORMAT_OFFSET: usize = 108;
+/// last of its 120 bytes.
+pub(crate) const FORMAT_OFFSET: usize = 116;
 
 /// The on-disk payload, `repr(C)` for a stable byte layout. An
 /// unfiltered index stores [`FilterKind::None`](
@@ -37,8 +37,9 @@ pub(super) struct MetaPageRaw {
     pub(super) calib_nprobe: u32,
     pub(super) total_vectors: u32,
     pub(super) seed: u64,
-    /// First block of the centroid directory page chain.
-    pub(super) centroid_dir_start: u32,
+    /// First block of the centroid directory's center pages
+    /// (`crate::engine::pages`).
+    pub(super) centers_start: u32,
     /// The filter column's HEAP attribute number (index key column
     /// 2), 0 without one.
     pub(super) filter_heap_attnum: i32,
@@ -69,8 +70,8 @@ pub(super) struct MetaPageRaw {
     /// split, `engine::split`) and by a new calibration
     /// (`engine::recalibrate`): caches of an older one reload.
     pub(super) generation: u32,
-    /// The chain id the next new list chain gets; a build numbers
-    /// its lists `1..=n_lists`.
+    /// The chain id the next new chain gets; a build numbers its
+    /// lists `1..=n_lists`, then its groups, then the center pages.
     pub(super) next_chain_id: u32,
     /// The lists the build trained, the base of the calibrated probe
     /// count and of the splits; 0 if it had too few rows to cluster
@@ -83,6 +84,11 @@ pub(super) struct MetaPageRaw {
     pub(super) recycle_xid: u64,
     /// Bit 0: a split began and has not finished.
     pub(super) split_state: u32,
+    /// The chain id of the center pages.
+    pub(super) centers_chain: u32,
+    /// The groups the directory's lists are in: the entries of the
+    /// center pages.
+    pub(super) n_groups: u32,
     /// The index format (parent module docs). Last, so the struct
     /// has no tail padding.
     pub(super) format_version: u32,
@@ -170,7 +176,7 @@ payload_codec!(MetaPageRaw {
     calib_nprobe,
     total_vectors,
     seed,
-    centroid_dir_start,
+    centers_start,
     filter_heap_attnum,
     stats_start,
     inserted_since_build,
@@ -184,6 +190,8 @@ payload_codec!(MetaPageRaw {
     built_lists,
     recycle_xid,
     split_state,
+    centers_chain,
+    n_groups,
     format_version,
 });
 
@@ -222,7 +230,7 @@ mod tests {
             calib_nprobe: 11,
             total_vectors: 12,
             seed: 0x0102_0304_0506_0708,
-            centroid_dir_start: 13,
+            centers_start: 13,
             filter_heap_attnum: 14,
             stats_start: 15,
             inserted_since_build: 16,
@@ -236,7 +244,9 @@ mod tests {
             built_lists: 24,
             recycle_xid: 0x1112_1314_1516_1718,
             split_state: 25,
-            format_version: 26,
+            centers_chain: 26,
+            n_groups: 27,
+            format_version: 28,
         };
         let bytes = raw.encode();
         let word = |at: usize| word_at(&bytes, at);
@@ -259,7 +269,8 @@ mod tests {
             u64::from_ne_bytes(bytes[96..104].try_into().unwrap()),
             0x1112_1314_1516_1718
         );
-        assert_eq!([word(104), word(108)], [25, 26]);
+        let last = [104, 108, 112, 116].map(word);
+        assert_eq!(last, [25, 26, 27, 28]);
         assert_eq!(MetaPageRaw::decode(&bytes), raw);
     }
 }

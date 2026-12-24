@@ -1,6 +1,8 @@
 //! The `write` phase: the metapage, the stats page, the directory
 //! and each list's pages, in block order.
 
+use std::ops::Range;
+
 use pgrx::prelude::*;
 
 use crate::engine::{
@@ -9,13 +11,18 @@ use crate::engine::{
         self, Fallback, Format, INVALID_BLOCK, MetaPage,
         QueriesSource,
     },
+    metric::{Metric, in_index_space},
     pages::{self, ListBody},
     sorter::Records,
     stats::FilterStats,
 };
 
+#[cfg(feature = "pg_test")]
+use crate::engine::chain::{Walker, place_of};
+
 use super::{
     BuildCtx, Encoded, Trained, Written,
+    hooks::directory_groups,
     phases::{Phase, Phases},
 };
 
@@ -87,14 +94,13 @@ pub(super) fn write_index(
     // The stats page sits at block 1, shifting the directory and
     // every list head by `stats_pages`.
     let stats_pages = has_filter as usize;
-    let dir_start = 1 + stats_pages as u32;
-    let d_pages = pages::dir_page_count(n_lists, dim_n);
-    let (heads, lengths) = layout_lists(
-        &counts,
-        code_bytes,
-        has_filter,
-        dir_start + d_pages as u32,
+    let directory = DirLayout::new(
+        &directory_groups(n_lists),
+        dim_n,
+        1 + stats_pages as u32,
     );
+    let (heads, lengths) =
+        layout_lists(&counts, code_bytes, has_filter, directory.end);
     let (rotation_rounds, bq_bits, code_bits) =
         metapage::native_codec(ctx.dim);
     let opts = ctx.opts;
@@ -120,7 +126,9 @@ pub(super) fn write_index(
         target_recall: opts.target_recall as f32,
         total_vectors: total as u32,
         seed: ctx.seed,
-        centroid_dir_start: dir_start,
+        centers_start: directory.start,
+        centers_chain: directory.centers_chain(),
+        n_groups: directory.groups.len() as u32,
         filter_kind,
         filter_heap_attnum,
         stats_start: if has_filter {
@@ -145,14 +153,9 @@ pub(super) fn write_index(
         );
         write_page(idx, &stats.page_body());
     }
-    write_dir_pages(
-        idx,
-        dim_n,
-        &km.centroids,
-        &heads,
-        d_pages,
-        dir_start,
-    );
+    directory.write(ctx.metric, &km.centroids, &heads, |body| {
+        write_page(idx, body)
+    });
     write_lists(
         idx,
         &mut records,
@@ -185,13 +188,10 @@ pub(crate) fn empty_index(built: &MetaPage) -> Vec<Vec<u8>> {
     let (code_bytes, has_filter) =
         (built.code_bytes(), built.has_filter());
     let dim = built.dim as usize;
-    let dir_start = 1 + u32::from(has_filter);
-    let (heads, _) = layout_lists(
-        &[0],
-        code_bytes,
-        has_filter,
-        dir_start + pages::dir_page_count(1, dim) as u32,
-    );
+    let directory =
+        DirLayout::new(&[1], dim, 1 + u32::from(has_filter));
+    let (heads, _) =
+        layout_lists(&[0], code_bytes, has_filter, directory.end);
     let meta = MetaPage {
         format: Format::CURRENT,
         n_lists: 1,
@@ -203,7 +203,9 @@ pub(crate) fn empty_index(built: &MetaPage) -> Vec<Vec<u8>> {
         calib_queries: QueriesSource::Rows,
         calib_fallback: Fallback::None,
         total_vectors: 0,
-        centroid_dir_start: dir_start,
+        centers_start: directory.start,
+        centers_chain: directory.centers_chain(),
+        n_groups: 1,
         inserted_since_build: 0,
         generation: 0,
         built_lists: 0,
@@ -217,9 +219,9 @@ pub(crate) fn empty_index(built: &MetaPage) -> Vec<Vec<u8>> {
         let none = FilterStats::from_sorted(std::iter::empty(), 0);
         out.push(none.page_body());
     }
-    let entry =
-        pages::dir_entry(&vec![0.0; dim], heads[0], chain_id(0));
-    out.push(pages::dir_page_body(INVALID_BLOCK, &[entry]));
+    directory.write(meta.metric, &[vec![0.0; dim]], &heads, |body| {
+        out.push(body.to_vec())
+    });
     out.push(
         ListBody::with_capacity(&geometry, 0)
             .finish(INVALID_BLOCK, chain_id(0)),
@@ -229,8 +231,8 @@ pub(crate) fn empty_index(built: &MetaPage) -> Vec<Vec<u8>> {
 }
 
 /// The chain id a build gives list `list` (`pages` module docs):
-/// `1..=n_lists`, so `n_lists` lists leave `n_lists + 1` for the
-/// first split.
+/// `1..=n_lists`. The directory's own chains take the next ones
+/// ([`DirLayout`]).
 fn chain_id(list: usize) -> u32 {
     list as u32 + 1
 }
@@ -300,40 +302,140 @@ fn write_lists(
     }
 }
 
-/// Writes the `d_pages`-page centroid directory (blocks
-/// `dir_start..dir_start + d_pages`).
-fn write_dir_pages(
-    index: Index,
+/// Where a build puts the centroid directory (`pages` module docs):
+/// the center pages from block `start`, then each group's, in order.
+struct DirLayout {
     dim: usize,
-    centroids: &[Vec<f32>],
-    list_heads: &[u32],
-    d_pages: usize,
-    dir_start: u32,
-) {
-    let capacity = pages::dir_entries_per_page(dim);
-    let n_lists = centroids.len();
+    n_lists: usize,
+    start: u32,
+    /// Each group's lists and its chain's first block.
+    groups: Vec<(Range<usize>, u32)>,
+    /// The block after the directory's last.
+    end: u32,
+}
 
-    for page_idx in 0..d_pages {
-        let start = page_idx * capacity;
-        let end = (start + capacity).min(n_lists);
-        let next = if page_idx + 1 < d_pages {
-            dir_start + page_idx as u32 + 1
-        } else {
-            INVALID_BLOCK
-        };
+impl DirLayout {
+    /// For groups of `sizes` lists each, none empty.
+    fn new(
+        sizes: &[usize],
+        dim: usize,
+        start: u32,
+    ) -> DirLayout {
+        let mut end =
+            start + pages::dir_page_count(sizes.len(), dim) as u32;
+        let mut n_lists = 0;
+        let mut groups = Vec::with_capacity(sizes.len());
+        for &size in sizes {
+            groups.push((n_lists..n_lists + size, end));
+            n_lists += size;
+            end += pages::dir_page_count(size, dim) as u32;
+        }
 
-        let entries: Vec<Vec<u8>> = (start..end)
-            .map(|i| {
-                pages::dir_entry(
-                    &centroids[i],
-                    list_heads[i],
-                    chain_id(i),
-                )
-            })
-            .collect();
-
-        write_page(index, &pages::dir_page_body(next, &entries));
+        DirLayout {
+            dim,
+            n_lists,
+            start,
+            groups,
+            end,
+        }
     }
+
+    /// The chain id of group `group`: the groups' follow the lists'
+    /// ([`chain_id`]).
+    fn group_chain(
+        &self,
+        group: usize,
+    ) -> u32 {
+        chain_id(self.n_lists + group)
+    }
+
+    /// The chain id of the center pages, the last a build gives.
+    fn centers_chain(&self) -> u32 {
+        self.group_chain(self.groups.len())
+    }
+
+    /// Hands each page's body to `write`, in block order.
+    fn write(
+        &self,
+        metric: Metric,
+        centroids: &[Vec<f32>],
+        list_heads: &[u32],
+        mut write: impl FnMut(&[u8]),
+    ) {
+        self.write_chain(
+            self.start,
+            self.centers_chain(),
+            0..self.groups.len(),
+            |g| {
+                let (lists, head) = &self.groups[g];
+                let center =
+                    center(metric, &centroids[lists.clone()]);
+
+                pages::dir_entry(&center, *head, self.group_chain(g))
+            },
+            &mut write,
+        );
+        for (g, (lists, head)) in self.groups.iter().enumerate() {
+            self.write_chain(
+                *head,
+                self.group_chain(g),
+                lists.clone(),
+                |i| {
+                    pages::dir_entry(
+                        &centroids[i],
+                        list_heads[i],
+                        chain_id(i),
+                    )
+                },
+                &mut write,
+            );
+        }
+    }
+
+    /// The pages of chain `id`, on the blocks from `start`, with
+    /// `entry`'s bytes for each of `entries`.
+    fn write_chain(
+        &self,
+        start: u32,
+        id: u32,
+        entries: Range<usize>,
+        entry: impl Fn(usize) -> Vec<u8>,
+        write: &mut impl FnMut(&[u8]),
+    ) {
+        let capacity = pages::dir_entries_per_page(self.dim);
+        let n_pages = pages::dir_page_count(entries.len(), self.dim);
+        let mut entries = entries.map(entry);
+
+        for page in 1..=n_pages {
+            let next = if page < n_pages {
+                start + page as u32
+            } else {
+                INVALID_BLOCK
+            };
+            let on_page: Vec<Vec<u8>> =
+                entries.by_ref().take(capacity).collect();
+            write(&pages::dir_page_body(next, id, &on_page));
+        }
+    }
+}
+
+/// The center of a group: the mean of its lists' centroids, unit for
+/// cosine as they are.
+fn center(
+    metric: Metric,
+    centroids: &[Vec<f32>],
+) -> Vec<f32> {
+    let n = centroids.len() as f64;
+    let mean = (0..centroids[0].len())
+        .map(|j| {
+            let sum: f64 =
+                centroids.iter().map(|c| f64::from(c[j])).sum();
+
+            (sum / n) as f32
+        })
+        .collect();
+
+    in_index_space(metric, mean)
 }
 
 /// Appends a page holding `body` as one full-image record.
@@ -375,12 +477,11 @@ pub(crate) fn test_overwrite_directory_entry(
         "centroid dim mismatch"
     );
     let dim = meta.dim as usize;
-    let capacity = pages::dir_entries_per_page(dim);
-    let block =
-        meta.centroid_dir_start + (entry_idx / capacity) as u32;
-    let offset = pages::DIR_HEADER_SIZE
-        + (entry_idx % capacity) * pages::dir_entry_size(dim);
-    let mut page = index.read(block, buffer::Lock::Exclusive);
+    let blocks = Walker::new(index).dir_blocks(meta);
+    let (dir, slot) = place_of(&blocks, entry_idx).expect("an entry");
+    let offset =
+        pages::DIR_HEADER_SIZE + slot * pages::dir_entry_size(dim);
+    let mut page = index.read(dir.block, buffer::Lock::Exclusive);
     buffer::write(index, [(&mut page, Image::Delta)], |[image]| {
         let contents = image.contents_mut();
         for (i, &f) in centroid.iter().enumerate() {

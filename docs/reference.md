@@ -360,8 +360,8 @@ pg_cubelet UPDATE` rewrites no index. pg_cubelet has written no other format.
   answers (`readable = false`), and `REINDEX` repairs it. The layout is the second byte of the format word,
   so the layout changes of a format that has not shipped need no new format number; once a format ships, a
   layout change takes a new format, which keeps the old one readable.
-- **A block 0 of no known layout tag** (pg_cubelet writes tag 6; pg_pinecone's 2 and 3, a development
-  build's 4 and 5, or a corrupt page) fails every entry point above with SQLSTATE 55000,
+- **A block 0 of no known layout tag** (pg_cubelet writes tag 7; pg_pinecone's 2 and 3, a development
+  build's 4 to 6, or a corrupt page) fails every entry point above with SQLSTATE 55000,
   `pg_cubelet: index metapage has unknown version N`; `index_format` answers `(NULL, false)` and `REINDEX`
   repairs it.
 
@@ -451,7 +451,7 @@ Every error carries a SQLSTATE and, where there is a next step, a HINT line with
   a new oid; its maintenance schedule moves with it, unless the table has another pg_cubelet index of
   the same definition ([runbook](runbook.md#index-maintenance)).
 - **A native-engine index caps vector dimension at whatever fits one centroid directory entry per
-  page** (page-format-derived, similar order of magnitude to pgvector's own `ivfflat` cap) —
+  page** (2,037; page-format-derived, similar order of magnitude to pgvector's own `ivfflat` cap) —
   enforced with a clear error at `CREATE INDEX`/`REINDEX` time, regardless of table size.
 - **A composite index takes at most one filter column** (`smallint`, `integer`, `bigint`, `text`
   or `varchar`, or a domain over one of them):

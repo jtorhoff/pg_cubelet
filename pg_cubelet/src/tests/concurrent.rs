@@ -680,7 +680,7 @@ fn a_failed_concurrent_builds_hint_rebuilds_the_index() {
         // The first list's head. Eight lists: calibration reads
         // only the lists its queries probe, and its one level of
         // eight probes them all. The seed keeps the runs alike.
-        tear(2);
+        tear(3);
         let hint = refused(&format_sql(
             "CREATE INDEX CONCURRENTLY %I ON cic_torn USING cubelet \
              (embedding vector_l2_ops) WITH (small_n_threshold = \
@@ -690,7 +690,7 @@ fn a_failed_concurrent_builds_hint_rebuilds_the_index() {
         assert_eq!(hint, rebuild);
         assert_eq!(indexes(), (0, 1), "the index, invalid");
         // A plain REINDEX of it is rebuilt the same way.
-        tear(2);
+        tear(3);
         let plain =
             refused(&format_sql("REINDEX INDEX %I", &[&index]));
         assert_eq!(
@@ -702,7 +702,7 @@ fn a_failed_concurrent_builds_hint_rebuilds_the_index() {
         tear(0);
         dblink_exec("torn", &hint);
         assert_eq!(indexes(), (1, 0), "the index, rebuilt");
-        tear(2);
+        tear(3);
         let hint = refused(&format_sql(
             "REINDEX INDEX CONCURRENTLY %I",
             &[&index],
@@ -721,7 +721,7 @@ fn a_failed_concurrent_builds_hint_rebuilds_the_index() {
         assert_eq!(indexes(), (1, 0), "the index, rebuilt");
         dblink_exec("torn", &format_sql("DROP INDEX %I", &[&index]));
         // A copy whose index is gone is rebuilt itself.
-        tear(2);
+        tear(3);
         let hint = refused(&format_sql(
             "CREATE INDEX CONCURRENTLY %I ON cic_torn USING cubelet \
              (embedding vector_l2_ops) WITH (small_n_threshold = \
@@ -836,7 +836,7 @@ fn a_repack_copys_hints_name_the_index() {
         let copy = format!("{index}_repacknew");
         // A corrupt page: the index copied is intact, the REPACK
         // is to run again.
-        tear_list_page(2, 0);
+        tear_list_page(3, 0);
         let error = sql_error(&copy_index(&copy, &transient));
         crate::engine::build::TEST_PAGE_ENTRIES.set(None);
         assert_sql_error(&error, "XX002", &["0 rows, not"]);

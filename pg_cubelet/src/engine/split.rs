@@ -44,10 +44,11 @@
 //!    before and a page) stays whole.
 //! 4. Publish under that lock: set the `SEALED` flag on the tail,
 //!    then, in one WAL record, entry `l` becomes `(c1, A)`, a new
-//!    last entry `(c2, B)`, and the metapage counts the list, moves
-//!    its generation and stamps the retirement. An insert that waited
-//!    for the lock finds the seal and the generation moved, and reads
-//!    the directory again (`engine::insert`).
+//!    last entry of its group (`pages`) `(c2, B)`, and the metapage
+//!    counts the list, moves its generation and stamps the
+//!    retirement. An insert that waited for the lock finds the seal
+//!    and the generation moved, and reads the directory again
+//!    (`engine::insert`).
 //!
 //! Before 4 a scan reads `l`'s old chain, after it `A` and `B`: each
 //! row is in one list of any directory. A scan keeps the directory
@@ -63,10 +64,11 @@
 //! VACUUM past it writes them free
 //! (`pages::free_page_body`) and records them in the free space map,
 //! where `Index::allocate` finds them for list chains. A page is
-//! reused when its chain id is no entry's: only this module writes
-//! chains of new ids, and inserts extend only chains an entry names.
-//! Nothing holds a standby's queries against the stamp (but
-//! `hot_standby_feedback`): a scan checks every page's chain id
+//! reused when its chain id is no list's and none of the directory's
+//! own: only this module writes chains of new ids, and inserts extend
+//! only chains an entry names. Nothing holds a standby's queries
+//! against the stamp (but `hot_standby_feedback`): a scan checks
+//! every page's chain id
 //! (`chain::Walker::chain_pages`) and is cancelled where a reused
 //! page carries another.
 //!
@@ -101,7 +103,7 @@ use pgrx::prelude::*;
 
 use super::{
     buffer::{self, Image, Index, Lock, PageBuf, PageImage, corrupt},
-    chain::{Chain, ChainRef, Walker},
+    chain::{Chain, ChainRef, DirBlock, Walker, place_of},
     heap::{Heap, SplitRead, tid_of},
     metapage::{self, INVALID_BLOCK, MetaPage, SplitFields},
     metric::{Metric, exact_key, in_index_space},
@@ -536,6 +538,7 @@ fn split_all(
                     halves[0].rows + halves[1].rows + dead as usize;
                 outcome.splits += 1;
                 outcome.dead += dead;
+                make_room(&mut queue, halves[1].entry);
                 for half in halves {
                     if half.rows as f64 <= bound {
                         continue;
@@ -642,6 +645,19 @@ fn due(
     due
 }
 
+/// Moves the numbers of `queue`'s lists for a new one, `entry`, at
+/// the end of its group: those of the groups after it go up.
+fn make_room(
+    queue: &mut [Pending],
+    entry: usize,
+) {
+    for list in queue {
+        if list.entry >= entry {
+            list.entry += 1;
+        }
+    }
+}
+
 /// After a split of `list` that came to nothing: its head keeps its
 /// rows, so it waits to grow, and pages it `wrote` are stamped, for a
 /// VACUUM to free.
@@ -666,6 +682,8 @@ fn came_to_nothing(
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Pending {
     rows: usize,
+    /// Its number now: a split of another list can move it
+    /// ([`make_room`]).
     entry: usize,
     /// Its rows when a split of it last came to nothing, 0 for none.
     tried: u32,
@@ -681,10 +699,10 @@ impl Pending {
 }
 
 /// Each non-empty list. Raises where the metapage's next chain id is
-/// not past every entry's (a new chain could take a live list's id),
-/// and where [`recycle`] could free a list's pages: two entries of
-/// one chain id, or an empty one of another than the build gave it
-/// (`entry + 1`; only a split changes an id, and none empties one).
+/// not past every chain's (a new one could take a live one's id), and
+/// where [`recycle`] could free pages in use: one chain id named
+/// twice, or an empty entry of an id the build gave no list (only a
+/// split changes an entry's id, and none empties one).
 fn survey(
     index: Index,
     meta: &MetaPage,
@@ -693,8 +711,10 @@ fn survey(
     let walker = Walker::new(index);
     let geometry = walker.geometry(meta);
     let next = metapage::read_split_state(index).next_chain_id;
+    let own = directory_chains(meta, &walker.dir_blocks(meta));
     let top = (0..directory.n_entries())
         .map(|i| directory.chain_id(i))
+        .chain(own.iter().copied())
         .max()
         .unwrap_or(0);
     if next <= top {
@@ -704,11 +724,13 @@ fn survey(
              not past the directory's chain id {top}"
         );
     }
-    let mut seen = HashSet::new();
+    // One list where the build made none.
+    let built = 1..=meta.built_lists.max(1);
+    let mut seen = own;
     for entry in 0..directory.n_entries() {
         let id = directory.chain_id(entry);
         let empty = directory.list_head(entry) == INVALID_BLOCK;
-        if !seen.insert(id) || (empty && id as usize != entry + 1) {
+        if !seen.insert(id) || (empty && !built.contains(&id)) {
             corrupt!(
                 index,
                 "pg_cubelet: corrupt centroid directory — \
@@ -838,7 +860,7 @@ fn split(
     let first =
         edit_meta_result(index, |fields| fields.reserve_chain_ids(2));
     let rotation = cached_rotation(index, &meta);
-    let dir = dir_blocks(index, &meta);
+    let dir = walker.dir_blocks(&meta);
     let mut writers = [first, first + 1]
         .map(|id| ChainWriter::new(index, &geometry, id));
     let mut dead = 0;
@@ -1385,53 +1407,17 @@ fn parsed<T>(
     }
 }
 
-/// A directory page's block and entry count, in chain order.
-struct DirBlock {
-    block: pg_sys::BlockNumber,
-    n_entries: usize,
-}
-
-/// The directory's pages.
-fn dir_blocks(
-    index: Index,
-    meta: &MetaPage,
-) -> Vec<DirBlock> {
-    let mut out = Vec::new();
-    let mut hops = Walker::new(index).hops(Chain::Directory);
-    let mut block = meta.centroid_dir_start;
-    while block != INVALID_BLOCK {
-        hops.step();
-        let page = index.read(block, Lock::Share);
-        let (next, n_entries) = match pages::DirPage::parse(
-            page.contents(),
-            meta.dim as usize,
-        ) {
-            Ok(dir) => (dir.next_block, dir.n_entries),
-            Err(problem) => {
-                drop(page);
-                corrupt!(
-                    index,
-                    "pg_cubelet: corrupt directory page at block \
-                     {block} — {problem}"
-                )
-            }
-        };
-        out.push(DirBlock { block, n_entries });
-        block = next;
-    }
-
-    out
-}
-
 /// Step 4 (module docs): entry `entry` becomes `centroids[0]` and
-/// `written[0]`, a new last entry the other half, and the metapage
-/// counts them, in one WAL record; the old list's seal is a record of
-/// its own before it. Returns the new entry, or `None`, with nothing
-/// written, if `whole` gives no tail (rows are still unread). The
-/// locks: the old list's tail, held throughout, then a fresh
-/// directory page (if the last is full) that nothing names, then the
-/// metapage, then the directory pages in chain order; a scan takes
-/// the metapage and a directory page one at a time.
+/// `written[0]`, a new last entry of its group the other half, and
+/// the metapage counts them, in one WAL record; the old list's seal
+/// is a record of its own before it. The group's center page is left
+/// alone: it names the group's first page. Returns the new entry, or
+/// `None`, with nothing written, if `whole` gives no tail (rows are
+/// still unread). The locks: the old list's tail, held throughout,
+/// then a fresh directory page (if the group's last is full) that
+/// nothing names, then the metapage, then the group's pages in chain
+/// order; a scan takes the metapage and a directory page one at a
+/// time.
 fn publish(
     index: Index,
     meta: &MetaPage,
@@ -1443,22 +1429,21 @@ fn publish(
 ) -> Option<usize> {
     let dim = meta.dim as usize;
     let per_page = pages::dir_entries_per_page(dim);
-    let (mut seen, mut home) = (0, None);
-    for dir in blocks {
-        if home.is_none() && entry < seen + dir.n_entries {
-            home = Some((dir, entry - seen));
-        }
-        seen += dir.n_entries;
-    }
-    let (Some((home, slot)), Some(last)) = (home, blocks.last())
-    else {
+    let Some((home, slot)) = place_of(blocks, entry) else {
         corrupt!(
             index,
             "pg_cubelet: corrupt centroid directory — no entry \
              {entry}"
         )
     };
-    let new_entry = seen;
+    let last = blocks
+        .iter()
+        .rposition(|d| d.group == home.group)
+        .expect("the home page is of its group");
+    let entries: usize = blocks.iter().map(|d| d.n_entries).sum();
+    let new_entry: usize =
+        blocks[..=last].iter().map(|d| d.n_entries).sum();
+    let last = &blocks[last];
     let first_new = written[0].id;
     let [kept, added] = [0, 1].map(|i| {
         let half = &written[i];
@@ -1468,7 +1453,7 @@ fn publish(
     let stamped = |image: &mut PageImage| {
         metapage::edit_on_page(image.contents_mut(), |fields| {
             fields.publish(
-                new_entry,
+                entries,
                 first_new,
                 crate::pg::next_full_xid(),
             )
@@ -1524,6 +1509,7 @@ fn publish(
     let fresh_block = fresh.as_ref().map(PageBuf::block);
     let fresh_body = pages::dir_page_body(
         INVALID_BLOCK,
+        last.group,
         std::slice::from_ref(&added),
     );
     let mut head = index.read(0, Lock::Exclusive);
@@ -1664,26 +1650,32 @@ fn edit_meta_result<T>(
     }
 }
 
-/// Writes free and records in the free space map every page no chain
-/// the directory names owns (module docs, "Page reuse"). Returns the
-/// pages freed.
+/// The chain ids of the directory's own pages, `blocks` and the
+/// center pages.
+fn directory_chains(
+    meta: &MetaPage,
+    blocks: &[DirBlock],
+) -> HashSet<u32> {
+    blocks
+        .iter()
+        .map(|dir| dir.group)
+        .chain([meta.centers_chain])
+        .collect()
+}
+
+/// Writes free and records in the free space map every page no list
+/// and no part of the directory owns, by its chain id (module docs,
+/// "Page reuse"). Returns the pages freed.
 fn recycle(
     index: Index,
     meta: &MetaPage,
 ) -> u32 {
     let directory = cached_directory(index, meta);
-    let live: HashSet<u32> = (0..directory.n_entries())
-        .map(|i| directory.chain_id(i))
-        .collect();
-    let mut fixed: HashSet<pg_sys::BlockNumber> =
-        dir_blocks(index, meta)
-            .into_iter()
-            .map(|d| d.block)
-            .collect();
-    fixed.insert(0);
-    if meta.stats_start != INVALID_BLOCK {
-        fixed.insert(meta.stats_start);
-    }
+    let blocks = Walker::new(index).dir_blocks(meta);
+    let mut live = directory_chains(meta, &blocks);
+    live.extend(
+        (0..directory.n_entries()).map(|i| directory.chain_id(i)),
+    );
     let free_body = pages::free_page_body();
     let reusable = |page: &PageBuf| {
         page.is_new()
@@ -1693,7 +1685,8 @@ fn recycle(
     };
     let mut freed = 0;
     for block in 1..index.n_blocks() {
-        if fixed.contains(&block) {
+        // The one other page without a chain id, block 0 aside.
+        if block == meta.stats_start {
             continue;
         }
         check_for_interrupts();
@@ -1803,8 +1796,8 @@ pub(crate) fn test_damage_directory(
     meta: &MetaPage,
     lower: bool,
 ) {
-    let mut page =
-        index.read(meta.centroid_dir_start, Lock::Exclusive);
+    let first = Walker::new(index).dir_blocks(meta)[0].block;
+    let mut page = index.read(first, Lock::Exclusive);
     buffer::write(index, [(&mut page, Image::Delta)], |[image]| {
         let at = image.lower();
         if lower {
@@ -1941,13 +1934,13 @@ pub(crate) fn test_set_entry_chain_id(
     chain_id: u32,
 ) {
     let dim = meta.dim as usize;
-    let per_page = pages::dir_entries_per_page(dim);
-    let block = dir_blocks(index, meta)[entry / per_page].block;
+    let blocks = Walker::new(index).dir_blocks(meta);
+    let (dir, slot) = place_of(&blocks, entry).expect("an entry");
     let at = pages::DIR_HEADER_SIZE
-        + (entry % per_page) * pages::dir_entry_size(dim)
+        + slot * pages::dir_entry_size(dim)
         + dim * 4
         + 4;
-    let mut page = index.read(block, Lock::Exclusive);
+    let mut page = index.read(dir.block, Lock::Exclusive);
     buffer::write(index, [(&mut page, Image::Delta)], |[image]| {
         image.contents_mut()[at..at + 4]
             .copy_from_slice(&chain_id.to_le_bytes())
@@ -2078,6 +2071,20 @@ mod tests {
         tried: u32,
     ) -> Pending {
         Pending { rows, entry, tried }
+    }
+
+    /// A list in the first group splits: the numbers in the groups
+    /// after it go up, those before and in it stay.
+    #[test]
+    fn a_new_list_moves_the_numbers_after_it() {
+        let mut queue = [
+            list(9, 0, 0),
+            list(8, 2, 0),
+            list(7, 3, 0),
+            list(6, 5, 0),
+        ];
+        make_room(&mut queue, 3);
+        assert_eq!(queue.map(|l| l.entry), [0, 2, 4, 6]);
     }
 
     #[test]

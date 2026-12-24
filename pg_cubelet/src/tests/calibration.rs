@@ -549,9 +549,9 @@ fn calib_assert_matches_sql(index: &str) -> CalibRow {
     assert_eq!(f32::from_bits(words[1]), row.calib_recall.unwrap());
     assert_eq!(f32::from_bits(words[2]), row.target_recall.unwrap());
     assert_eq!(
-        i64::from(at(108)),
+        i64::from(at(crate::engine::metapage::FORMAT_OFFSET)),
         current_format_word(),
-        "the format word is where it was"
+        "the format word ends the payload"
     );
 
     row

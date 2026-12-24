@@ -7,7 +7,7 @@ use std::rc::Rc;
 use crate::engine::{
     buffer::Index,
     cache::{self, Directory},
-    chain::{MoreEntries, Walker, too_few_entries, too_many_entries},
+    chain::{Misread, Walker},
     metapage::{self, MetaPage},
     rotation::{self, Rotation},
 };
@@ -61,12 +61,8 @@ pub(crate) fn cached_directory(
             continue;
         }
         // An unmoved metapage names the entries there are.
-        let Ok(directory) = read else {
-            too_many_entries(index, meta.n_lists);
-        };
-        if directory.n_entries() != meta.n_lists as usize {
-            too_few_entries(index, meta.n_lists);
-        }
+        let directory = read
+            .unwrap_or_else(|misread| misread.raise(index, &meta));
         let directory = Rc::new(directory);
         cache::put_directory(index, directory.clone());
 
@@ -84,11 +80,11 @@ thread_local! {
 }
 
 /// One walk of the directory `meta` names, which a split may move
-/// under it: `Err` where the pages hold more entries.
+/// under it: `Err` where the pages are not that directory.
 fn read_directory(
     index: Index,
     meta: &MetaPage,
-) -> Result<Directory, MoreEntries> {
+) -> Result<Directory, Misread> {
     let dim = meta.dim as usize;
     let padded = rotation::padded_dim(dim);
     // Bounded by `metapage::read`'s validation, but the one place a
@@ -129,7 +125,7 @@ fn read_directory(
     // `P^T c` for every entry, once per directory read.
     let rotation = cached_rotation(index, meta);
 
-    Walker::new(index).dir_pages(meta, |dir_page| {
+    Walker::new(index).dir_pages(meta, |_, _, dir_page| {
         for i in 0..dir_page.n_entries {
             let entry = dir_page.entry(i);
             directory.push(
