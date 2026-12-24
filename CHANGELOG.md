@@ -244,8 +244,8 @@ pg_pinecone's history.
   deleted, not yet vacuumed) stay indexed; calibration ranks them as candidates, as a scan does, but never as
   queries or true neighbours.
 - **`cubelet.doctor()` reports the CPU paths** in a `cpu_paths` row: the scan kernel, the exact distances,
-  k-means' assignment, the `f16` conversion (`halfvec` rows) and the E3M4 conversion (a build's k-means
-  sample), and on x86_64 the CPU features the build
+  k-means' assignment (and calibration's pass), the `f16` conversion (`halfvec` rows) and the E3M4 conversion (a
+  build's k-means sample), and on x86_64 the CPU features the build
   assumes and those the paths check at runtime. It warns when a path fails its first-use check against the
   scalar one (naming the path), when the CPU or VM lacks a path's features (named for each path), or when a
   path takes the scalar code with its features present. A backend logs each rejected path once, at an index

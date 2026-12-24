@@ -33,9 +33,10 @@ pub(crate) struct SimdPath {
 }
 
 /// Every SIMD path, in the order doctor lists them: the scan
-/// kernel, the exact distances, k-means' assignment tile, the FP16
-/// conversion (`halfvec` rows) and the E3M4 one (a build's k-means
-/// sample). The kernels check themselves when first picked.
+/// kernel, the exact distances, the dot-product tile (k-means'
+/// assignment, calibration's exact pass), the FP16 conversion
+/// (`halfvec` rows) and the E3M4 one (a build's k-means sample).
+/// The kernels check themselves when first picked.
 pub(crate) const PATHS: [SimdPath; 5] = [
     SimdPath {
         what: "scan",

@@ -106,6 +106,10 @@ impl<'a> Screen<'a> {
                         -*dot - self.slack * (q.norm * x.norm)
                     }
                 };
+                // Sums in another order may have stayed finite.
+                if *dot == f32::INFINITY {
+                    *dot = f32::NAN;
+                }
             }
             each(at, dots);
         });

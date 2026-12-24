@@ -215,9 +215,9 @@ pub(crate) const BLOCK_ROWS: usize = TILE_COLS * TILE_ROWS;
 /// rows' order, to `each` with the row's place; `each` may overwrite
 /// them. The products come a [`dot_tile`] at a time, [`BLOCK_ROWS`]
 /// rows past each [`TILE_COLS`] of `cs`, and `key` is applied as they
-/// are stored: a second pass over them took k-means 4 to 20%
-/// longer. A row's do not depend on its neighbours: a short last
-/// tile repeats a row, a short last group a vector.
+/// are stored: a second pass over them took k-means' assignment 4
+/// to 23% longer. A row's keys do not depend on its neighbours: a
+/// short last tile repeats a row, a short last group a vector.
 pub(crate) fn dot_rows<C: AsRef<[f32]>>(
     rows: &[&[f32]],
     cs: &[C],

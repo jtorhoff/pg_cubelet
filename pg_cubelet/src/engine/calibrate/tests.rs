@@ -883,8 +883,31 @@ fn screened_neighbours_equal_a_brute_force_ranking_where_keys_fail() {
     }
 }
 
-/// A bound is never above the exact distance's key, each vector
-/// against each of any other scale.
+/// Fails where the bound of a pair of `vectors` is above the key of
+/// its exact distance.
+fn check_bounds(
+    metric: Metric,
+    vectors: &[Vec<f32>],
+) {
+    let refs: Vec<&[f32]> =
+        vectors.iter().map(Vec::as_slice).collect();
+    let queries = external_queries(&refs);
+    let screen = Screen::new(metric, &queries);
+
+    screen.bounds(&refs, |i, bounds| {
+        for (q, &bound) in bounds.iter().enumerate() {
+            let d = exact_distance(metric, refs[q], refs[i]);
+            let above = bound > screen.key(d);
+            assert!(
+                !above,
+                "{metric:?}, dim {}, {q} to {i}: {bound} above {d}",
+                refs[i].len()
+            );
+        }
+    });
+}
+
+/// Each vector against each of any other scale.
 #[test]
 fn a_bound_is_at_most_the_exact_distance() {
     let mut rng = tk::Rng::new(29);
@@ -899,22 +922,53 @@ fn a_bound_is_at_most_the_exact_distance() {
             row.push(row[0].iter().map(|x| x * 1.000_001).collect());
             vectors.append(&mut row);
         }
-        let refs: Vec<&[f32]> =
-            vectors.iter().map(Vec::as_slice).collect();
-        let queries = external_queries(&refs);
         for metric in [Metric::L2, Metric::Cosine, Metric::Ip] {
-            let screen = Screen::new(metric, &queries);
-            screen.bounds(&refs, |i, bounds| {
-                for (q, &bound) in bounds.iter().enumerate() {
-                    let d = exact_distance(metric, refs[q], refs[i]);
-                    let above = bound > screen.key(d);
-                    assert!(
-                        !above,
-                        "{metric:?}, dim {dim}, {q} to {i}: {bound} \
-                         above {d}"
-                    );
-                }
-            });
+            check_bounds(metric, &vectors);
+        }
+    }
+}
+
+/// Equal components round one way, so the error grows with the
+/// length: a margin that did not would be too small here.
+#[test]
+fn a_bound_allows_for_the_rounding_of_long_vectors() {
+    for dim in [4_096usize, 16_000] {
+        let vectors: Vec<Vec<f32>> = (1..200)
+            .step_by(6)
+            .map(|k| vec![k as f32 * 0.0137 + 0.1; dim])
+            .collect();
+        for metric in [Metric::L2, Metric::Cosine, Metric::Ip] {
+            check_bounds(metric, &vectors);
+        }
+    }
+}
+
+/// Opposite vectors whose squared distance, or product, is
+/// `f32::MAX` but for rounding: the bound's sums may overflow where
+/// the exact distance's do not.
+#[test]
+fn an_overflowing_bound_screens_nothing() {
+    let mut rng = tk::Rng::new(37);
+
+    for dim in [1_536usize, 2_000, 4_000] {
+        for step in 0..60 {
+            let unit = spread_rows(&mut rng, 1, dim, 0.0, 1.0);
+            let square: f64 =
+                unit[0].iter().map(|&x| f64::from(x).powi(2)).sum();
+            let near = 1.0 - f64::from(step % 12 - 4) * 1e-7;
+            for (metric, shares) in
+                [(Metric::L2, 4.0), (Metric::Ip, 1.0)]
+            {
+                let scale = (f64::from(f32::MAX) * near
+                    / (shares * square))
+                    .sqrt();
+                let row: Vec<f32> = unit[0]
+                    .iter()
+                    .map(|&x| (f64::from(x) * scale) as f32)
+                    .collect();
+                let opposite = row.iter().map(|x| -x).collect();
+                check_bounds(metric, &[row, opposite]);
+            }
         }
     }
 }
@@ -941,8 +995,9 @@ fn the_exact_pass_ranks_few_pairs() {
                 pass.feed(batch, rows);
             }
             let each = RANKED.get() / queries.len();
-            // In random order 10 (1 + ln(4,000 / 10)), or 70. A
-            // batch of its own neighbours would rank 33.
+            // In random order 10 (1 + ln(4,000 / 10)), or 70 in
+            // all. Not held to the batches before it, each batch
+            // of 97 would rank 33.
             assert!(
                 (TOP_K..140).contains(&each),
                 "{metric:?}: {each} rows a query, {size} a batch"
