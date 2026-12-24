@@ -398,22 +398,25 @@ Every error carries a SQLSTATE and, where there is a next step, a HINT line with
 
 ## Limits
 
-- **The planner prices a constant key by its selectivity.** For `WHERE col = <constant>` on a
-  native index, `amcostestimate` reads the stats sketch the scan reads and prices the mode the scan
-  will pick: mode L (at or below `cubelet.mode_l_threshold`) as every list page plus a heap fetch per
-  estimated match, mode H as the 1,000-row pool (the pinned `rescore_multiplier`, if any) over the
-  ramped lists; the index selectivity is the estimate. So a mode-L key that matches many rows of wide
-  (TOASTed) vectors goes to the sequential scan. A key the planner cannot see, a `$1` in a generic
-  plan, keeps the mode-H price. `SET cubelet.am_enabled = off` still steers a query away.
-- **On out-of-line vectors `EXPLAIN` shows a scaled index cost.** The planner prices a seq scan on the
-  heap's own pages: when the vectors are in TOAST (a `vector` past about 500 dimensions, a `halfvec` past
-  1,000, unless `STORAGE PLAIN`), the fetch its sort makes for every row that passes the quals costs
-  nothing. An index cannot raise that estimate, so `amcostestimate` scales a clustered index's own by the
-  share of the seq scan's work the planner prices (its estimate over that plus the unpriced TOAST pages,
-  about 0.05 on an unfiltered 768-d `vector`): the two compare as they would with the fetches priced, but
-  the index's cost is no longer in the units of a table with inline vectors. Only the fetches beyond the
-  rows the index rescores itself count, so a mode-L key, which rescores every match, is not scaled and
-  still goes to the seq scan when it matches many rows (the bullet above).
+- **The planner prices a constant key by its selectivity.** For `WHERE col = <constant>` on a native index,
+  `amcostestimate` reads the stats sketch the scan reads and prices the mode the scan will pick: mode L (at or
+  below `cubelet.mode_l_threshold`) as every list page plus a heap fetch per estimated match, mode H as the
+  1,000-row pool (the pinned `rescore_multiplier`, if any), or the estimated matches if fewer, over the ramped
+  lists; the index selectivity is the estimate. So a mode-L key that matches many rows of wide (TOASTed)
+  vectors goes to the sequential scan. A key the planner cannot see, a `$1` in a generic plan, keeps the
+  mode-H price. `SET cubelet.am_enabled = off` still steers a query away.
+- **On out-of-line vectors `EXPLAIN` shows a lowered index cost.** The planner prices a seq scan on the heap's
+  own pages: when the vectors are in TOAST (a `vector` past about 500 dimensions, a `halfvec` past 1,000,
+  unless `STORAGE PLAIN`), the fetch its sort makes for every row that passes the quals costs nothing. An
+  index cannot raise that estimate, so `amcostestimate` lowers the index's own: it leaves out the TOAST
+  fetches both plans make (the rescored rows that pass all the quals), and scales the rest by the share of the
+  seq scan's work the planner prices (its estimate over that plus the TOAST pages of the rows beyond those the
+  index rescores, about 0.05 on an unfiltered 768-d `vector`). The two compare as they would with the fetches
+  priced, but the index's cost is no longer in the units of a table with inline vectors. A flat index, which
+  rescores every row, keeps its price. A mode-L key, which rescores every match, is not scaled and still goes
+  to the seq scan when it matches many rows (the bullet above). The heap fetches are priced at
+  `random_page_cost`: at its default of 4 a key of 1 % to 3 % of 50,000 rows of 768 dimensions still goes to
+  the seq scan, at the 1.1 usual for SSDs to the index.
 - **A preloaded `.so` changes only with a restart, for every `cubelet.*` call — not just the
   worker, so an upgrade restarts first and runs `ALTER EXTENSION` after.** `shared_preload_libraries =
   'pg_cubelet'` loads the library once per postmaster lifetime, shared by every backend until a real

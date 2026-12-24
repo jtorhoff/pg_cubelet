@@ -115,7 +115,8 @@ fn am_costestimate_seqscan_still_wins_on_a_tiny_flat_table() {
 /// A flat index is priced for the rescore of every row it may hold,
 /// past the default pool too, and with a key its build never saw: the
 /// index was made on an empty table, so its stats page puts every
-/// key's share at 0. The seqscan wins either way.
+/// key's share at 0. The seqscan wins either way, and at the
+/// `random_page_cost` advised for SSDs.
 #[pg_test]
 fn am_costestimate_prices_a_grown_flat_index_for_every_row() {
     install_am_opclasses();
@@ -156,19 +157,25 @@ fn am_costestimate_prices_a_grown_flat_index_for_every_row() {
 
     // Deliberately NO `SET enable_seqscan = off`.
     let q = vector_literal(&vectors[7]);
-    for quals in ["", "WHERE tenant = 1"] {
-        let plan = explain_lines(&format_sql(
-            r#"
-                SELECT id
-                FROM %I
-                %s
-                ORDER BY embedding <-> %L::VECTOR
-                LIMIT 10
-            "#,
-            &[&table, &quals, &q],
-        ))
-        .join("\n");
-        assert!(plan.contains("Seq Scan"), "{quals}: {plan}");
+    for random_page_cost in ["4", "1.1"] {
+        run_fmt("SET random_page_cost = %L", &[&random_page_cost]);
+        for quals in ["", "WHERE tenant = 1"] {
+            let plan = explain_lines(&format_sql(
+                r#"
+                    SELECT id
+                    FROM %I
+                    %s
+                    ORDER BY embedding <-> %L::VECTOR
+                    LIMIT 10
+                "#,
+                &[&table, &quals, &q],
+            ))
+            .join("\n");
+            assert!(
+                plan.contains("Seq Scan"),
+                "{quals}, {random_page_cost}: {plan}"
+            );
+        }
     }
 }
 
@@ -278,6 +285,99 @@ fn am_costestimate_picks_the_lists_when_vectors_are_out_of_line() {
     );
 }
 
+/// A seqscan behind a key detoasts every match, unpriced, and so
+/// does the index: charged for that alone, and for a pool of 1,000
+/// rows where 150 match, it lost to the slower seqscan (#15). Behind
+/// a residual qual that leaves few rows to detoast the seqscan
+/// still wins. At the `random_page_cost` advised for SSDs; the
+/// padding makes the heap one worth not reading.
+#[pg_test]
+fn am_costestimate_picks_the_index_for_a_key_on_out_of_line_vectors()
+{
+    install_am_opclasses();
+    let table = "am_cost_keyed_toast";
+    let index = format!("{table}_idx");
+    let (n, dim) = (3_000, 768);
+    run_fmt(
+        r#"
+            CREATE TABLE %I (
+                id BIGINT,
+                embedding VECTOR(%L),
+                tenant INTEGER,
+                pad TEXT
+            )
+        "#,
+        &[&table, &dim],
+    );
+    let vectors = gaussian_mixture(15, n, dim, 16, SEPARATION_768D);
+    insert_in_chunks(
+        table,
+        "id, embedding, tenant, pad",
+        &vectors,
+        |i| format!(", {}, repeat('x', 500)", i % 20),
+    );
+    run_fmt(
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops, tenant)",
+        &[&index, &table],
+    );
+    run_fmt("ANALYZE %I", &[&table]);
+    assert!(!index_meta(&index).is_flat());
+
+    // Deliberately NO `SET enable_seqscan = off`.
+    Spi::run("SET random_page_cost = 1.1").expect("set");
+    let q = vector_literal(&vectors[7]);
+    let plan = |quals: &str| {
+        explain_lines(&format_sql(
+            r#"
+                SELECT id
+                FROM %I
+                WHERE
+                    tenant = 7
+                    %s
+                ORDER BY embedding <-> %L::VECTOR
+                LIMIT 10
+            "#,
+            &[&table, &quals, &q],
+        ))
+        .join("\n")
+    };
+    let keyed = plan("");
+    assert!(
+        keyed.contains(&index) && keyed.contains("Index Cond"),
+        "both detoast the matches: {keyed}"
+    );
+    // 0.5 % of the matches, by the planner's default.
+    let residual = plan("AND id % 50 = 7");
+    assert!(
+        residual.contains("Seq Scan"),
+        "the seqscan detoasts almost nothing: {residual}"
+    );
+
+    // A key the planner cannot see, by its own estimate of it.
+    Spi::run("SET plan_cache_mode = force_generic_plan")
+        .expect("keep the parameter");
+    Spi::run("SET enable_seqscan = off").expect("index plans only");
+    let startup = |quals: &str| {
+        run_fmt(
+            "PREPARE am_cost_keyed_q (int4) AS SELECT id FROM %I \
+             WHERE tenant = $1 %s ORDER BY embedding <-> \
+             %L::vector LIMIT 10",
+            &[&table, &quals, &q],
+        );
+        let lines = explain_lines("EXECUTE am_cost_keyed_q (7)");
+        Spi::run("DEALLOCATE am_cost_keyed_q").expect("deallocate");
+
+        index_scan_cost(&lines).0
+    };
+    let (keyed, residual) = (startup(""), startup("AND id % 50 = 7"));
+    assert!(
+        keyed < residual / 2.0,
+        "the seqscan detoasts all of the pool, or almost none of \
+         it: {keyed}, {residual}"
+    );
+}
+
 /// `(startup, total)` cost of the plan's index scan node
 /// (`EXPLAIN`'s `cost=a..b`).
 fn index_scan_cost(plan: &[String]) -> (f64, f64) {
@@ -300,10 +400,10 @@ fn index_scan_cost(plan: &[String]) -> (f64, f64) {
 }
 
 /// The mode-H price of a pushed key: it rescores the fallback pool
-/// (1,000 rows) and probes the ramped lists, not the index's
-/// calibrated pair, and the estimate prices that: the index scan
-/// of the keyed query starts later than the unfiltered one's on
-/// the same index.
+/// (1,000 rows, here the key's 120) and probes the ramped lists, not
+/// the index's calibrated pair, and the estimate prices that: the
+/// index scan of the keyed query starts later than the unfiltered
+/// one's on the same index.
 #[pg_test]
 fn am_costestimate_prices_a_pushed_key_scan_at_the_pool_and_lists_it_will_use()
  {
@@ -376,7 +476,7 @@ fn am_costestimate_prices_a_pushed_key_scan_at_the_pool_and_lists_it_will_use()
         (index_scan_cost(&plain), index_scan_cost(&keyed));
     assert!(
         keyed_startup > plain_startup,
-        "a pushed key scans a larger pool over more lists: keyed \
+        "a pushed key scans its own pool over more lists: keyed \
          {keyed_startup}, unfiltered {plain_startup}"
     );
 }

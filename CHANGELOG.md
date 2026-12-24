@@ -301,9 +301,16 @@ pg_pinecone's history.
   prices: the two compare as they would with the fetches priced. On a 768-d `vector`, ms a query on an M1
   (Postgres in Docker, one client, default planner settings, a synthetic mixture): 1.6 to 0.39 at 1,000
   rows, 5.1 to 0.43 at 3,000, 18 to 0.49 at 9,999, 35 to 0.57 at 20,000 and 68 to 0.93 at 40,000. `EXPLAIN`
-  shows the scaled cost (about a twentieth of the old one here). A query whose quals leave the seq scan few
-  rows to fetch is scaled less, and not at all when the index rescores as many (a mode-L key, a flat
-  index); inline vectors are priced as before. No reindex.
+  shows the scaled cost. A query whose quals leave the seq scan few rows to fetch is scaled less, and not at
+  all when the index rescores as many (a mode-L key, a flat index); inline vectors are priced as before. No
+  reindex.
+- **The planner picks the index for a selective key on out-of-line vectors.** It charged the index for the
+  TOAST fetches of the rows it rescores, the seq scan nothing for the same rows, and priced a mode-H key for
+  1,000 rescored rows where fewer match. The fetches both make are now left out of the index's estimate, and
+  its pool is at most the key's matches. On 50,000 rows of 768-d `vector` (M1, a production build of Postgres
+  19), ms a query: 2.2 to 1.2 for a 1 % key and 3.7 to 2.7 for 3 %, both at `random_page_cost = 1.1`, and 9.2
+  to 2.6 for 10 % at the default of 4, where the first two still get the seq scan. A key beside a `WHERE` that
+  leaves few of its matches keeps the seq scan. No reindex.
 - **The worker rebuilds a flat index that outgrew its threshold.** Once inserts have grown a flat index to
   twice its `small_n_threshold` (2,000 rows under the new default) and its table's statistics show the
   threshold's worth of vectors (`pg_class.reltuples` less the vector column's share of NULLs, which

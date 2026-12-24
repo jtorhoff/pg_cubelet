@@ -79,6 +79,30 @@ impl<'a> PlannedPath<'a> {
             .flatten()
     }
 
+    /// The share of the table's rows the planner expects to match
+    /// the pushed key, 1 without one: by its own statistics, as
+    /// [`Self::qualifying_fraction`] is, so the two compare. A
+    /// generic plan's `Param` has one too.
+    fn key_fraction(&self) -> f64 {
+        if !self.pushed_key {
+            return 1.0;
+        }
+
+        // SAFETY: the planner state `from_raw` was handed, alive for
+        // the `amcostestimate` call; the clauses are the path's own.
+        unsafe {
+            pg_sys::clauselist_selectivity(
+                self.root,
+                pg_sys::get_quals_from_indexclauses(
+                    (*self.path).indexclauses,
+                ),
+                (*(*(*self.path).indexinfo).rel).relid as i32,
+                pg_sys::JoinType::JOIN_INNER,
+                std::ptr::null_mut(),
+            )
+        }
+    }
+
     /// Page reads `fetches` random heap fetches cost with caching, as
     /// `genericcostestimate` estimates (Mackert–Lohman).
     fn pages_fetched(
@@ -122,7 +146,7 @@ fn indexed_component_bytes(index: pg_sys::Oid) -> u32 {
 }
 
 /// Cost from `engine::cost`'s model: probed pages, scoring and the
-/// rescore's heap fetches (Mackert–Lohman), scaled where a seqscan's
+/// rescore's heap fetches (Mackert–Lohman), lowered where a seqscan's
 /// detoasts go unpriced (`engine::cost`).
 ///
 /// Disabled for `cubelet.am_enabled = off`, a zero-block index and a
@@ -175,6 +199,7 @@ fn price(path: &PlannedPath<'_>) -> Priced {
         &crate::engine::cost::Heap {
             pages: path.heap_pages as f64,
             qualifying_fraction: path.qualifying_fraction,
+            key_fraction: path.key_fraction(),
             null_fraction,
         },
         path.pages_fetched(plan.rescored_rows()),
