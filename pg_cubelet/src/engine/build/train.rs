@@ -20,7 +20,7 @@ use super::{
         grouped_from, test_batch_rows, test_cancel_batches,
         test_keep_rows, test_own_sample,
     },
-    phases::{Phases, SCAN_SAMPLE_ROWS},
+    phases::{Phase, Phases, SCAN_SAMPLE_ROWS},
     report::{
         report_fallback, report_short_count, report_short_memory,
     },
@@ -57,6 +57,7 @@ fn sample_and_train(
     held: Option<&HeldRows>,
     phases: &mut Phases,
 ) -> (Option<KMeans>, Vec<(calibrate::Tid, Vec<f32>)>) {
+    phases.begin(Phase::Sample, counted.count.live_seen);
     let dim_n = ctx.dim_n;
     let live = counted.live as usize;
     let n_lists = if ctx.opts.n_lists == 0 {
@@ -105,7 +106,7 @@ fn sample_and_train(
             Held::FP32 | Held::FP16 => "the column's own values",
         }
     );
-    phases.end("sample");
+    phases.end();
     // The batches past the first, each read in the first's place.
     let batch_rows = fit.rows(held_as).max(1);
     let in_batches = later.any();
@@ -156,6 +157,7 @@ fn sample_and_train(
         (batch_bytes, available),
         in_batches,
     );
+    phases.begin(Phase::Kmeans, full as u64);
     let mut trained = sample.rows();
     let km = KMeans::train_batches(
         &mut sample,
@@ -168,6 +170,7 @@ fn sample_and_train(
         grouped_from(),
         |batch| {
             phases.sample();
+            phases.report_rows(trained as u64);
             let more = next(batch);
             if more {
                 trained += batch.rows();
@@ -185,7 +188,7 @@ fn sample_and_train(
     drop(sample);
     // Its temporary files go before the records' sort starts.
     drop(later);
-    phases.end("kmeans");
+    phases.end();
 
     (Some(km), found)
 }
@@ -303,6 +306,7 @@ fn fill_sampler(
                     sampler.offer(row.tid, || v.to_vec(), spill);
                 }
             }
+            phases.report_rows(offered as u64);
         }
 
         return;
@@ -314,6 +318,7 @@ fn fill_sampler(
         offered += 1;
         if offered.is_multiple_of(SCAN_SAMPLE_ROWS) {
             phases.sample();
+            phases.report_rows(offered as u64);
         }
         let tid = pgrx::itemptr::item_pointer_get_both(row.tid());
         sampler.offer(
@@ -325,11 +330,9 @@ fn fill_sampler(
 
     match &counted.chosen {
         None => {
-            ctx.scan(
-                ScanRange::InOrder { progress: false },
-                &mut each,
-            );
+            ctx.scan(ScanRange::InOrder, &mut each);
         }
         Some(chosen) => ctx.scan_chosen(chosen, &mut each),
     }
+    phases.report_rows(offered as u64);
 }

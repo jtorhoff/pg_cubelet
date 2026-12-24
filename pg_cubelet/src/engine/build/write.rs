@@ -14,7 +14,10 @@ use crate::engine::{
     stats::FilterStats,
 };
 
-use super::{BuildCtx, Encoded, Trained, Written, phases::Phases};
+use super::{
+    BuildCtx, Encoded, Trained, Written,
+    phases::{Phase, Phases},
+};
 
 /// Returns each list's head block (`INVALID_BLOCK` if it has no
 /// page) and page count, laid out in list order from block
@@ -65,6 +68,7 @@ pub(super) fn write_index(
         total,
         heap_rows: _,
     } = encoded;
+    phases.begin(Phase::Write, total);
     let (idx, dim_n) = (ctx.idx, ctx.dim_n);
     let (code_bytes, has_filter) = (ctx.code_bytes, ctx.has_filter());
     let km = &trained.km;
@@ -154,12 +158,16 @@ pub(super) fn write_index(
         &mut records,
         &heads,
         &counts,
-        code_bytes,
-        has_filter,
+        &pages::Geometry::new(
+            Format::CURRENT,
+            code_bytes,
+            has_filter,
+        ),
         &lengths,
+        phases,
     );
     drop(records);
-    phases.end("write");
+    phases.end();
 
     Written {
         meta,
@@ -235,13 +243,12 @@ fn write_lists(
     records: &mut Records,
     heads: &[u32],
     counts: &[u32],
-    code_bytes: usize,
-    has_filter: bool,
+    geometry: &pages::Geometry,
     lengths: &[u32],
+    phases: &Phases,
 ) {
-    let geometry =
-        pages::Geometry::new(Format::CURRENT, code_bytes, has_filter);
     let capacity = geometry.capacity;
+    let mut written = 0u64;
     for (list, (&head, &count)) in
         heads.iter().zip(counts).enumerate()
     {
@@ -254,7 +261,7 @@ fn write_lists(
             check_for_interrupts();
             let n =
                 capacity.min(count.saturating_sub(page * capacity));
-            let mut body = ListBody::with_capacity(&geometry, n);
+            let mut body = ListBody::with_capacity(geometry, n);
             for _ in 0..n {
                 let Some((at, record)) = records.next() else {
                     // internal: the sort holds `counts`' records.
@@ -280,6 +287,8 @@ fn write_lists(
                 INVALID_BLOCK
             };
             write_page(index, &body.finish(next, chain_id(list)));
+            written += n as u64;
+            phases.report_rows(written);
         }
     }
 

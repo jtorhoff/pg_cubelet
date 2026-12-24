@@ -24,18 +24,21 @@ use super::{
     calibration::Calibration,
     check_rows,
     hooks::{grouped_from, test_sort_memory},
-    phases::Phases,
+    phases::{Phase, Phases},
 };
 
 /// The `scan` phase: assigns and encodes every row, live rows into
-/// the exact pass, every record into the sort.
+/// the exact pass, every record into the sort. `rows`: how many the
+/// count found.
 pub(super) fn encode<'q>(
     ctx: &BuildCtx,
+    rows: u64,
     km: &KMeans,
     held: Option<(HeldRows, f64)>,
     calibration: &'q Calibration<'q>,
     phases: &mut Phases,
 ) -> (Encoded, calibrate::ExactPass<'q>) {
+    phases.begin(Phase::Scan, rows);
     let (dim_n, code_bytes, has_filter) =
         (ctx.dim_n, ctx.code_bytes, ctx.has_filter());
     let (metric, parallelism) = (ctx.metric, ctx.parallelism);
@@ -148,6 +151,7 @@ pub(super) fn encode<'q>(
         // On the caller's thread: the workers have joined.
         check_for_interrupts();
         phases.sample();
+        phases.report_rows(total);
     };
     let heap_rows = match &held {
         Some((held, heap_rows)) => {
@@ -178,7 +182,7 @@ pub(super) fn encode<'q>(
         }
     };
     drop(held);
-    phases.end("scan");
+    phases.end();
 
     (
         Encoded {

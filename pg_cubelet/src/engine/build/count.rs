@@ -94,8 +94,6 @@ pub(super) fn count_rows(
                 test_hold_limit().unwrap_or(ctx.memory.bytes() / 2);
             HeldRows::new(ctx.dim_n, ctx.batch_rows, limit)
         });
-        // A held table is not read again.
-        let progress = held.is_some();
         let mut each = |row: IndexRow<'_>, alive: bool| {
             if !row.has_vector() {
                 return;
@@ -136,11 +134,7 @@ pub(super) fn count_rows(
             }
         };
         let heap_rows = match &chosen {
-            None => {
-                let range = ScanRange::InOrder { progress };
-
-                Some(ctx.scan(range, &mut each))
-            }
+            None => Some(ctx.scan(ScanRange::InOrder, &mut each)),
             Some(chosen) => {
                 ctx.scan_chosen(chosen, &mut each);
 
@@ -177,7 +171,7 @@ pub(super) fn count_rows(
             held,
         );
     };
-    phases.end("count");
+    phases.end();
     debug1!(
         "pg_cubelet: build count read {} of {blocks} blocks",
         counted.chosen.as_ref().map_or(blocks, |c| c.len() as u32)
