@@ -59,6 +59,12 @@ extension_sql!(
         'cubelet.index_calibration(''items_embedding_cubelet_id'
         'x'')';
 
+        COMMENT ON FUNCTION cubelet.recalibrate (regclass) IS
+            'Measures anew the probe count a native index needs '
+        'for its target_recall and makes it the default, '
+        'without a REINDEX. Example: SELECT * FROM '
+        'cubelet.recalibrate(''items_embedding_cubelet_idx'')';
+
         COMMENT ON FUNCTION cubelet.schedule_maintenance (regclass,
             double precision) IS
             'Registers a native index for automatic REINDEX by the '

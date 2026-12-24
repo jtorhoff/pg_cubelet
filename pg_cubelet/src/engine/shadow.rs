@@ -77,7 +77,7 @@ const MIN_TRUTH_PROBES: usize = 64;
 /// own pool goes to 100,000 (`rescore_multiplier`), and rescoring
 /// twice that many a query could cost more than a rebuild.
 const TRUTH_POOL: usize = 400;
-const MOST_TRUTH_POOL: usize = 4_000;
+pub(super) const MOST_TRUTH_POOL: usize = 4_000;
 
 /// A rebuild's CPU in scanned codes. Measured on an Apple M1: 9,100
 /// to 10,400 a row at 768 dimensions, 4,100 to 4,800 at 128.
@@ -237,9 +237,9 @@ impl Untestable {
 type Tid = (u32, u16);
 
 /// A query and the row it copies, left out of its own search.
-struct Query {
-    vector: Vec<f32>,
-    row: Option<Tid>,
+pub(super) struct Query {
+    pub(super) vector: Vec<f32>,
+    pub(super) row: Option<Tid>,
 }
 
 /// At least the records there are: every insert counts, deleted since
@@ -415,14 +415,14 @@ pub(crate) fn room(dim: usize) -> usize {
 }
 
 /// A uniform sample of a stream (algorithm R, module docs).
-struct Reservoir {
-    kept: Vec<Tid>,
+pub(super) struct Reservoir {
+    pub(super) kept: Vec<Tid>,
     room: usize,
     seen: u32,
 }
 
 impl Reservoir {
-    fn of(room: usize) -> Self {
+    pub(super) fn of(room: usize) -> Self {
         Reservoir {
             kept: Vec::new(),
             room,
@@ -430,7 +430,7 @@ impl Reservoir {
         }
     }
 
-    fn offer(
+    pub(super) fn offer(
         &mut self,
         tid: Tid,
         rng: &mut SplitMix64,
@@ -449,7 +449,7 @@ impl Reservoir {
 }
 
 /// Every list's records, each handed to `each`, and their count.
-fn walk(
+pub(super) fn walk(
     index: Index,
     meta: &MetaPage,
     directory: &Directory,
@@ -479,7 +479,7 @@ fn walk(
 
 /// The vectors of `rows` the snapshot sees, in the table's order, as
 /// the index partitions them: unit for cosine.
-fn read_rows(
+pub(super) fn read_rows(
     heap: Heap,
     meta: &MetaPage,
     mut rows: Vec<Tid>,
@@ -509,7 +509,7 @@ struct Neighbours {
     vectors: Vec<Vec<Vec<f32>>>,
 }
 
-fn truth_pool(default_pool: usize) -> usize {
+pub(super) fn truth_pool(default_pool: usize) -> usize {
     (2 * default_pool).clamp(TRUTH_POOL, MOST_TRUTH_POOL)
 }
 
@@ -543,9 +543,9 @@ fn neighbours(
         );
         let (lists, vectors) = near
             .into_iter()
-            .filter(|&(tid, _)| Some(tid) != query.row)
+            .filter(|&(_, tid, _)| Some(tid) != query.row)
             .take(TOP_K)
-            .filter_map(|(tid, list)| {
+            .filter_map(|(_, tid, list)| {
                 let vector = fetch.visible(
                     tid_of(tid),
                     meta.heap_attnum,

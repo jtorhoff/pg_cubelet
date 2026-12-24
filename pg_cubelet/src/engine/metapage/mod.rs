@@ -241,8 +241,9 @@ pub(crate) struct MetaPage {
     /// The `rescore_multiplier` reloption as given: `0` = not set.
     pub(crate) rescore_multiplier: u32,
     pub(crate) small_n_threshold: u32,
-    /// What the build's calibration found (`engine::calibrate`): the
-    /// probe count, the pool in rows, the number of sample
+    /// What the build's calibration found (`engine::calibrate`), or
+    /// `engine::recalibrate` since: the probe count for
+    /// [`Self::built_lists`], the pool in rows, the number of sample
     /// queries and their recall@10, and the `target_recall` it aimed
     /// at. All zero for a flat index and a table too small to
     /// calibrate.
@@ -276,7 +277,8 @@ pub(crate) struct MetaPage {
     /// [`bump_inserted_on_page`]'s return value.
     pub(crate) inserted_since_build: u32,
     /// Bumped by each directory change since the build (a split's
-    /// publish): [`read`] reloads a cached copy of another.
+    /// publish) and by [`set_calibration`]: [`read`] reloads a
+    /// cached copy of another.
     pub(crate) generation: u32,
     /// The lists the build trained, 0 for one too small to cluster
     /// ([`MetaPage::built_flat`]): the base
@@ -481,6 +483,19 @@ pub(crate) fn scaled_nprobe(
     let ratio = (f64::from(now) / f64::from(built)).sqrt();
 
     ((f64::from(calibrated) * ratio).ceil() as u32).min(now)
+}
+
+/// The probe count to store for `measured` to be what
+/// [`scaled_nprobe`] gives for `now` lists, or the least above it
+/// that it can give: a probe or two.
+pub(crate) fn unscaled_nprobe(
+    measured: u32,
+    built: u32,
+    now: u32,
+) -> u32 {
+    (1..=measured)
+        .find(|&n| scaled_nprobe(n, built, now) >= measured)
+        .unwrap_or(measured)
 }
 
 impl MetaPage {
@@ -1400,6 +1415,53 @@ impl SplitFields<'_> {
     }
 }
 
+/// Stores what `engine::recalibrate` found, `nprobe` as counted for
+/// `n_lists` lists. The generation moves with it, so that every
+/// backend's next scan reads the metapage again.
+pub(crate) fn set_calibration(
+    index: Index,
+    n_lists: u32,
+    found: &super::calibrate::Outcome,
+    target: f64,
+    source: QueriesSource,
+) {
+    let words = with_queries_source(
+        pack_calibration(
+            found.pool,
+            found.samples,
+            found.reached,
+            found.recall as f32,
+            target as f32,
+        ),
+        source,
+    );
+    let mut page = index.read(0, Lock::Exclusive);
+    let edited = buffer::try_write(
+        index,
+        [(&mut page, Image::Delta)],
+        |[image]| {
+            edit_raw(image.contents_mut(), |raw| {
+                raw.calib_nprobe = unscaled_nprobe(
+                    found.nprobe,
+                    raw.built_lists,
+                    n_lists,
+                );
+                raw.calib_pool_samples = words[0];
+                raw.calib_recall_bits = words[1];
+                raw.target_recall_bits = words[2];
+                raw.generation = raw.generation.wrapping_add(1);
+            })
+        },
+    );
+    if let Err(problem) = edited {
+        drop(page);
+        crate::engine::buffer::corrupt!(
+            index,
+            "pg_cubelet: corrupt metapage — {problem}"
+        );
+    }
+}
+
 /// Changes the split fields of the metapage whose image `contents`
 /// is (a registered GenericXLog image, block 0 held exclusively). The
 /// payload is decoded as [`read`] does, so only a page of this
@@ -1407,6 +1469,13 @@ impl SplitFields<'_> {
 pub(crate) fn edit_on_page<T>(
     contents: &mut [u8],
     edit: impl FnOnce(&mut SplitFields<'_>) -> T,
+) -> Result<T, String> {
+    edit_raw(contents, |raw| edit(&mut SplitFields(raw)))
+}
+
+fn edit_raw<T>(
+    contents: &mut [u8],
+    edit: impl FnOnce(&mut MetaPageRaw) -> T,
 ) -> Result<T, String> {
     let at = counter_offset(contents)?;
     debug_assert_eq!(
@@ -1419,7 +1488,7 @@ pub(crate) fn edit_on_page<T>(
     let Decoded::Readable(_, mut raw) = decode(payload) else {
         unreachable!("counter_offset decoded it") // internal
     };
-    let out = edit(&mut SplitFields(&mut raw));
+    let out = edit(&mut raw);
     *payload = raw.encode();
 
     Ok(out)

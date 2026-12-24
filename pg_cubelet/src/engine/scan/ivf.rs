@@ -181,17 +181,33 @@ fn rescore_candidates(
     (outcome, rows)
 }
 
+/// Cuts `found` to the best `pool` by estimate, in no order, and
+/// returns the worst of them: a further candidate must be below it.
 fn keep_best(
     found: &mut Vec<(Candidate, usize)>,
     pool: usize,
-) {
-    found.sort_by(|a, b| nan_last(a.0.est, b.0.est));
+) -> f32 {
+    if found.len() < pool {
+        return f32::INFINITY;
+    }
+    let (_, &mut (worst, _), _) = found
+        .select_nth_unstable_by(pool - 1, |a, b| {
+            nan_last(a.0.est, b.0.est)
+        });
     found.truncate(pool);
+
+    // As `CandBuf::trim_if_full`: a NaN bounds nothing.
+    if worst.est.is_nan() {
+        f32::INFINITY
+    } else {
+        worst.est
+    }
 }
 
-/// The live rows nearest `query`, best first, each with its list: the
-/// best `pool` candidates of the `probes` nearest lists, rescored
-/// (`engine::shadow`). No session setting applies, and
+/// The live rows nearest `query`, best first, each with its exact
+/// key and its list: the best `pool` candidates of the `probes`
+/// nearest lists, rescored (`engine::shadow`,
+/// `engine::recalibrate`). No session setting applies, and
 /// `cubelet.last_scan_stats()` keeps the last scan's.
 pub(crate) fn nearest(
     index: Index,
@@ -201,10 +217,12 @@ pub(crate) fn nearest(
     query: &[f32],
     probes: usize,
     pool: usize,
-) -> Vec<((u32, u16), usize)> {
+) -> Vec<(f32, (u32, u16), usize)> {
     let mut scorer = scorer(index, meta, query);
     let mut counters = ScanCounters::default();
     let mut found: Vec<(Candidate, usize)> = Vec::new();
+    let mut below = f32::INFINITY;
+    let pool = pool.max(1);
     for (entry, _) in directory
         .ranked(meta.metric, query)
         .into_iter()
@@ -216,7 +234,7 @@ pub(crate) fn nearest(
             directory.centroid(entry),
             directory.rotated(entry),
         );
-        let mut buf = CandBuf::best(pool);
+        let mut buf = CandBuf::best_below(pool, below);
         scan_list(
             index,
             directory.chain(entry),
@@ -231,7 +249,7 @@ pub(crate) fn nearest(
         );
         // Not every probed list's: there can be very many.
         if found.len() >= 2 * pool {
-            keep_best(&mut found, pool);
+            below = keep_best(&mut found, pool);
         }
     }
     keep_best(&mut found, pool);
@@ -255,7 +273,7 @@ pub(crate) fn nearest(
         .collect();
     rows.sort_by(|a, b| nan_last(a.0, b.0).then(a.1.cmp(&b.1)));
 
-    rows.into_iter().map(|(_, tid, list)| (tid, list)).collect()
+    rows
 }
 
 /// What an iterative mode-H scan carries between `amgettuple` calls:
@@ -619,4 +637,36 @@ pub(super) fn ivf_first_batch(
     };
 
     (first, more.map(More))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// As a sort by estimate would cut them, and no bound while the
+    /// pool is not full or a NaN is its worst.
+    #[test]
+    fn the_best_of_the_lists_are_kept() {
+        let of = |ests: &[f32]| -> Vec<(Candidate, usize)> {
+            ests.iter()
+                .enumerate()
+                .map(|(i, &est)| {
+                    let tid = (i as u32, 1);
+                    (Candidate { tid, est, lo: 0.0 }, i)
+                })
+                .collect()
+        };
+        let mut found = of(&[5.0, 1.0, f32::NAN, 3.0, 2.0, 4.0]);
+        assert_eq!(keep_best(&mut found, 3), 3.0);
+        let mut lists: Vec<usize> =
+            found.iter().map(|f| f.1).collect();
+        lists.sort_unstable();
+        assert_eq!(lists, [1, 3, 4]);
+
+        let mut few = of(&[1.0, 2.0]);
+        assert_eq!(keep_best(&mut few, 3), f32::INFINITY);
+        assert_eq!(few.len(), 2);
+        let mut nan = of(&[1.0, f32::NAN]);
+        assert_eq!(keep_best(&mut nan, 2), f32::INFINITY);
+    }
 }

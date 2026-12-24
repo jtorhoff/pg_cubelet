@@ -49,6 +49,14 @@ COMMENT ON FUNCTION cubelet.index_calibration(
     'build time, and the defaults its scans use. Example: SELECT * '
     'FROM cubelet.index_calibration(''items_embedding_cubelet_idx'')';
 
+COMMENT ON FUNCTION cubelet.recalibrate(
+    regclass
+) IS
+    'Measures anew the probe count a native index needs for its '
+    'target_recall and makes it the default, without a REINDEX. '
+    'Example: SELECT * FROM '
+    'cubelet.recalibrate(''items_embedding_cubelet_idx'')';
+
 COMMENT ON FUNCTION cubelet.schedule_maintenance(
     regclass, double precision
 ) IS
@@ -257,6 +265,20 @@ RETURNS NULL ON NULL INPUT
 LANGUAGE c /* Rust */
 AS $$MODULE_PATHNAME$$, $$maintenance_status_wrapper$$;
 
+-- pg_cubelet::cubelet::recalibrate
+CREATE FUNCTION cubelet.recalibrate(
+    idx regclass    /* PgRelation */
+)
+RETURNS TABLE (
+    old_nprobe int, /* Option < i32 > */
+    nprobe int,     /* Option < i32 > */
+    recall real,    /* Option < f32 > */
+    reached bool    /* Option < bool > */
+)
+RETURNS NULL ON NULL INPUT
+LANGUAGE c /* Rust */
+AS $$MODULE_PATHNAME$$, $$recalibrate_wrapper$$;
+
 -- pg_cubelet::cubelet::schedule_maintenance
 CREATE FUNCTION cubelet.schedule_maintenance(
     idx regclass,                         /* PgRelation */
@@ -316,6 +338,8 @@ AS $$MODULE_PATHNAME$$, $$install_opclasses_wrapper$$;
 -- the schedule could not be moved at its end.
 -- `inserted_since_build` and the records in the lists at
 -- the last test, NULL before one.
+-- `inserted_since_build` when the probe count was last
+-- measured, by the build (0) or by the worker.
 -- No rebuild before: one on this table, or this index's
 -- drop of an earlier copy, failed on what may pass.
 CREATE TABLE cubelet.index_maintenance (
@@ -344,6 +368,7 @@ CREATE TABLE cubelet.index_maintenance (
     rebuild_name name,
     tested_inserted bigint,
     tested_records bigint,
+    calibrated_inserted bigint NOT NULL DEFAULT 0,
     retry_after timestamp with time zone
 );
 

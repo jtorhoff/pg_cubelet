@@ -31,8 +31,9 @@ pub(super) struct MetaPageRaw {
     pub(super) code_bits: u32,
     pub(super) rescore_multiplier: u32,
     pub(super) small_n_threshold: u32,
-    /// The probe count the build calibrated (`engine::calibrate`), 0
-    /// when it did not.
+    /// The probe count calibrated (`engine::calibrate`,
+    /// `engine::recalibrate`), as for `built_lists` lists; 0 when
+    /// none was.
     pub(super) calib_nprobe: u32,
     pub(super) total_vectors: u32,
     pub(super) seed: u64,
@@ -65,7 +66,8 @@ pub(super) struct MetaPageRaw {
     pub(super) calib_recall_bits: u32,
     pub(super) target_recall_bits: u32,
     /// Bumped by each change to the directory after the build (a
-    /// split, `engine::split`): caches of an older one reload.
+    /// split, `engine::split`) and by a new calibration
+    /// (`engine::recalibrate`): caches of an older one reload.
     pub(super) generation: u32,
     /// The chain id the next new list chain gets; a build numbers
     /// its lists `1..=n_lists`.

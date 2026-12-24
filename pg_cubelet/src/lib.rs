@@ -291,7 +291,9 @@ mod cubelet {
     /// the defaults its scans use. `nprobe` and `pool` are what an
     /// unfiltered scan uses with no session override (`NULL` for a
     /// flat index). `calib_nprobe`, `calib_pool`, `calib_recall` and
-    /// `calib_samples` are what the build measured: the cheapest pair
+    /// `calib_samples` are what the build measured, or
+    /// `cubelet.recalibrate` since (`calib_nprobe` for as many lists
+    /// as the build made, `nprobe` for those now): the cheapest pair
     /// on its grid whose recall@10 on `calib_samples` held-out rows
     /// reached `target_recall` (`NULL` and `0` when nothing was
     /// measured: a table below 500 rows keeps the fallback defaults).
@@ -328,13 +330,43 @@ mod cubelet {
         TableIterator::once(crate::maintain::index_calibration(index))
     }
 
+    /// Measures anew the probe count that pg_cubelet index `idx`, as
+    /// it is now, needs for its `target_recall`, and makes it the
+    /// default of its scans, without a REINDEX. For an index whose
+    /// recall has fallen since the build (rows of new topics) or
+    /// whose `target_recall` was changed. The lists and the pool
+    /// stay. `old_nprobe` and `nprobe`: the default before and now.
+    /// `recall`: recall@10 at `nprobe` on rows of the table or
+    /// `calibration_queries`. `reached`: whether it is the target,
+    /// with the margin a build keeps. An index it cannot measure (a
+    /// flat one, one of under 500 records) keeps its count, with a
+    /// NOTICE. 55P03 while the table is locked. The table's owner
+    /// only.
+    #[pg_extern]
+    #[allow(clippy::type_complexity)]
+    fn recalibrate(
+        idx: PgRelation
+    ) -> TableIterator<
+        'static,
+        (
+            name!(old_nprobe, Option<i32>),
+            name!(nprobe, Option<i32>),
+            name!(recall, Option<f32>),
+            name!(reached, Option<bool>),
+        ),
+    > {
+        TableIterator::once(crate::maintain::recalibrate(idx))
+    }
+
     /// Schedules `idx` (a pg_cubelet index) for worker-driven
     /// maintenance: with `cubelet.auto_maintain` on, the background
     /// worker REINDEXes it once its searches since the last build
     /// have read `debt_threshold` rebuilds' worth of records more
     /// than a fresh index's would (`cubelet.index_overread`):
     /// `CONCURRENTLY` unless `cubelet.maintain_concurrently` is off.
-    /// `'infinity'`: never, but for an index built flat, split since
+    /// It also measures the index's probe count anew, as
+    /// `cubelet.recalibrate` does, once a tenth of the rows are new.
+    /// `'infinity'`: neither, but for an index built flat, split since
     /// or not, which is rebuilt once grown to twice its
     /// `small_n_threshold`. Re-running it
     /// updates the threshold and clears any park (see `maintain`).

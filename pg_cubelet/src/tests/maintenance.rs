@@ -1829,12 +1829,12 @@ fn the_overread_tests_neighbours_are_the_nearest() {
         let got: Vec<i64> = found
             .iter()
             .take(10)
-            .map(|((block, offset), _)| {
+            .map(|(_, (block, offset), _)| {
                 ids[&format!("{block}:{offset}")]
             })
             .collect();
         assert_eq!(got, nearest_ids(table, query, 10, true));
-        for (&id, &(_, list)) in got.iter().zip(&found) {
+        for (&id, &(.., list)) in got.iter().zip(&found) {
             let row = &rows[id as usize - 1];
             let ranked = directory.ranked(Metric::L2, row);
             assert_eq!(list, ranked[0].0, "row {id}");

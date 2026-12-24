@@ -59,6 +59,9 @@
 //! [`index_drift`] is reported, not a trigger: writes alone cost
 //! nothing.
 //!
+//! Between rebuilds a check measures the probe count anew as rows
+//! come in ([`recalibrate`]).
+//!
 //! ## Failure handling
 //! Each attempt runs in `cubelet._maintenance_attempt`, whose
 //! plpgsql `EXCEPTION` block is a subtransaction: a Rust-level
@@ -79,6 +82,7 @@ mod debt;
 mod inspect;
 mod leftovers;
 mod outgrown;
+mod recalibrate;
 mod round;
 mod table;
 
@@ -90,6 +94,7 @@ pub(crate) use self::{
     inspect::{
         index_calibration, index_drift, index_format, index_overread,
     },
+    recalibrate::recalibrate,
     round::{Checked, begin_round, check, unless_held},
 };
 #[cfg(feature = "pg_test")]

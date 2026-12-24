@@ -96,10 +96,18 @@ impl CandBuf {
 
     /// Keeps the best `cap` by estimate (`cap` at least 1).
     pub(crate) fn best(cap: usize) -> CandBuf {
+        CandBuf::best_below(cap, f32::INFINITY)
+    }
+
+    /// [`best`](Self::best) of those with an estimate below `theta`.
+    pub(crate) fn best_below(
+        cap: usize,
+        theta: f32,
+    ) -> CandBuf {
         CandBuf {
             cands: Vec::new(),
             cap: cap.max(1),
-            theta: f32::INFINITY,
+            theta,
         }
     }
 

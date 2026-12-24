@@ -73,6 +73,9 @@ pub(crate) enum Purpose {
     /// `cubelet.index_overread`'s shadow test (`engine::shadow`) of
     /// this index: a WARNING.
     Test(pg_sys::Oid),
+    /// `cubelet.recalibrate` of this index: a WARNING, and it
+    /// calibrates on table rows.
+    Recalibrate(pg_sys::Oid),
     /// The maintenance worker's, a WARNING too. It scans a table's
     /// own rows ([`scan`]) and refuses the rest: SQL may run
     /// functions its owner wrote, a view's or those the planner
@@ -81,6 +84,9 @@ pub(crate) enum Purpose {
     /// catch of an error would keep such code from holding up or
     /// ending the worker, which serves every owner.
     WorkerTest(pg_sys::Oid),
+    /// The worker's calibration (`maintain::recalibrate`), read as a
+    /// test's: a WARNING, and the index keeps its probe count.
+    WorkerCalibration(pg_sys::Oid),
 }
 
 /// `index`'s name for a message and its SQL, quoted; `...` if it is
@@ -107,6 +113,26 @@ fn report(
              this; fix or restore the table and REINDEX to \
              calibrate on it again."
                 .to_string(),
+        ),
+        Purpose::Recalibrate(index) => (
+            "calibrating on table rows instead".to_string(),
+            format_sql(
+                "ALTER INDEX %s RESET (calibration_queries) stops \
+                 this; fix or restore the table and run it again to \
+                 calibrate on it.",
+                &[&index_name(index)],
+            ),
+        ),
+        Purpose::WorkerCalibration(index) => (
+            "the index keeps its probe count".to_string(),
+            format_sql(
+                "fix or restore the table: the worker reads it again \
+                 once a tenth of the rows are new. SELECT * FROM \
+                 cubelet.recalibrate(%L) does so now, and ALTER INDEX \
+                 %s RESET (calibration_queries) has it calibrate on \
+                 table rows.",
+                &[&index_name(index), &index_name(index)],
+            ),
         ),
         Purpose::Test(index) | Purpose::WorkerTest(index) => {
             let index = index_name(index);
@@ -740,7 +766,9 @@ fn fetch(
     {
         return Err(missing());
     }
-    if let Purpose::WorkerTest(index) = purpose {
+    if let Purpose::WorkerTest(index)
+    | Purpose::WorkerCalibration(index) = purpose
+    {
         // Checked again under a snapshot taken after the lock: the
         // statement's may miss DDL committed before it.
         return crate::pg::with_latest_snapshot(|| {

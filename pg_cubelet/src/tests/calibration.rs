@@ -1190,3 +1190,314 @@ fn native_calib_seed_unnormalised_128_l2_reaches_the_target_on_fresh_queries()
     let runs = calib_seed_runs("unnormalised_128_l2", &seeds);
     calib_assert_seed_sweep("unnormalised 128-d L2", &runs, 4);
 }
+
+/// `cubelet.recalibrate(index)`: the probe counts before and now,
+/// the recall and whether it is the target.
+fn recalibrated(
+    index: &str
+) -> (Option<i32>, Option<i32>, Option<f32>, Option<bool>) {
+    Spi::connect(|client| {
+        let row = client
+            .select(
+                "SELECT * FROM cubelet.recalibrate($1::REGCLASS)",
+                None,
+                &[index.into()],
+            )
+            .expect("recalibrate")
+            .next()
+            .expect("one row");
+
+        (
+            row.get_by_name("old_nprobe").unwrap(),
+            row.get_by_name("nprobe").unwrap(),
+            row.get_by_name("recall").unwrap(),
+            row.get_by_name("reached").unwrap(),
+        )
+    })
+}
+
+/// A new `target_recall` holds without a REINDEX: scans at once
+/// probe the lists it takes, their recall is what was measured, and
+/// the lists, the pool and the drift count stay.
+#[pg_test]
+fn recalibrate_finds_the_probe_count_a_new_target_takes() {
+    let n = 8_000;
+    let table = "recal_target";
+    let vectors = calib_uniform(0x4EC, n + 1_000, 16);
+    let queries = calib_uniform(0x4ED, 100, 16);
+    rq_table(table, 16, "");
+    rq_load(table, 1, &vectors[..n], None);
+    let index =
+        rq_index(table, RQ_L2, "", "seed = 5, target_recall = 0.6");
+    let built = calib_of(&index);
+    rq_load(table, n as i64 + 1, &vectors[n..], None);
+    let drift = drift_of(&index);
+    // This backend's cached copy is to go.
+    calib_scan_stats(table, "", &queries[0]);
+
+    let set = |target: f64| {
+        Spi::run(&format_sql(
+            "ALTER INDEX %I SET (target_recall = %L)",
+            &[&index, &target],
+        ))
+        .expect("alter index");
+    };
+    set(0.95);
+    let (old, now, recall, reached) = recalibrated(&index);
+    let more = now.expect("a probe count");
+    assert_eq!((old, reached), (built.nprobe, Some(true)));
+    assert!(more > old.unwrap() + 2, "{old:?}, then {more}");
+    assert!(recall.unwrap() >= 0.95, "{recall:?}");
+    let row = calib_of(&index);
+    assert_eq!(
+        (row.nprobe, row.calib_recall, row.target_recall),
+        (now, recall, Some(0.95))
+    );
+    assert_eq!(row.calib_samples, 300);
+    assert_eq!(row.pool, built.pool);
+    assert_eq!(drift_of(&index), drift);
+
+    let (probed, _) = calib_scan_stats(table, "", &queries[0]);
+    assert_eq!(probed, more, "the next scan");
+    let literals = calib_literals(&queries);
+    let exact = rq_exact(table, RQ_L2, "", &literals, 10);
+    let found = rq_via_index(table, RQ_L2, "", &literals, 10);
+    let got = pooled_recall(&exact, &found);
+    assert!(got >= 0.95 - CALIB_TOLERANCE, "recall {got}");
+
+    // And down again.
+    set(0.6);
+    let (old, less, ..) = recalibrated(&index);
+    assert_eq!(old, Some(more));
+    assert!(less.unwrap() < more, "{more}, then {less:?}");
+}
+
+/// The count is measured with the lists there are, and stored for
+/// those the build trained: once VACUUM has split some, a scan
+/// probes what was measured, or a list or two more.
+#[pg_test]
+fn recalibrate_counts_the_lists_vacuum_split() {
+    let table = "recal_split";
+    let vectors = calib_uniform(0x4EE, 12_000, 16);
+    rq_table(table, 16, "");
+    rq_load(table, 1, &vectors[..2_000], None);
+    let index = rq_index(table, RQ_L2, "", "seed = 5");
+    rq_load(table, 2_001, &vectors[2_000..], None);
+    vacuum_pass(&index, table, true);
+    let meta = index_meta(&index);
+    assert!(meta.n_lists > meta.built_lists, "no list was split");
+
+    let (_, now, recall, reached) = recalibrated(&index);
+    let now = now.expect("a probe count");
+    assert_eq!(reached, Some(true));
+    assert!(recall.unwrap() >= 0.95, "{recall:?}");
+    let needed = {
+        use crate::engine::{
+            buffer::OpenIndex, heap::OpenTable, recalibrate::measure,
+        };
+        let oid = am_format_oid(&index);
+        let heap = OpenTable::of_index_if_free(oid).expect("free");
+        let open = OpenIndex::open_if_free(oid).expect("free");
+        // This test's own snapshot is older than the rows.
+        crate::pg::with_latest_snapshot(|| {
+            measure(
+                open.index(),
+                heap.heap(),
+                &index_meta(&index),
+                0.95,
+                None,
+            )
+        })
+        .expect("measured")
+        .nprobe as i32
+    };
+    assert!(
+        (needed..=needed + 2).contains(&now),
+        "{needed} lists needed, {now} probed"
+    );
+    let row = calib_of(&index);
+    assert_eq!(row.nprobe, Some(now));
+    assert!(row.calib_nprobe.unwrap() < now, "{row:?}");
+    assert_eq!(index_meta(&index).n_lists, meta.n_lists);
+    let (probed, _) = calib_scan_stats(table, "", &vectors[0]);
+    assert_eq!(probed, now);
+    // Another is of the same lists and rows.
+    assert_eq!(
+        recalibrated(&index),
+        (Some(now), Some(now), recall, reached)
+    );
+}
+
+/// It measures on `calibration_queries` where set, and says so when
+/// it cannot.
+#[pg_test]
+fn recalibrate_draws_the_calibration_queries() {
+    let table = "recal_queries";
+    rq_table(table, 16, "");
+    rq_load(table, 1, &calib_uniform(0x4EF, 4_000, 16), None);
+    let index = rq_index(table, RQ_L2, "", "seed = 5");
+    rq_table("recal_q", 16, "");
+    rq_load("recal_q", 1, &calib_uniform(0x4F0, 120, 16), None);
+    let source = || {
+        Spi::get_two_with_args::<String, i32>(
+            r#"
+                SELECT
+                    queries_source,
+                    queries_count
+                FROM cubelet.index_calibration($1::REGCLASS)
+            "#,
+            &[index.as_str().into()],
+        )
+        .expect("index_calibration")
+    };
+    Spi::run(&format_sql(
+        "ALTER INDEX %I SET (calibration_queries = 'public.recal_q')",
+        &[&index],
+    ))
+    .expect("alter index");
+    recalibrated(&index);
+    assert_eq!(source(), (Some("table".into()), Some(120)));
+
+    Spi::run("DROP TABLE recal_q").expect("drop the queries");
+    let (_, warnings) = capture_warnings(|| recalibrated(&index));
+    assert!(
+        warnings.iter().any(|w| {
+            w.contains("calibrating on table rows instead")
+        }),
+        "{warnings:?}"
+    );
+    assert_eq!(source(), (Some("fallback".into()), Some(0)));
+}
+
+/// A flat index has no probe count, and one of few rows keeps its
+/// own; neither is an error, for a loop over every index.
+#[pg_test]
+fn recalibrate_leaves_what_it_cannot_measure() {
+    calib_clustered_table("recal_flat", 16, 300, 0xF1);
+    let flat = rq_index("recal_flat", RQ_L2, "", "seed = 1");
+    let (got, notices) = capture_notices(|| recalibrated(&flat));
+    assert_eq!(got, (None, None, None, None));
+    assert!(
+        notices.iter().any(|n| n.contains("it is flat")),
+        "{notices:?}"
+    );
+
+    calib_clustered_table("recal_tiny", 16, 400, 0xF2);
+    let tiny = rq_index(
+        "recal_tiny",
+        RQ_L2,
+        "",
+        "seed = 1, small_n_threshold = 100",
+    );
+    let before = calib_of(&tiny);
+    let (got, notices) = capture_notices(|| recalibrated(&tiny));
+    assert_eq!(got, (before.nprobe, before.nprobe, None, None));
+    assert!(
+        notices.iter().any(|n| n.contains("400 records")),
+        "{notices:?}"
+    );
+    assert_eq!(calib_of(&tiny), before);
+}
+
+/// It writes the metapage, which a standby and a read-only
+/// transaction must not.
+#[pg_test]
+fn recalibrate_refuses_a_read_only_transaction() {
+    calib_clustered_table("recal_ro", 16, 1_500, 0xF3);
+    let index = rq_index("recal_ro", RQ_L2, "", "seed = 1");
+    Spi::run("SET TRANSACTION READ ONLY").expect("read only");
+    let error = error_of(|| {
+        recalibrated(&index);
+    });
+    assert_sql_error(&error, "25006", &["cubelet.recalibrate()"]);
+}
+
+/// The maintenance worker measures the count anew once a tenth of
+/// the rows are new, and only then; not at a threshold of infinity.
+#[pg_test]
+fn a_round_recalibrates_after_a_tenth_of_new_rows() {
+    let table = "recal_round";
+    let vectors = calib_uniform(0x4F1, 5_000, 16);
+    rq_table(table, 16, "");
+    rq_load(table, 1, &vectors[..4_000], None);
+    let index =
+        rq_index(table, RQ_L2, "", "seed = 5, target_recall = 0.6");
+    let built = calib_of(&index);
+    let schedule = |threshold: &str| {
+        Spi::run_with_args(
+            r#"
+                SELECT cubelet.schedule_maintenance($1::REGCLASS,
+                    $2::DOUBLE PRECISION)
+            "#,
+            &[index.as_str().into(), threshold.into()],
+        )
+        .expect("schedule");
+    };
+    schedule("infinity");
+    Spi::run(&format_sql(
+        "ALTER INDEX %I SET (target_recall = 0.95)",
+        &[&index],
+    ))
+    .expect("alter index");
+    // 444 of 4,444 rows are a tenth.
+    rq_load(table, 4_001, &vectors[4_000..4_500], None);
+    assert_eq!(crate::maintain::run_round(), 0);
+    assert_eq!(calib_of(&index), built, "infinity");
+
+    schedule("1");
+    assert_eq!(crate::maintain::run_round(), 0);
+    let first = calib_of(&index);
+    assert_eq!(first.target_recall, Some(0.95));
+    assert!(first.nprobe > built.nprobe, "{first:?}");
+
+    let generation = || index_meta(&index).generation;
+    let then = generation();
+    rq_load(table, 4_501, &vectors[4_500..4_600], None);
+    assert_eq!(crate::maintain::run_round(), 0);
+    assert_eq!(generation(), then, "100 rows are no tenth");
+    rq_load(table, 4_601, &vectors[4_600..], None);
+    assert_eq!(crate::maintain::run_round(), 0);
+    assert_ne!(generation(), then, "500 rows are");
+}
+
+/// Queries the worker does not read (a view's) leave the count:
+/// rows of the table would measure another.
+#[pg_test]
+fn a_round_keeps_the_count_without_its_queries() {
+    let table = "recal_view";
+    let vectors = calib_uniform(0x4F2, 5_000, 16);
+    rq_table(table, 16, "");
+    rq_load(table, 1, &vectors[..4_000], None);
+    rq_table("recal_vq", 16, "");
+    rq_load("recal_vq", 1, &calib_uniform(0x4F3, 100, 16), None);
+    Spi::run(
+        r#"
+            CREATE VIEW recal_view_q AS
+            SELECT embedding
+            FROM recal_vq
+        "#,
+    )
+    .expect("create view");
+    let index = rq_index(
+        table,
+        RQ_L2,
+        "",
+        "seed = 5, calibration_queries = 'public.recal_view_q'",
+    );
+    let built = calib_of(&index);
+    Spi::run_with_args(
+        "SELECT cubelet.schedule_maintenance($1::REGCLASS)",
+        &[index.as_str().into()],
+    )
+    .expect("schedule");
+    rq_load(table, 4_001, &vectors[4_000..], None);
+
+    let (_, warnings) = capture_warnings(crate::maintain::run_round);
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("the index keeps its probe count")),
+        "{warnings:?}"
+    );
+    assert_eq!(calib_of(&index), built);
+}

@@ -24,6 +24,12 @@
 //! One that reads every list for a selective filter (mode L), which
 //! no rebuild speeds up, is too: Postgres keeps one count.
 //!
+//! A round also measures the probe count anew once a tenth of the
+//! rows are new since that was last done ([`recalibrate`]), whether
+//! anything searched or not: recall falls with rows of new topics,
+//! by 0.3 to 0.8 points on average for each tenth of them (wiki_dpr,
+//! SIFT), and no debt shows it.
+//!
 //! Work is counted in scanned codes, as calibration counts it, and
 //! kept in rebuilds of the table as it was when it was done: the
 //! rows counted between two tests rise with every update.
@@ -39,6 +45,7 @@ use std::{
 
 use pgrx::{prelude::*, spi::Spi};
 
+use super::recalibrate;
 use crate::{
     engine::{
         buffer::{Index, OpenIndex},
@@ -54,8 +61,8 @@ use crate::{
 
 /// Search work, in rebuilds, between two tests.
 const TEST_AFTER: f64 = 2.0;
-/// The share of the rows new since the last test that makes another
-/// worthwhile.
+/// The share of the rows new since the last test, or calibration,
+/// that makes another worthwhile.
 const CHANGED: f64 = 0.1;
 /// At most this share of new rows leaves a first reading a fresh
 /// index's.
@@ -65,7 +72,8 @@ const FRESH_SHARE: f64 = 0.05;
 const NOISE: f64 = 0.05;
 const NOISE_OF_ROWS: f64 = 0.10;
 
-/// What the tests of a round may take together: once they have, the
+/// What the tests and calibrations of a round may take together:
+/// once they have, the
 /// rest wait for the next round, first in turn there. A round
 /// rebuilds what is due only after its checks, so the many indexes
 /// of one owner, each with a costly table of queries, would hold up
@@ -191,6 +199,9 @@ struct Ledger {
     /// Rows inserted since the build, and records in the lists, at
     /// the last test; `None` before one.
     tested: Option<(i64, i64)>,
+    /// Rows inserted since the build when the probe count was last
+    /// measured: 0, the build's, until a round does.
+    calibrated: i64,
 }
 
 impl Ledger {
@@ -264,6 +275,16 @@ impl Ledger {
         let new = (load.inserted - inserted) as f64;
 
         self.untested >= TEST_AFTER && new >= CHANGED * load.rows
+    }
+
+    /// Whether this round measures the probe count anew.
+    fn wants_calibration(
+        &self,
+        load: &Load,
+    ) -> bool {
+        let new = (load.inserted - self.calibrated) as f64;
+
+        new >= CHANGED * load.rows
     }
 
     /// Queries that read the zero cannot be read now: puts the test
@@ -343,7 +364,8 @@ fn stored(index_relid: pg_sys::Oid) -> Option<Stored> {
                         put_off,
                         timeline,
                         tested_inserted,
-                        tested_records
+                        tested_records,
+                        calibrated_inserted
                     FROM cubelet.index_maintenance
                     WHERE
                         index_relid::OID = $1
@@ -369,6 +391,10 @@ fn stored(index_relid: pg_sys::Oid) -> Option<Stored> {
                 put_off: crate::spi::col(&row, "put_off"),
                 timeline: crate::spi::col(&row, "timeline"),
                 tested: inserted.zip(records),
+                calibrated: crate::spi::col(
+                    &row,
+                    "calibrated_inserted",
+                ),
             },
         })
     })
@@ -393,7 +419,8 @@ fn store(
                 tested_inserted = $9,
                 tested_records = $10,
                 put_off = $11,
-                timeline = $12
+                timeline = $12,
+                calibrated_inserted = $13
             WHERE
                 index_relid::OID = $1
         "#,
@@ -410,14 +437,15 @@ fn store(
             ledger.tested.map(|(_, records)| records).into(),
             ledger.put_off.into(),
             ledger.timeline.into(),
+            ledger.calibrated.into(),
         ],
     )
     .expect("pg_cubelet: storing a search ledger failed");
 }
 
 /// Implements `cubelet._settle_debt`, for the worker's attempt:
-/// brings `index_relid`'s ledger up to date, testing the index if it
-/// is time, and says whether a rebuild is due. False with no
+/// brings `index_relid`'s ledger up to date, testing the index and
+/// measuring its probe count anew if it is time, and says whether a rebuild is due. False with no
 /// schedule and at a threshold of infinity, which nothing reaches.
 /// `None`, and nothing changed, while a lock on the table or the
 /// index would make it wait: a later round charges the searches.
@@ -452,15 +480,21 @@ pub(crate) fn settle_debt(
     ledger.count_from(searches, pg::timeline());
     let load = load(index, &meta, searches, ledger.tested);
     ledger.charge(&load);
-    let tested = ledger.wants_test(&load)
+    let tests = ledger.wants_test(&load);
+    let calibrates = ledger.wants_calibration(&load);
+    let its_turn = (tests || calibrates)
         && TURNS.with_borrow_mut(|turns| {
             turns.takes(index_relid, tests_per_round())
         });
-    if tested {
-        let _spends = Spends(Instant::now());
+    let _spends = its_turn.then(|| Spends(Instant::now()));
+    if its_turn && tests {
         test_into(&mut ledger, &load, &table, index, &meta);
     }
     let due = ledger.debt >= stored.threshold;
+    // A rebuild calibrates.
+    if its_turn && calibrates && !due {
+        calibrate_into(&mut ledger, &load, &table, index, &meta);
+    }
     if !(due && rebuild) {
         store(index_relid, file, &ledger);
     }
@@ -497,6 +531,47 @@ fn test_into(
     }
     let real_queries = source == QueriesSource::Table;
     ledger.take(reading.ok(), real_queries, load);
+}
+
+/// Measures the probe count of `index` anew. Kept where its
+/// `calibration_queries` cannot be read: rows of the table would
+/// measure another, and mostly a lower one.
+fn calibrate_into(
+    ledger: &mut Ledger,
+    load: &Load,
+    table: &OpenTable,
+    index: Index,
+    meta: &MetaPage,
+) {
+    ledger.calibrated = load.inserted;
+    let (queries, source) = draw_queries(
+        table,
+        index,
+        meta,
+        Purpose::WorkerCalibration(index.oid()),
+    );
+    if source == QueriesSource::Fallback {
+        return;
+    }
+    let (schema, name) =
+        pg::relation_name(index.oid()).unwrap_or_default();
+    let name = crate::spi::format_sql("%I.%I", &[&schema, &name]);
+    match recalibrate::measure_anew(
+        table, index, meta, queries, source,
+    ) {
+        Ok(new) if new.nprobe != new.old => log!(
+            "pg_cubelet: index {name} now probes {} lists, not {}: \
+             recall@10 {:.3} on {} queries",
+            new.nprobe,
+            new.old,
+            new.found.recall,
+            new.found.samples
+        ),
+        Ok(_) => {}
+        Err(why) => log!(
+            "pg_cubelet: index {name} keeps its probe count: {why}"
+        ),
+    }
 }
 
 fn log_untestable(
@@ -730,6 +805,18 @@ mod tests {
         // No search, no debt.
         ledger.charge(&at(5_000, 900));
         assert!(close(ledger.debt, 1.0), "{ledger:?}");
+    }
+
+    /// A tenth of the rows, searched or not, since the build or the
+    /// last one.
+    #[test]
+    fn a_calibration_waits_for_new_rows_alone() {
+        let mut ledger = Ledger::opened(0, 1);
+        assert!(!ledger.wants_calibration(&at(9_999, 99)));
+        assert!(ledger.wants_calibration(&at(0, 100)));
+        ledger.calibrated = 100;
+        assert!(!ledger.wants_calibration(&at(0, 199)));
+        assert!(ledger.wants_calibration(&at(0, 200)));
     }
 
     #[test]
