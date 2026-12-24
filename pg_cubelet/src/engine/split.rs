@@ -105,7 +105,7 @@ use super::{
     distance,
     heap::{Heap, SplitRead, tid_of},
     metapage::{self, INVALID_BLOCK, MetaPage, SplitFields},
-    metric::{Metric, exact_key},
+    metric::{Metric, exact_key, in_index_space},
     options::{self, MAX_N_LISTS},
     pages::{self, Geometry, ListBody, ListPage, ListRecord},
     rabitq,
@@ -916,18 +916,6 @@ fn sample_cap(dim: usize) -> usize {
 
     (crate::pg::vacuum_work_mem_bytes() / 2 / per_row)
         .max(4 * MIN_SPLIT_ROWS)
-}
-
-/// `x` as the index encodes it: unit for cosine.
-fn in_index_space(
-    metric: Metric,
-    mut x: Vec<f32>,
-) -> Vec<f32> {
-    if metric == Metric::Cosine {
-        distance::normalize(&mut x);
-    }
-
-    x
 }
 
 /// The squared L2 distance the split decides by: the partition

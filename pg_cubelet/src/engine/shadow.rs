@@ -43,7 +43,7 @@ use super::{
     groups::MIN_LISTS,
     kmeans::{KMeans, MAX_BATCH_ROWS, batch_lists, default_n_lists},
     metapage::{self, INVALID_BLOCK, MetaPage},
-    metric::{Metric, normalise_into},
+    metric::{Metric, in_index_space},
     options::{Options, build_parallelism},
     rng::{SplitMix64, domain},
     scan::{cached_directory, nearest},
@@ -497,22 +497,9 @@ fn read_rows(
                     meta.heap_attnum,
                     meta.dim as usize,
                 )
-                .map(|v| (row, in_partition_space(meta.metric, v)))
+                .map(|v| (row, in_index_space(meta.metric, v)))
         })
         .collect()
-}
-
-fn in_partition_space(
-    metric: Metric,
-    vector: Vec<f32>,
-) -> Vec<f32> {
-    if metric != Metric::Cosine {
-        return vector;
-    }
-    let mut unit = Vec::new();
-    normalise_into(&vector, &mut unit);
-
-    unit
 }
 
 /// The queries' true neighbours: the lists that hold them, and their
@@ -565,7 +552,7 @@ fn neighbours(
                     meta.dim as usize,
                 )?;
 
-                Some((list, in_partition_space(meta.metric, vector)))
+                Some((list, in_index_space(meta.metric, vector)))
             })
             .unzip();
         found.lists.push(lists);
@@ -836,19 +823,6 @@ mod tests {
             [(100, 400), (1_000, 2_000), (100_000, 4_000)]
         {
             assert_eq!(truth_pool(default), pool);
-        }
-    }
-
-    /// As a build partitions them: cosine's rows by direction alone.
-    #[test]
-    fn a_cosine_test_reads_unit_vectors() {
-        let row = || vec![30.0, 0.0, -40.0];
-        let unit = in_partition_space(Metric::Cosine, row());
-        for (got, want) in unit.iter().zip([0.6f32, 0.0, -0.8]) {
-            assert!((got - want).abs() < 1e-6, "{unit:?}");
-        }
-        for metric in [Metric::L2, Metric::Ip] {
-            assert_eq!(in_partition_space(metric, row()), row());
         }
     }
 

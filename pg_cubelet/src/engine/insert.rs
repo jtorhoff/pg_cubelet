@@ -90,8 +90,9 @@ use pgrx::prelude::*;
 use super::{
     buffer::{self, Image, Index, Lock},
     chain::{Chain, ChainRef, Walker},
+    distance,
     metapage::{self, FlatRows, Format, INVALID_BLOCK, MetaPage},
-    metric::{Metric, first_non_finite, normalise_into},
+    metric::{Metric, first_non_finite},
     pages::{self, ListBody, ListPage, ListRecord},
     rabitq, scan,
 };
@@ -136,9 +137,10 @@ pub(crate) fn insert_row(
     // Encoded relative to its list's centroid; the unit vector for
     // cosine, as the build.
     let rotation = scan::cached_rotation(idx, meta);
-    let mut unit = Vec::new();
+    let mut unit;
     let x: &[f32] = if meta.metric == Metric::Cosine {
-        normalise_into(&vector, &mut unit);
+        unit = vector.clone();
+        distance::normalize(&mut unit);
         &unit
     } else {
         &vector

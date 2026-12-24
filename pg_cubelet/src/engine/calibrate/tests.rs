@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use crate::engine::{
     kmeans::KMeans,
     metapage::INVALID_BLOCK,
-    metric::{exact_distance, normalise_into},
+    metric::{exact_distance, in_index_space},
     options::fallback_nprobe,
     pages::{ListBody, ListRecord, list_entries_per_page},
     rabitq::{self, Code, EncodeScratch},
@@ -363,8 +363,7 @@ fn fixture_of(
         metric,
         seed,
     };
-    let (mut scratch, mut unit) =
-        (EncodeScratch::default(), Vec::new());
+    let mut scratch = EncodeScratch::default();
     let mut code = Code {
         bits: Vec::new(),
         rnorm: 0.0,
@@ -374,15 +373,10 @@ fn fixture_of(
     for (row, v) in vectors.iter().enumerate() {
         let cluster = km.assign(v, metric);
         f.lists[cluster].push(row as u32);
-        let x: &[f32] = if metric == Metric::Cosine {
-            normalise_into(v, &mut unit);
-            &unit
-        } else {
-            v
-        };
+        let x = in_index_space(metric, v.to_vec());
         rabitq::encode_into(
             &rotation,
-            x,
+            &x,
             &km.centroids[cluster],
             &mut scratch,
             &mut code,
@@ -693,14 +687,8 @@ fn naive_hits_without(
     not_truth: &[u32],
 ) -> usize {
     let rotation = Rotation::new(f.seed, query.len());
-    let mut unit = Vec::new();
-    let q: &[f32] = if f.metric == Metric::Cosine {
-        normalise_into(query, &mut unit);
-        &unit
-    } else {
-        query
-    };
-    let ptq = rotation.apply(q);
+    let q = in_index_space(f.metric, query.to_vec());
+    let ptq = rotation.apply(&q);
     let mut ranked: Vec<(usize, f32)> = f
         .centroids
         .iter()
@@ -716,7 +704,7 @@ fn naive_hits_without(
         let ptc = rotation.apply(centroid);
         let prep = rabitq::prepare_query(
             f.metric,
-            q,
+            &q,
             &ptq,
             centroid,
             &ptc,

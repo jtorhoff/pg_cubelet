@@ -7,11 +7,11 @@ use std::thread;
 use pgrx::prelude::*;
 
 use crate::engine::{
-    calibrate,
+    calibrate, distance,
     groups::{self, Groups},
     heap::ScanRange,
     kmeans::KMeans,
-    metric::{Metric, normalise_into},
+    metric::Metric,
     pages::{self, ListRecord},
     rabitq::{self, Code, EncodeScratch},
     rotation::Rotation,
@@ -266,7 +266,9 @@ fn assign_chunk(
     }
     for (&row, &cluster) in rows.iter().zip(&clusters) {
         let x: &[f32] = if metric == Metric::Cosine {
-            normalise_into(row, &mut unit);
+            unit.clear();
+            unit.extend_from_slice(row);
+            distance::normalize(&mut unit);
             &unit
         } else {
             row
