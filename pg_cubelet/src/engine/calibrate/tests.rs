@@ -11,6 +11,12 @@ use crate::engine::{
     testkit::{self as tk, MixtureSpec},
 };
 
+thread_local! {
+    /// Pairs the exact pass ranked on this thread.
+    pub(super) static RANKED: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 fn stats_at(permille: u32) -> Stats {
     let total = 10 * permille;
     let (base, extra) =
@@ -794,6 +800,207 @@ fn exact_pass_fed_in_uneven_batches_equals_the_one_shot_pass() {
                 pass.finish(),
                 want,
                 "{metric:?}, {workers} workers"
+            );
+        }
+    }
+}
+
+/// Vectors of `dim` components around `centre`, `spread` wide.
+fn spread_rows(
+    rng: &mut tk::Rng,
+    rows: usize,
+    dim: usize,
+    centre: f32,
+    spread: f32,
+) -> Vec<Vec<f32>> {
+    (0..rows)
+        .map(|_| {
+            (0..dim)
+                .map(|_| {
+                    let unit = rng.below(1 << 20) as f32
+                        / (1 << 19) as f32
+                        - 1.0;
+                    centre + spread * unit
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// Rows whose keys say little or nothing: far from the origin, so
+/// close that rounding orders them, with products that underflow or
+/// overflow, zero, and one of each among the others. At lengths with
+/// and without a tail, and rows and queries that fill no tile.
+#[test]
+fn screened_neighbours_equal_a_brute_force_ranking_where_keys_fail() {
+    let mut rng = tk::Rng::new(23);
+
+    for dim in [1usize, 3, 8, 45] {
+        let shapes = [
+            (0.0, 1.0),
+            (1e3, 1.0),
+            (1.0, 1e-6),
+            (0.0, 1e-18),
+            (0.0, 1e-21),
+            (0.0, 1e-23),
+            (0.0, 1e18),
+            (0.0, 3e38),
+            (0.0, 0.0),
+        ];
+        let mut sets: Vec<Vec<Vec<f32>>> = shapes
+            .iter()
+            .map(|&(centre, spread)| {
+                spread_rows(&mut rng, 211, dim, centre, spread)
+            })
+            .collect();
+        let mixed = (0..211)
+            .map(|i| sets[i % sets.len()][i].clone())
+            .collect();
+        sets.push(mixed);
+        for (set, vectors) in sets.iter().enumerate() {
+            let refs: Vec<&[f32]> =
+                vectors.iter().map(Vec::as_slice).collect();
+            let sample = sample_rows(refs.len(), 50, 3);
+            let queries = row_queries(&refs, &sample);
+            for metric in [Metric::L2, Metric::Cosine, Metric::Ip] {
+                let got =
+                    exact_neighbours(&refs, metric, &queries, 1);
+                for (got, &s) in got.iter().zip(&sample) {
+                    let want = brute_neighbours(
+                        vectors,
+                        metric,
+                        refs[s as usize],
+                        Some(s),
+                        &[],
+                    );
+                    assert_eq!(
+                        *got, want,
+                        "{metric:?}, dim {dim}, set {set}, row {s}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Fails where the bound of a pair of `vectors` is above the key of
+/// its exact distance.
+fn check_bounds(
+    metric: Metric,
+    vectors: &[Vec<f32>],
+) {
+    let refs: Vec<&[f32]> =
+        vectors.iter().map(Vec::as_slice).collect();
+    let queries = external_queries(&refs);
+    let screen = Screen::new(metric, &queries);
+
+    screen.bounds(&refs, |i, bounds| {
+        for (q, &bound) in bounds.iter().enumerate() {
+            let d = exact_distance(metric, refs[q], refs[i]);
+            let above = bound > screen.key(d);
+            assert!(
+                !above,
+                "{metric:?}, dim {}, {q} to {i}: {bound} above {d}",
+                refs[i].len()
+            );
+        }
+    });
+}
+
+/// Each vector against each of any other scale.
+#[test]
+fn a_bound_is_at_most_the_exact_distance() {
+    let mut rng = tk::Rng::new(29);
+
+    for dim in [1usize, 7, 64, 768] {
+        let mut vectors = vec![vec![0.0; dim]];
+        for exponent in (-44..=38).step_by(2) {
+            let scale = 10f32.powi(exponent);
+            let mut row = spread_rows(&mut rng, 1, dim, 0.0, scale);
+            // Parallel and near it, where cancellation is worst.
+            row.push(row[0].iter().map(|x| -x).collect());
+            row.push(row[0].iter().map(|x| x * 1.000_001).collect());
+            vectors.append(&mut row);
+        }
+        for metric in [Metric::L2, Metric::Cosine, Metric::Ip] {
+            check_bounds(metric, &vectors);
+        }
+    }
+}
+
+/// Equal components round one way, so the error grows with the
+/// length: a margin that did not would be too small here.
+#[test]
+fn a_bound_allows_for_the_rounding_of_long_vectors() {
+    for dim in [4_096usize, 16_000] {
+        let vectors: Vec<Vec<f32>> = (1..200)
+            .step_by(6)
+            .map(|k| vec![k as f32 * 0.0137 + 0.1; dim])
+            .collect();
+        for metric in [Metric::L2, Metric::Cosine, Metric::Ip] {
+            check_bounds(metric, &vectors);
+        }
+    }
+}
+
+/// Opposite vectors whose squared distance, or product, is
+/// `f32::MAX` but for rounding: the bound's sums may overflow where
+/// the exact distance's do not.
+#[test]
+fn an_overflowing_bound_screens_nothing() {
+    let mut rng = tk::Rng::new(37);
+
+    for dim in [1_536usize, 2_000, 4_000] {
+        for step in 0..60 {
+            let unit = spread_rows(&mut rng, 1, dim, 0.0, 1.0);
+            let square: f64 =
+                unit[0].iter().map(|&x| f64::from(x).powi(2)).sum();
+            let near = 1.0 - f64::from(step % 12 - 4) * 1e-7;
+            for (metric, shares) in
+                [(Metric::L2, 4.0), (Metric::Ip, 1.0)]
+            {
+                let scale = (f64::from(f32::MAX) * near
+                    / (shares * square))
+                    .sqrt();
+                let row: Vec<f32> = unit[0]
+                    .iter()
+                    .map(|&x| (f64::from(x) * scale) as f32)
+                    .collect();
+                let opposite = row.iter().map(|x| -x).collect();
+                check_bounds(metric, &[row, opposite]);
+            }
+        }
+    }
+}
+
+/// Few pairs are ranked, whether the rows come in one batch or in
+/// many, each held to those before it.
+#[test]
+fn the_exact_pass_ranks_few_pairs() {
+    let mut rng = tk::Rng::new(31);
+    let vectors = spread_rows(&mut rng, 4_000, 16, 0.0, 1.0);
+    let refs: Vec<&[f32]> =
+        vectors.iter().map(Vec::as_slice).collect();
+    let rows: Vec<(Tid, u32)> =
+        (0..4_000).map(|r| (tid(r), 0)).collect();
+    let queries = row_queries(&refs, &sample_rows(4_000, 50, 5));
+
+    for metric in [Metric::L2, Metric::Cosine, Metric::Ip] {
+        for size in [4_000, 97] {
+            RANKED.set(0);
+            let mut pass = ExactPass::new(metric, &queries, 1);
+            for (batch, rows) in
+                refs.chunks(size).zip(rows.chunks(size))
+            {
+                pass.feed(batch, rows);
+            }
+            let each = RANKED.get() / queries.len();
+            // In random order 10 (1 + ln(4,000 / 10)), or 70 in
+            // all. Not held to the batches before it, each batch
+            // of 97 would rank 33.
+            assert!(
+                (TOP_K..140).contains(&each),
+                "{metric:?}: {each} rows a query, {size} a batch"
             );
         }
     }

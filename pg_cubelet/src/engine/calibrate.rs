@@ -30,6 +30,10 @@ use super::{
     scorer::Scorer,
 };
 
+mod screen;
+
+use screen::Screen;
+
 pub(crate) const TOP_K: usize = 10;
 /// Nearest rows kept per sample query; ties with the tenth beyond it
 /// are ignored.
@@ -41,7 +45,7 @@ pub(crate) const MAX_SAMPLES: usize = 200;
 pub(crate) const MIN_SAMPLES: usize = 50;
 pub(crate) const SAMPLE_ROW_DIVISOR: usize = 50;
 /// Sample queries times rows for the exact pass: 200 over a million,
-/// 1.7 s with 8 workers at 768-d.
+/// 1.6 s with 4 workers at 768-d (M1).
 pub(crate) const TRUTH_BUDGET: u64 = 200_000_000;
 pub(crate) const NPROBE_GRID: [u32; 10] =
     [8, 12, 16, 25, 37, 50, 75, 100, 150, 200];
@@ -421,6 +425,11 @@ impl Nearest {
         }
     }
 
+    /// The tenth distance so far: a row beyond it is no neighbour.
+    fn reach(&self) -> f32 {
+        self.kept.get(TOP_K - 1).map_or(f32::INFINITY, |k| k.0)
+    }
+
     /// Every kept row within the tenth distance, ascending by TID.
     fn neighbours(&self) -> Vec<Neighbour> {
         let Some(&(tenth, ..)) =
@@ -461,10 +470,12 @@ pub(crate) struct Neighbour {
 /// Per query, every live row but its `leave_out` within its
 /// tenth-smallest distance (ties included), from rows fed in any
 /// order and batching: [`Nearest`] keeps the top rows by a total
-/// order.
+/// order. A pair's exact distance is taken only where its bound
+/// ([`Screen::bounds`]) is within the tenth so far.
 pub(crate) struct ExactPass<'a> {
     metric: Metric,
     queries: &'a [Query<'a>],
+    screen: Screen<'a>,
     workers: usize,
     total: Vec<Nearest>,
 }
@@ -478,6 +489,7 @@ impl<'a> ExactPass<'a> {
         Self {
             metric,
             queries,
+            screen: Screen::new(metric, queries),
             workers,
             total: vec![Nearest::default(); queries.len()],
         }
@@ -499,21 +511,39 @@ impl<'a> ExactPass<'a> {
             return;
         }
         let (metric, queries) = (self.metric, self.queries);
+        let screen = &self.screen;
+        // From the batches before, so that a share need not find
+        // its own near rows first.
+        let reach: Vec<f32> = self
+            .total
+            .iter()
+            .map(|nearest| screen.key(nearest.reach()))
+            .collect();
         let scan = |at: std::ops::Range<usize>| -> Vec<Nearest> {
             let mut local = vec![Nearest::default(); queries.len()];
-            for i in at {
+            let mut reach = reach.clone();
+            let (batch, rows) = (&batch[at.clone()], &rows[at]);
+            screen.bounds(batch, |i, bounds| {
                 let (v, (tid, list)) = (batch[i], rows[i]);
-                for (nearest, query) in local.iter_mut().zip(queries)
-                {
-                    if query.leave_out != Some(tid) {
-                        nearest.offer(
-                            exact_distance(metric, query.vector, v),
-                            tid,
-                            list,
-                        );
+                for (q, query) in queries.iter().enumerate() {
+                    if bounds[q] > reach[q]
+                        || query.leave_out == Some(tid)
+                    {
+                        continue;
                     }
+                    #[cfg(test)]
+                    tests::RANKED.set(tests::RANKED.get() + 1);
+                    local[q].offer(
+                        exact_distance(metric, query.vector, v),
+                        tid,
+                        list,
+                    );
+                    // `min` passes over a NaN.
+                    reach[q] =
+                        reach[q].min(screen.key(local[q].reach()));
                 }
-            }
+            });
+
             local
         };
         let len = batch.len();

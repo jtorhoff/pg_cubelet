@@ -10,6 +10,10 @@ pg_pinecone's history.
   `halfvec(384)` in 10,000 lists, what 100M rows get, the build's pass over the rows took 12 s, not 60 s (M1,
   four threads). 1.5% of the rows land in another list than their nearest, and a search reads 1.9% more rows for
   recall@10 0.95.
+- **Calibration's pass over the table is about 3 times faster.** It took the exact distance of every row to every
+  sample query. It now takes a dot product, twelve pairs at a time, and the exact distance only of the rows that
+  could still be among a query's nearest: the same neighbours, so the same probe count and pool. With 200 sample
+  queries and 4 threads, a 768-d row takes 1.6 µs, not 5.5 µs (M1); at 1M rows that is about 4 s less.
 - **K-means is faster over many lists.** Its iterations skip the comparisons that cannot change a row's list, for
   the same lists to the bit, and from 4,000 lists on its further batches go by groups of lists, as the build's pass
   over the rows does. On 768-d rows in 10,000 lists, 100,000 rows a batch (M1, four threads), the ten iterations
@@ -240,8 +244,8 @@ pg_pinecone's history.
   deleted, not yet vacuumed) stay indexed; calibration ranks them as candidates, as a scan does, but never as
   queries or true neighbours.
 - **`cubelet.doctor()` reports the CPU paths** in a `cpu_paths` row: the scan kernel, the exact distances,
-  k-means' assignment, the `f16` conversion (`halfvec` rows) and the E3M4 conversion (a build's k-means
-  sample), and on x86_64 the CPU features the build
+  k-means' assignment (and calibration's pass), the `f16` conversion (`halfvec` rows) and the E3M4 conversion (a
+  build's k-means sample), and on x86_64 the CPU features the build
   assumes and those the paths check at runtime. It warns when a path fails its first-use check against the
   scalar one (naming the path), when the CPU or VM lacks a path's features (named for each path), or when a
   path takes the scalar code with its features present. A backend logs each rejected path once, at an index

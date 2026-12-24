@@ -206,6 +206,60 @@ pub(crate) fn dot_tile(
     }
 }
 
+/// Rows [`dot_rows`] takes past each group of vectors together:
+/// [`TILE_COLS`] tiles of [`TILE_ROWS`] share each [`TILE_COLS`]
+/// vectors read.
+pub(crate) const BLOCK_ROWS: usize = TILE_COLS * TILE_ROWS;
+
+/// For every row `key(c, <row, cs[c]>)` of each of `cs`, in the
+/// rows' order, to `each` with the row's place; `each` may overwrite
+/// them. The products come a [`dot_tile`] at a time, [`BLOCK_ROWS`]
+/// rows past each [`TILE_COLS`] of `cs`, and `key` is applied as they
+/// are stored: a second pass over them took k-means' assignment 4
+/// to 23% longer. A row's keys do not depend on its neighbours: a
+/// short last tile repeats a row, a short last group a vector.
+pub(crate) fn dot_rows<C: AsRef<[f32]>>(
+    rows: &[&[f32]],
+    cs: &[C],
+    key: impl Fn(usize, f32) -> f32,
+    mut each: impl FnMut(usize, &mut [f32]),
+) {
+    let k = cs.len();
+    assert!(k > 0, "pg_cubelet: dot_rows of no vectors");
+    // Whole tiles, so that every write is one size.
+    let stride = k.next_multiple_of(TILE_COLS);
+    let mut keys = vec![0f32; BLOCK_ROWS * stride];
+
+    for (b, block) in rows.chunks(BLOCK_ROWS).enumerate() {
+        let tiles: Vec<TileRows<'_>> = block
+            .chunks(TILE_ROWS)
+            .map(|tile| {
+                TileRows::new(std::array::from_fn(|r| {
+                    tile[r.min(tile.len() - 1)]
+                }))
+            })
+            .collect();
+        for first in (0..k).step_by(TILE_COLS) {
+            let group: [usize; TILE_COLS] =
+                std::array::from_fn(|j| (first + j).min(k - 1));
+            let vectors = group.map(|c| cs[c].as_ref());
+            for (t, tile) in tiles.iter().enumerate() {
+                let sums = dot_tile(tile, vectors);
+                for (r, sums) in sums.iter().enumerate() {
+                    let at = (t * TILE_ROWS + r) * stride + first;
+                    let out = &mut keys[at..][..TILE_COLS];
+                    for j in 0..TILE_COLS {
+                        out[j] = key(group[j], sums[j]);
+                    }
+                }
+            }
+        }
+        for at in 0..block.len() {
+            each(b * BLOCK_ROWS + at, &mut keys[at * stride..][..k]);
+        }
+    }
+}
+
 /// Whether this build has a SIMD [`dot_tile`] for this CPU family
 /// (the CPU may still lack its features).
 pub(crate) const TILE_CPU_BUILT: bool =
@@ -223,9 +277,9 @@ fn tile_fma() -> bool {
     *FMA.get_or_init(|| super::features::has(TILE_CPU_NEEDS))
 }
 
-/// The path [`dot_tile`] takes (k-means' assignment), if not the
-/// portable one. It has no check against the scalar code: it is
-/// tested against an `f64` oracle instead.
+/// The path [`dot_tile`] takes (k-means' assignment, calibration's
+/// exact pass), if not the portable one. It has no check against
+/// the scalar code: it is tested against an `f64` oracle instead.
 pub(crate) fn dot_tile_path() -> Option<&'static str> {
     #[cfg(target_arch = "aarch64")]
     {
