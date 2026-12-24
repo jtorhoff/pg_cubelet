@@ -77,7 +77,7 @@ impl Sample for [&[f32]] {
 /// ([`KMeans::train_batches`]).
 impl Sample for Vec<&[f32]> {
     fn len(&self) -> usize {
-        self.as_slice().len()
+        Vec::len(self)
     }
 
     fn row<'a>(
