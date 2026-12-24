@@ -265,8 +265,7 @@ fn index_overread_requires_table_ownership() {
     );
     assert_sql_error(&error, "42501", &["must own"]);
     let error = sql_error(
-        "SELECT cubelet._settle_debt('over_acl_idx'::REGCLASS, \
-         FALSE)",
+        "SELECT cubelet._settle_debt('over_acl_idx'::REGCLASS)",
     );
     assert_sql_error(&error, "42501", &["_settle_debt"]);
 }

@@ -205,9 +205,9 @@ mod cubelet {
     /// `idx`'s last build/REINDEX (`inserted_since_build`), the
     /// current row count (`total`) and `drift_fraction =
     /// inserted_since_build / total`. Reported, not a trigger: the
-    /// worker goes by the searches' debt. NULLs for an index of an
-    /// older layout tag, whose counts are not read. Errors if `idx`
-    /// isn't a pg_cubelet index.
+    /// worker goes by the rows there are and the searches' debt.
+    /// NULLs for an index of an older layout tag, whose counts are
+    /// not read. Errors if `idx` isn't a pg_cubelet index.
     #[pg_extern]
     fn index_drift(
         idx: PgRelation
@@ -264,11 +264,8 @@ mod cubelet {
     /// ask again later): for `cubelet._maintenance_attempt`. Measures
     /// its probe count anew if it is time.
     #[pg_extern]
-    fn _settle_debt(
-        index: pg_sys::Oid,
-        rebuild: bool,
-    ) -> Option<bool> {
-        crate::maintain::settle_debt(index, rebuild)
+    fn _settle_debt(index: pg_sys::Oid) -> Option<bool> {
+        crate::maintain::settle_debt(index)
     }
 
     /// The on-disk format of pg_cubelet index `index` and whether
@@ -361,14 +358,16 @@ mod cubelet {
 
     /// Schedules `idx` (a pg_cubelet index) for worker-driven
     /// maintenance: with `cubelet.auto_maintain` on, the background
-    /// worker REINDEXes it once its searches since the last build
-    /// have read `debt_threshold` rebuilds' worth of records more
-    /// than a fresh index's would (`cubelet.index_overread`):
-    /// `CONCURRENTLY` unless `cubelet.maintain_concurrently` is off.
+    /// worker REINDEXes it as it grows past a size of
+    /// `cubelet.auto_rebuild_at`, `CONCURRENTLY` unless
+    /// `cubelet.maintain_concurrently` is off, and warns that it is
+    /// due for a rebuild once its searches since the last build have
+    /// read `debt_threshold` rebuilds' worth of records more than a
+    /// fresh index's would (`cubelet.index_overread`).
     /// It also measures the index's probe count anew, as
     /// `cubelet.recalibrate` does, once a fifth of the rows are new.
-    /// `'infinity'`: neither, but for an index built flat, split
-    /// since or not, which is rebuilt once grown to twice its
+    /// `'infinity'`: none of these, but for an index built flat,
+    /// split since or not, which is due once grown to twice its
     /// `small_n_threshold`. Re-running it updates the threshold and
     /// clears any park (see `maintain`).
     /// 0A000 for an index on a temporary table.
@@ -458,8 +457,8 @@ mod cubelet {
 
 // The worker's alone: it reads and tests any scheduled index.
 extension_sql!(
-    "REVOKE EXECUTE ON FUNCTION cubelet._settle_debt (oid, \
-     boolean) FROM PUBLIC;",
+    "REVOKE EXECUTE ON FUNCTION cubelet._settle_debt (oid) \
+     FROM PUBLIC;",
     name = "pg_cubelet_settle_debt_revoke",
     requires = [cubelet, _settle_debt],
 );

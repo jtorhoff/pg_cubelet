@@ -1001,8 +1001,9 @@ fn scan_stats() -> ScanStats {
     })
 }
 
-/// Runs up a debt on the schedule of `index` that a round finds
-/// due, whatever its threshold.
+/// Marks `index` for a round to rebuild, as if it had grown past a
+/// size of `cubelet.auto_rebuild_at` (`maintain::test_marked`): a
+/// debt beyond any that searches run up.
 fn owe_sql(index: &str) -> String {
     format_sql(
         r#"
@@ -1021,7 +1022,7 @@ fn owe_sql(index: &str) -> String {
 }
 
 fn owe(index: &str) {
-    Spi::run(&owe_sql(index)).expect("run up a debt");
+    Spi::run(&owe_sql(index)).expect("mark it as grown");
 }
 
 /// Builds a pg_cubelet index on `table` with `n_build` rows (flat

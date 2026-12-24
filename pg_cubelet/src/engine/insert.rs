@@ -73,13 +73,16 @@
 //! instead of building inside the user's `INSERT` (seconds of
 //! k-means, unasked-for locks): from 2x ([`flat_outgrown`]) the
 //! maintenance worker schedules the index and rebuilds it, if the
-//! table's statistics say that makes lists (`maintain::FlatGrowth`),
-//! and the warning says to REINDEX one that it does not. The insert
-//! that warns hands the index's [`FlatRows`] to `am::aminsert`'s
-//! callback, which asks the worker for that round, so it does not
-//! wait for the worker's nap (`maintain::wake_for_outgrown`). Until
-//! the rebuild VACUUM splits the list (`engine::split`): the index
-//! still counts as built flat, and warns.
+//! table's statistics say that makes lists (`maintain::FlatGrowth`)
+//! and it is no larger than `cubelet.auto_rebuild_at` allows. Where
+//! it is, or `cubelet.auto_maintain` is off, the warning says to
+//! REINDEX. The
+//! insert that warns hands the index's [`FlatRows`] to
+//! `am::aminsert`'s callback, which asks the worker for that round,
+//! so it does not wait for the worker's nap
+//! (`maintain::wake_for_outgrown`). Until the rebuild VACUUM splits
+//! the list (`engine::split`): the index still counts as built flat,
+//! and warns.
 
 #![forbid(unsafe_code)]
 
@@ -96,6 +99,7 @@ use super::{
     pages::{self, ListBody, ListPage, ListRecord},
     rabitq, scan,
 };
+use crate::gucs::RebuildSizes;
 
 /// [`append_to_chain`] did not append: a split has retired the chain
 /// since this backend read its directory (or the index is corrupt).
@@ -301,16 +305,26 @@ fn warn_flat_growth(
         effective_total,
         meta.small_n_threshold,
     ) {
+        let rebuilds = crate::gucs::AUTO_MAINTAIN.get()
+            && RebuildSizes::current().allow(effective_total);
+        let advice = if rebuilds {
+            "; the maintenance worker (cubelet.auto_maintain, \
+             cubelet.auto_rebuild_at) rebuilds it once the table's \
+             statistics show small_n_threshold vectors: if it does \
+             not, ANALYZE the table, see cubelet.doctor() and \
+             cubelet.maintenance_status(), or REINDEX it"
+                .to_string()
+        } else {
+            format!(
+                ": once its rows are loaded, {}",
+                idx.reindex_hint()
+            )
+        };
         warning!(
             "pg_cubelet: index \"{}\" bootstrapped as a flat \
              (one-list) index below small_n_threshold = {} rows and \
              has now grown to ~{} rows via inserts — VACUUM splits \
-             its list, but a rebuilt index searches faster; the \
-             maintenance worker (cubelet.auto_maintain) rebuilds it \
-             once the table's statistics show small_n_threshold \
-             vectors: if it does not, ANALYZE the table, see \
-             cubelet.doctor() and cubelet.maintenance_status(), or \
-             REINDEX it",
+             its list, but a rebuilt index searches faster{advice}",
             idx.name(),
             meta.small_n_threshold,
             effective_total,

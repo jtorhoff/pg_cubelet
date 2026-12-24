@@ -1157,6 +1157,40 @@ fn a_growing_flat_index_warns_to_reindex() {
     for said in ["cubelet.auto_maintain", "REINDEX it"] {
         assert!(flat[0].contains(said), "{warnings:?}");
     }
+
+    // No promise of a rebuild that does not come: at 80, 160 and
+    // 320 rows.
+    for (from, to, setting) in [
+        (46, 80, "SET cubelet.auto_rebuild_at = ''"),
+        (81, 160, "SET cubelet.auto_rebuild_at = '79'"),
+        (
+            161,
+            320,
+            "RESET cubelet.auto_rebuild_at; SET \
+             cubelet.auto_maintain = off",
+        ),
+    ] {
+        run_sql(setting);
+        let (_, warnings) = capture_warnings(|| {
+            Spi::run_with_args(
+                r#"
+                    INSERT INTO flat_grow
+                    SELECT
+                        g,
+                        array_fill(g::REAL, ARRAY[8])::VECTOR(8)
+                    FROM GENERATE_SERIES($1, $2) AS g
+                "#,
+                &[from.into(), to.into()],
+            )
+            .expect("insert more");
+        });
+        assert_eq!(warnings.len(), 1, "{setting}: {warnings:?}");
+        assert!(
+            warnings[0].contains("REINDEX INDEX")
+                && !warnings[0].contains("worker"),
+            "{setting}: {warnings:?}"
+        );
+    }
 }
 
 /// The warning goes by the rows built plus those inserted: 3 and
@@ -1760,8 +1794,8 @@ fn the_worker_rebuilds_no_flat_index_it_found_locked() {
 
 /// The insert that warns, and no other, asks the launcher for a
 /// round in its database, where a round would schedule the index:
-/// not without statistics, for a temporary index or with
-/// `cubelet.auto_maintain` off.
+/// not without statistics, for a temporary index, with
+/// `cubelet.auto_maintain` off or where the round only warns.
 #[pg_test]
 fn an_insert_that_warns_asks_for_a_round() {
     let db = "cubelet_worker_woken";
@@ -1835,14 +1869,23 @@ fn an_insert_that_warns_asks_for_a_round() {
     );
     assert!(!asked(), "cubelet.auto_maintain is off");
 
-    dblink_exec(&conninfo, &rows("woken", 401, 799));
-    assert!(!asked(), "799 rows: no warning");
-    dblink_exec(&conninfo, &rows("woken", 800, 800));
-    assert!(asked(), "its 800th row, 200 of them analyzed");
+    dblink_exec(
+        &conninfo,
+        &format_sql(
+            "SET cubelet.auto_rebuild_at = ''; %s",
+            &[&rows("woken", 401, 800)],
+        ),
+    );
+    assert!(!asked(), "cubelet.auto_rebuild_at is empty");
+
+    dblink_exec(&conninfo, &rows("woken", 801, 1_599));
+    assert!(!asked(), "1,599 rows: no warning");
+    dblink_exec(&conninfo, &rows("woken", 1_600, 1_600));
+    assert!(asked(), "its 1,600th row, 200 of them analyzed");
 
     crate::worker::wake::take(|_| false);
-    dblink_exec(&conninfo, &rows("woken", 801, 801));
-    assert!(!asked(), "801 rows: no warning");
+    dblink_exec(&conninfo, &rows("woken", 1_601, 1_601));
+    assert!(!asked(), "1,601 rows: no warning");
     dblink_exec(
         &dblink_conninfo(),
         &format_sql("DROP DATABASE %I WITH (FORCE)", &[&db]),
@@ -2453,8 +2496,8 @@ fn an_open_schedule_holds_up_no_other_index() {
     drop_scratch(db);
 }
 
-/// An index whose schedule ended, was parked or raised its threshold,
-/// or whose owner rebuilt it, while the rebuilds before it ran, is
+/// An index whose schedule was parked or opted out of rebuilds, or
+/// whose owner rebuilt it, while the rebuilds before it ran, is
 /// left out; and one whose schedule is held then.
 #[pg_test]
 fn a_rebuild_whose_reason_is_gone_is_left_out() {
@@ -2516,6 +2559,81 @@ fn a_rebuild_whose_reason_is_gone_is_left_out() {
     }
     assert_eq!(rebuilt_index(&conninfo, "ric_idx"), 1);
     drop_scratch(db);
+}
+
+/// The rebuild of an index that grew does not wait for its table's
+/// lock (an open `ALTER TABLE`): the index is passed over, its
+/// failures so far still counted.
+#[pg_test]
+fn a_grown_index_of_a_locked_table_is_passed_over() {
+    let db = "cubelet_worker_grown_locked";
+    let (conninfo, _) = drifted_schedule(db);
+    dblink_exec(
+        &conninfo,
+        r#"
+            UPDATE cubelet.index_maintenance
+            SET
+                attempts = 3,
+                last_error = 'earlier'
+        "#,
+    );
+    hold(
+        &conninfo,
+        &["BEGIN", "LOCK TABLE ric IN ACCESS EXCLUSIVE MODE"],
+    );
+    let (worker, _) = start_round(db);
+    let ended = ends_within_30s(&worker);
+    release();
+    assert!(ended, "the round waited for the table");
+    worker.wait_for_shutdown().expect("the round ended");
+    assert_eq!(
+        scheduled_where(
+            &conninfo,
+            "attempts = 3 AND last_error = 'earlier' AND \
+             retry_after IS NULL AND last_checked_at IS NULL"
+        ),
+        1,
+        "passed over"
+    );
+
+    let (worker, _) = start_round(db);
+    worker.wait_for_shutdown().expect("the next round ended");
+    assert_eq!(rebuilt_index(&conninfo, "ric_idx"), 1);
+    drop_scratch(db);
+}
+
+/// The worker rebuilds an outgrown flat index whatever its
+/// threshold.
+#[pg_test]
+fn the_worker_rebuilds_a_flat_index_at_an_infinite_threshold() {
+    let db = "cubelet_worker_flat_never";
+    let conninfo = concurrent_db(db);
+    concurrent_table(&conninfo, "grown", 50);
+    dblink_exec(
+        &conninfo,
+        "CREATE INDEX grown_idx ON grown USING cubelet (embedding \
+         vector_l2_ops) WITH (small_n_threshold = 100)",
+    );
+    for batch in 0..3 {
+        dblink_exec(&conninfo, &insert_batch_sql("grown", 50, batch));
+    }
+    dblink_exec(
+        &conninfo,
+        r#"
+            ANALYZE grown;
+
+            DO $d$ BEGIN
+                PERFORM cubelet.schedule_maintenance('grown_idx',
+                    'infinity');
+            END $d$
+        "#,
+    );
+    a_round(db);
+    assert_eq!(rebuilt_index(&conninfo, "grown_idx"), 1);
+    dblink_exec(
+        &dblink_conninfo(),
+        &format_sql("DROP DATABASE %I WITH (FORCE)", &[&db]),
+    );
 }
 
 /// Opens a transaction, on a connection of its own, that schedules
@@ -4246,7 +4364,7 @@ fn a_round_passes_over_a_locked_index() {
         &format!("{conninfo} options='-c lock_timeout=10s'"),
         r#"
             SELECT
-                (cubelet._settle_debt('ric_idx'::REGCLASS, FALSE)
+                (cubelet._settle_debt('ric_idx'::REGCLASS)
                 IS NULL)::INTEGER::BIGINT
         "#,
     );
@@ -5720,8 +5838,8 @@ fn a_calibration_during_a_load_is_repeated_after_it() {
         dblink_i64(
             &conninfo,
             r#"
-                SELECT cubelet._settle_debt('load_idx'::REGCLASS,
-                    FALSE)::INT::BIGINT
+                SELECT cubelet._settle_debt('load_idx'::REGCLASS)
+                    ::INT::BIGINT
             "#,
         );
     };

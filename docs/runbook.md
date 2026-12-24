@@ -17,17 +17,20 @@ The [reference](reference.md#cubeletdoctor) lists what each check looks at.
 
 ## Scheduled maintenance does not run
 
-The background worker runs scheduled maintenance, and schedules a flat index that has outgrown its
+The background worker looks after the scheduled indexes, and schedules a flat index that has outgrown its
 threshold; it does nothing else. So it matters only while an index is scheduled or a flat index waits to
 be (grown to twice its threshold, its table's statistics showing the threshold's worth of vectors), and
 `cubelet.auto_maintain` is on (the default) ([Index maintenance](#index-maintenance)).
-**Symptom**: `cubelet.maintenance_status()` shows an index whose `debt` is past its threshold that is never
-rebuilt, or whose `debt` stands still though it is searched and its `overread` is at least 0.05 (0.10
-where the tests ran on table rows), or whose `overread` stays NULL (it cannot be tested: the server log
-says why), or `cubelet.doctor()` warns on `worker` or `maintenance` (`track_counts` off: no search is counted). (A scheduled flat index that has
-not grown to twice its threshold is no symptom: the worker rebuilds it only into lists, see
-[Index maintenance](#index-maintenance). Nor is an index with a `retry_after`: it waits until then, as another
-transaction was in the way of a rebuild on its table, see [How long a rebuild waits](#how-long-a-rebuild-waits).)
+**Symptom**: a scheduled index has grown past a size of `cubelet.auto_rebuild_at` and to twice the rows of its
+last build, by its table's statistics too, is no larger than twice the largest size, has a threshold below
+`'infinity'`, and is not rebuilt; or `cubelet.maintenance_status()` shows one whose `debt` stands still though
+it is searched and its `overread` is at least 0.05 (0.10 where the tests ran on table rows), or whose `overread`
+stays NULL (it cannot be tested: the server log says why), or `cubelet.doctor()` warns on `worker` or
+`maintenance` (`track_counts` off: no search is counted). (A scheduled flat index that has not grown to twice
+its threshold is no symptom: the worker rebuilds it only into lists, see [Index
+maintenance](#index-maintenance). Nor is one whose `debt` is past its threshold: the worker warns of it and
+leaves the `REINDEX` to you. Nor is an index with a `retry_after`: it waits until then, as another transaction
+was in the way of a rebuild on its table, see [How long a rebuild waits](#how-long-a-rebuild-waits).)
 Checklist, in order:
 
 1. **Preloaded?** `SHOW shared_preload_libraries;` must include `pg_cubelet`. Not there → add it and
@@ -160,7 +163,7 @@ Autovacuum's insert threshold sets the pace; a manual `VACUUM` splits at once (`
 splits at INFO, other VACUUMs in the server log). The default probe count grows with the square root of the
 list count. Simulated on SIFT1M and wiki_dpr up to 4x growth, and with topics the build never saw, the split
 index scanned within -4..+10% of a fresh build at the same recall, the unsplit one +6..+50%. `cubelet.schedule_maintenance` has
-the worker run a REINDEX once it pays (below).
+the worker rebuild the index as it grows, and say when another REINDEX pays (below).
 
 **What makes a rebuild pay.** A rebuild costs the work of reading and encoding every row, and saves what
 searches read in excess of a fresh index's. Measured on wiki_dpr (768d, 50,000 to 400,000 rows) and SIFT
@@ -174,10 +177,10 @@ reach recall@10 0.95 against a fresh build of the same rows (two such builds dif
 - **Every built row replaced by rows of new topics** cost 7 to 12% on wiki_dpr and 41 to 62% on SIFT, more
   than half of whose test queries still asked for the topics gone.
 
-So how much was written says little about whether a rebuild pays; how often the index is searched matters
-as much. The worker therefore keeps a **search debt**: the searches since the last build (`idx_scan`) times
-what each reads in excess. It rebuilds once the debt has reached a rebuild's own work. An index nobody
-searches is never rebuilt, nor one that reads no more than a fresh one.
+So how much was written says little about whether a rebuild pays; how often the index is searched matters as
+much. The worker therefore keeps a **search debt**: the searches since the last build (`idx_scan`) times what
+each reads in excess. Once the debt has reached a rebuild's own work it warns, and you pick the time for the
+`REINDEX`. An index nobody searches runs up no debt, nor does one that reads no more than a fresh one.
 
 **The excess is tested, not guessed.** `cubelet.index_overread(idx)` clusters a small sample of the rows as
 a rebuild would (16 rows a list) and has the same queries search the index and this shadow of it:
@@ -218,12 +221,37 @@ tests, so a fresh index shows about 0. It is `NULL` before a reading and, as
 noise and adds no debt; below 0.10 where the tests ran on table rows: without `calibration_queries`, or with
 one the worker cannot use.
 
-`schedule_maintenance` only registers a policy — it never runs a REINDEX by itself. The
-background worker brings every scheduled index's debt up to date each round and REINDEXes it once `debt`
-reaches `debt_threshold` (an index built flat, split since or not, only once it has grown to twice its
-`small_n_threshold`, see below), **while `cubelet.auto_maintain` is `on`** (the default). `'infinity'` never
-tests, recalibrates or rebuilds an index (but one built flat is still rebuilt once it has outgrown its `small_n_threshold`).
-To stop its tests and rebuilds:
+`schedule_maintenance` only registers a policy — it never runs a REINDEX by itself. **While
+`cubelet.auto_maintain` is `on`** (the default) the background worker checks every scheduled index each round,
+and does one of these:
+
+- **It rebuilds an index that has grown past a size** of `cubelet.auto_rebuild_at`, by default 100,000 and
+  1,000,000 rows, searched or not: once a size, and only if the index has at least twice the rows of its last
+  build. It counts by the index and by the table's statistics, whichever is less, so rows deleted since do not
+  count once the table is analyzed.
+- **It rebuilds a flat index that has outgrown its `small_n_threshold`** (at 2,000 rows by default, see below).
+- **It warns of any other index that is due**, once in the server log with the `REINDEX` to run, and again each
+  time its debt has doubled: one whose `debt` has reached its `debt_threshold`, and one that has grown as above
+  but holds more than twice the largest size (a large load into a small or empty index). `cubelet.doctor()`
+  names them on `maintenance` until they are rebuilt.
+
+```sql
+ALTER DATABASE app SET cubelet.auto_rebuild_at = '100000';   -- no automatic rebuild past 200,000 rows
+ALTER DATABASE app SET cubelet.auto_rebuild_at = '';         -- none at all: warn only
+```
+
+The worker takes the setting at its next start (`pg_terminate_backend` it, and the launcher starts another), or
+at a reload if you set it with `ALTER SYSTEM`.
+
+Why at few sizes: measured on an index made on an empty table that took 500,000 rows of wiki_dpr (384d, in
+memory, M1), one after the other, with VACUUM at autovacuum's pace. The first rebuild matters most and costs
+least: at 2,000 rows it takes 0.02 s. Without it a search took 0.29 ms and not 0.11 there, 1.1 ms and not 0.23
+at 100,000 rows, and 2.1 ms and not 0.34 at 500,000, as the index keeps uncalibrated defaults. Rebuilt at 2,000
+rows only, it took 0.45 ms at 500,000, and 0.56 where the topics changed as it grew; rebuilt at 200,000 again,
+0.36 and 0.39. A rebuild took 2 s at 100,000 rows and 7 s at 500,000.
+
+`'infinity'` never tests, recalibrates or rebuilds an index, nor warns of it (but one built flat is still
+rebuilt, or warned of if too large, once it has outgrown its `small_n_threshold`). To stop all of it:
 
 ```sql
 ALTER SYSTEM SET cubelet.auto_maintain = off;   -- or per database: ALTER DATABASE .. SET
@@ -246,15 +274,14 @@ report, and the first round after charges the searches made meanwhile. What the 
   Updates count as new rows. Rows a transaction still loads cannot be measured, so it looks once more after the
   transactions running then have ended. With `calibration_queries` it cannot read (below), the index keeps its
   count, with a WARNING. It leaves an index alone that would cost it more than a rebuild (nearly as many lists
-  as rows), and one built flat, which it rebuilds instead.
+  as rows), and one built flat, which it rebuilds as it grows.
 - **It counts this server's searches only.** Those on a standby are not in `idx_scan` here: an index searched
   mostly there needs a lower threshold. `pg_stat_reset()` loses the searches since the last round, not the debt.
   With `track_counts` off, for the server, a database or a role, those searches are not counted and prompt no
-  rebuild: `cubelet.doctor()` warns, and so does the worker unless only another role has it off.
+  warning: `cubelet.doctor()` warns, and so does the worker unless only another role has it off.
 - **It counts every search alike**, also those a selective filter on the index's filter column has read every
-  list for ([`cubelet.last_scan_mode()`](reference.md) says `L`), which a rebuild does not speed up. An index
-  searched mostly like that is rebuilt more often than it pays: schedule it with a higher threshold, or with
-  `'infinity'`.
+  list for ([`cubelet.last_scan_mode()`](reference.md) says `L`), which a rebuild does not speed up. Of an
+  index searched mostly like that it warns too early: schedule it with a higher threshold.
 - **A round tests and recalibrates for a minute at most**, or for one index if that takes longer: the indexes left wait for the
   next round and come first there.
 - **It runs no code of the table's owner to test an index**, since that could hold up or end the worker for
@@ -294,7 +321,8 @@ once it is done: the splits also leave up to several times the index's size in p
 free for reuse. The worker does that rebuild: once
 inserts have grown the index to twice the threshold, the insert that gets there warns, and the worker schedules
 the index as `cubelet.schedule_maintenance(idx)` would (the default threshold, `scheduled_by` the worker's
-role; the server log says so) and rebuilds it into lists, as soon as the table's statistics show the
+role; the server log says so) and rebuilds it into lists, unless it holds more than twice the largest size of
+`cubelet.auto_rebuild_at` (then it warns), as soon as the table's statistics show the
 threshold's worth of vectors too: `pg_class.reltuples` less the vector column's share of NULLs, which
 autovacuum and `ANALYZE` keep (a column that keeps no statistics, `SET STATISTICS 0`, counts as all
 vectors). The statistics tell a table that grew from one whose inserts were deleted or rolled back since:
@@ -303,7 +331,7 @@ insert that warns also wakes the worker (the launcher spawns one if none runs), 
 once. A database gets one such round per `cubelet.worker_naptime_ms`: an insert that asks sooner waits for
 the nap, as it does where the statistics are not there yet (the worker then finds the index in the round
 after they catch up). From then on it is a scheduled index like any other: it shows in
-`cubelet.maintenance_status()` and is rebuilt again once its debt is due, until its row is deleted from
+`cubelet.maintenance_status()` and is rebuilt again as it grows past a size, until its row is deleted from
 `cubelet.index_maintenance` (by default a superuser's to do).
 `cubelet.auto_maintain = off` stops the scheduling too: then, and where no worker runs (`cubelet.doctor()`
 warns on `worker`), `REINDEX` the index yourself. Where nothing refreshes the statistics, `ANALYZE` the
@@ -374,18 +402,18 @@ With `cubelet.maintain_concurrently = off` the worker runs a plain `REINDEX INDE
 this index for the whole rebuild, unattended, on the worker's naptime cadence. Use it only inside a
 maintenance window.
 
-**Choosing the threshold.** At 1, the default, searches and rebuilds together cost at most about twice what
-rebuilding at the best moments, known ahead, would (the rent-or-buy rule). The worker's price of a rebuild is
-CPU time, measured on an Apple M1 at 9,100 to 10,400 scanned records a row at 768 dimensions and 4,100 to 4,800
-at 128. Raise the threshold where a rebuild costs you more than its CPU (room for a second copy of the index,
-a busy window, WAL to a standby), lower it where recall matters more: an index in excess also misses a little
-recall at its default probe count, up to 0.06 in the measurements.
+**Choosing the threshold.** At 1, the default, and with a `REINDEX` at each warning, searches and rebuilds
+together cost at most about twice what rebuilding at the best moments, known ahead, would (the rent-or-buy
+rule). The worker's price of a rebuild is CPU time, measured on an Apple M1 at 9,100 to 10,400 scanned records a
+row at 768 dimensions and 4,100 to 4,800 at 128. Raise the threshold where a rebuild costs you more than its CPU
+(room for a second copy of the index, a busy window, WAL to a standby), lower it where recall matters more: an
+index in excess also misses a little recall at its default probe count, up to 0.06 in the measurements.
 
 In a simulation from the measured excesses (a million rows; growth, shifts and replacement; 1, 10 and 100
-searches per inserted row) this rule rebuilt 19 times where a fifth of new rows as the trigger rebuilt 114,
-and searches with rebuilds and tests did 7% more work than on an always-fresh index, against 42%. Its weak
-case is a table whose topics never stop changing: each rebuild is soon stale again, and at 10 searches per
-inserted row never rebuilding did less (10% against 15%). Set `'infinity'` there.
+searches per inserted row) a `REINDEX` at each warning made 19 rebuilds where a fifth of new rows as the trigger
+made 114, and searches with rebuilds and tests did 7% more work than on an always-fresh index, against 42%. Its
+weak case is a table whose topics never stop changing: each rebuild is soon stale again, and at 10 searches per
+inserted row never rebuilding did less (10% against 15%). Set a high threshold there.
 
 **Who may schedule, and who the REINDEX runs as.** `cubelet.schedule_maintenance` requires the
 caller to own the index's table (same rule as `REINDEX` itself; superuser bypasses), and records
@@ -395,11 +423,12 @@ scheduled an outgrown flat index). The worker's REINDEX then runs under
 identity — so a non-superuser-owned table's owner needs everything a manual `REINDEX` needs:
 `USAGE` on the index's schema.
 
-**Warning — a DML grant on `cubelet.index_maintenance` bypasses the ownership check.** The check
-lives in `schedule_maintenance`, not in the table it writes. A role with DML on
-`cubelet.index_maintenance` can insert rows directly and the worker will REINDEX an arbitrary index
-with no ownership check ever running. Treat DML on it as admin-only; see
-[the reference's privileges](reference.md#privileges) for the grants a table owner actually needs.
+**Warning — a DML grant on `cubelet.index_maintenance` bypasses the ownership check.** The check lives in
+`schedule_maintenance`, not in the table it writes. A role with DML on `cubelet.index_maintenance` can insert
+rows directly and the worker will test and recalibrate an arbitrary index, and REINDEX one that has grown past
+a size, or a flat one that outgrew its `small_n_threshold`, with no ownership check ever running. Treat DML on
+it as admin-only; see [the reference's privileges](reference.md#privileges) for the grants a table owner
+actually needs.
 
 **Poison/parking.** A REINDEX attempt that fails (lock conflict, permission error, whatever) is
 recorded (`cubelet.maintenance_status().last_error`); after `cubelet.maintenance_max_attempts` consecutive
@@ -416,9 +445,9 @@ scheduling and the attempt). A split shows up as a repeated `must be owner of in
 `schedule_maintenance` to unpark.
 
 **What this does NOT do.** No merge of shrunken lists: VACUUM's list splits (above) are the only in-place
-re-cluster, and they do not recalibrate (the worker does, as rows come in). A scheduled REINDEX rebuilds the whole index from the live heap. No
-self-tuning threshold: `debt_threshold` is whatever you set it to until you reschedule, and nothing reclusters
-below it but those splits.
+re-cluster, and they do not recalibrate (the worker does, as rows come in). A scheduled REINDEX rebuilds the
+whole index from the live heap. No self-tuning threshold: `debt_threshold` is whatever you set it to until you
+reschedule, and short of it only those splits and the rebuilds by size (`cubelet.auto_rebuild_at`) recluster.
 
 **Build-path memory.** `ambuild`/a maintenance `REINDEX` holds at most `cubelet.build_work_mem`
 (256 MB unless set, at least 64 MB; [reference](reference.md)): it encodes the rows into Postgres's

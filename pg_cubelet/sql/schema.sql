@@ -61,11 +61,12 @@ COMMENT ON FUNCTION cubelet.recalibrate(
 COMMENT ON FUNCTION cubelet.schedule_maintenance(
     regclass, double precision
 ) IS
-    'Registers a native index for automatic REINDEX by the worker '
-    'once its searches have read debt_threshold rebuilds'' worth of '
-    'records more than a fresh index''s (needs cubelet.auto_maintain '
-    '= on; an index built flat only once it has grown to twice its '
-    'small_n_threshold). Example: SELECT '
+    'Has the worker look after a native index: rebuild it as it '
+    'grows past a size of cubelet.auto_rebuild_at, recalibrate it as '
+    'rows come in, and warn that it is due for a REINDEX once its '
+    'searches have read debt_threshold rebuilds'' worth of records '
+    'more than a fresh index''s (needs cubelet.auto_maintain = on). '
+    'Example: SELECT '
     'cubelet.schedule_maintenance(''items_embedding_cubelet_idx'')';
 
 COMMENT ON FUNCTION cubelet.maintenance_status() IS
@@ -119,8 +120,7 @@ AS $$MODULE_PATHNAME$$, $$_debug_list_pages_wrapper$$;
 
 -- pg_cubelet::cubelet::_settle_debt
 CREATE FUNCTION cubelet._settle_debt(
-    index oid,   /* pg_sys :: Oid */
-    rebuild bool /* bool */
+    index oid /* pg_sys :: Oid */
 )
 RETURNS bool /* Option < bool > */
 RETURNS NULL ON NULL INPUT
@@ -309,7 +309,7 @@ AS $$MODULE_PATHNAME$$, $$install_opclasses_wrapper$$;
 
 -- requires:
 --   cubelet
--- The search debt to rebuild at, in rebuilds
+-- The search debt to warn at, in rebuilds
 -- (`maintain::debt`).
 -- The role `cubelet.schedule_maintenance` verified as
 -- owning (or being superuser over) the index's table at
@@ -344,6 +344,8 @@ AS $$MODULE_PATHNAME$$, $$install_opclasses_wrapper$$;
 -- id to measure it once more after.
 -- No rebuild before: one on this table, or this index's
 -- drop of an earlier copy, failed on what may pass.
+-- The index file the worker last warned is due for a
+-- rebuild, and its debt then.
 CREATE TABLE cubelet.index_maintenance (
     index_relid regclass PRIMARY KEY,
     debt_threshold double precision NOT NULL DEFAULT 1
@@ -373,7 +375,9 @@ CREATE TABLE cubelet.index_maintenance (
     calibrated_inserted bigint,
     calibrated_records bigint,
     calibrate_after bigint,
-    retry_after timestamp with time zone
+    retry_after timestamp with time zone,
+    warned_file oid,
+    warned_debt double precision
 );
 
 REVOKE ALL ON cubelet.index_maintenance FROM public;
@@ -395,7 +399,7 @@ REVOKE execute ON FUNCTION cubelet._debug_list_pages(
 --   cubelet
 --   _settle_debt
 REVOKE execute ON FUNCTION cubelet._settle_debt(
-    oid, boolean
+    oid
 ) FROM public;
 
 -- requires:
@@ -456,9 +460,9 @@ CREATE FUNCTION cubelet._maintenance_attempt(
     -- function cannot run REINDEX CONCURRENTLY: by default
     -- the worker does, after this has found the index due.
     p_rebuild boolean,
-    -- A flat index's verdict (`maintain`, "Flat indexes"),
-    -- NULL for one its search debt decides.
-    p_flat_due boolean,
+    -- Whether the index is due by its growth (`maintain`,
+    -- "Trigger"), NULL for one its search debt decides.
+    p_due boolean,
     -- How long the REINDEX waits for a lock where the
     -- database sets no lock_timeout, in ms.
     p_lock_wait int,
@@ -514,8 +518,8 @@ AS $$
                 gone := TRUE;
                 RETURN;
             END IF;
-            due := COALESCE(p_flat_due, cubelet._settle_debt
-                (p_index_relid, p_rebuild));
+            due := COALESCE(p_due, cubelet._settle_debt
+                (p_index_relid));
             IF due AND p_rebuild THEN
                 v_rebuilding := TRUE;
                 -- The rebuild has a limit of its own, not the

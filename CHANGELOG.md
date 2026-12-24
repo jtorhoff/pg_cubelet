@@ -72,12 +72,19 @@ pg_pinecone's history.
   - `cubelet.last_scan_mode()` returns `l` for it, no longer `flat`.
   - After a crash, the index of an unlogged table is an empty flat index that lists what is inserted; it
     listed nothing until a `REINDEX`.
-- **Scheduled maintenance rebuilds an index once that pays, not by what was written.** The worker counts an
-  index's searches since its last build and what each reads in excess of a fresh index's, and rebuilds once
-  that search debt has reached a rebuild's own work. An index nobody searches is never rebuilt, nor one that
-  reads no more than a fresh one. `cubelet.schedule_maintenance(idx, debt_threshold => 1)` replaces
-  `drift_threshold`; the debt is in rebuilds. In a simulation from excesses measured on wiki_dpr (768d) and SIFT
-  (128d), it rebuilt 19 times where the old 0.2 rebuilt 114.
+- **The maintenance worker rebuilds an index at a few sizes, and otherwise warns.** It rebuilds a scheduled index
+  once it has grown past 100,000 and past 1,000,000 rows (`cubelet.auto_rebuild_at`), if it has at least doubled
+  since its last build, and an index made on an empty or small table once it has outgrown its
+  `small_n_threshold`. It no longer starts a rebuild of an index more than twice the largest size, which takes
+  minutes to hours: a WARNING in the server log and `cubelet.doctor()` name an index that is due, with the
+  `REINDEX` to run. An empty `cubelet.auto_rebuild_at` has it only warn. On an index that grew from empty to
+  500,000 rows (384-d, M1), the rebuild at 2,000 rows took 0.02 s and a search then 0.45 ms, not 2.1 ms.
+- **The worker says when a rebuild pays, not by what was written.** It counts an index's searches since its last
+  build and what each reads in excess of a fresh index's, and warns once that search debt has reached a
+  rebuild's own work. An index nobody searches runs up none, nor does one that reads no more than a fresh one.
+  `cubelet.schedule_maintenance(idx, debt_threshold => 1)` replaces `drift_threshold`; the debt is in rebuilds.
+  In a simulation from excesses measured on wiki_dpr (768d) and SIFT (128d), a rebuild at each warning made 19
+  where the old 0.2 made 114.
   - `cubelet.index_overread(idx)` tests the excess without a rebuild: a small sample of the rows is
     clustered as a rebuild would, and the same queries search both. Against real rebuilds it was off by
     0.05 (one standard deviation) with held-out queries, and by 0.03 at most on eight states it was not
@@ -340,9 +347,9 @@ pg_pinecone's history.
   `track_activities` off (the worker reads `pg_stat_activity`), the worker purges no schedule of a dropped
   index: the one the REINDEX is about to move stays. A cancel or a termination while the copy looks up the
   index it copies ends the REINDEX.
-- **`cubelet.auto_maintain` is on by default**: the worker now rebuilds an index scheduled with
-  `cubelet.schedule_maintenance` once it reaches its threshold, without a separate opt-in; an
-  unscheduled index is never rebuilt. To keep scheduled indexes reporting only, `ALTER SYSTEM SET
+- **`cubelet.auto_maintain` is on by default**: the worker now looks after an index scheduled with
+  `cubelet.schedule_maintenance` without a separate opt-in; an unscheduled index is never rebuilt, but for
+  a flat one that outgrew its threshold (above). To keep scheduled indexes reporting only, `ALTER SYSTEM SET
   cubelet.auto_maintain = off` (or `ALTER DATABASE .. SET`) before upgrading.
 - **The worker's scheduled REINDEX is `CONCURRENTLY`**, so writes go on during it; a failed one drops the
   copy it left. `cubelet.maintain_concurrently = off` (superuser only) restores the plain, blocking

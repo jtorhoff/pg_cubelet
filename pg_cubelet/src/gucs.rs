@@ -34,11 +34,72 @@ pub(crate) static WORKER_NAPTIME_MS: GucSetting<i32> =
 pub(crate) static WORKER_DATABASES: GucSetting<Option<CString>> =
     GucSetting::<Option<CString>>::new(Some(c""));
 
-/// Whether the worker REINDEXes an index whose search debt reached
-/// its schedule's threshold. On by default: scheduling an index is
-/// the opt-in.
+/// Whether the worker looks after the scheduled indexes: tests and
+/// recalibrates them and finds those due for a rebuild. On by
+/// default: scheduling an index is the opt-in.
 pub(crate) static AUTO_MAINTAIN: GucSetting<bool> =
     GucSetting::<bool>::new(true);
+
+/// `cubelet.auto_rebuild_at`: the sizes, in rows, at which the
+/// worker rebuilds a growing index ([`RebuildSizes`]).
+pub(crate) static AUTO_REBUILD_AT: GucSetting<Option<CString>> =
+    GucSetting::<Option<CString>>::new(Some(c"100000, 1000000"));
+
+/// The sizes the worker rebuilds an index at. Few and far apart, as
+/// a rebuild buys little until the table has grown several times:
+/// an index rebuilt at 2,000 rows only searched 1.3 times as long as
+/// a fresh one at 500,000, 1.7 times where new topics came in
+/// (wiki_dpr 384-d). None much past the last: those take minutes to
+/// hours, at a time nobody chose.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct RebuildSizes(Vec<u64>);
+
+impl RebuildSizes {
+    pub(crate) fn current() -> Self {
+        AUTO_REBUILD_AT
+            .get()
+            .and_then(|list| Self::parse(list.to_str().ok()?))
+            .unwrap_or_default()
+    }
+
+    /// A list of row counts above 0; `None` for anything else.
+    pub(crate) fn parse(list: &str) -> Option<Self> {
+        if list.trim().is_empty() {
+            return Some(Self::default());
+        }
+
+        list.split(',')
+            .map(|size| {
+                size.trim().parse().ok().filter(|&size| size > 0)
+            })
+            .collect::<Option<_>>()
+            .map(Self)
+    }
+
+    /// Whether the worker rebuilds an index of `rows` at all: up to
+    /// twice the largest size.
+    pub(crate) fn allow(
+        &self,
+        rows: u64,
+    ) -> bool {
+        self.0
+            .iter()
+            .max()
+            .is_some_and(|most| rows <= most.saturating_mul(2))
+    }
+
+    /// Whether an index built on `built` rows has passed a size by
+    /// growing to `rows`: at least twice as many, as less gains too
+    /// little.
+    pub(crate) fn passed(
+        &self,
+        built: u64,
+        rows: u64,
+    ) -> bool {
+        rows >= built.saturating_mul(2)
+            && self.0.iter().any(|&size| built < size && size <= rows)
+    }
+}
 
 /// Whether the worker's maintenance REINDEX is `CONCURRENTLY`
 /// (`maintain::concurrent`): on by default, so writes go on during
@@ -215,18 +276,32 @@ pub(crate) fn init() {
     );
     GucRegistry::define_bool_guc(
         c"cubelet.auto_maintain",
-        c"Whether the pg_cubelet background worker automatically \
-          REINDEXes a pg_cubelet index once its search debt \
-          reaches cubelet.schedule_maintenance's threshold, \
-          and schedules (and so rebuilds) a flat index that inserts \
-          grew to twice its small_n_threshold, once its table's \
-          statistics show small_n_threshold vectors. Off, \
+        c"Whether the pg_cubelet background worker tests and \
+          recalibrates the scheduled indexes and finds one due for \
+          a rebuild once its search debt reaches \
+          cubelet.schedule_maintenance's threshold (see \
+          cubelet.auto_rebuild_at), and schedules a flat index that \
+          inserts grew to twice its small_n_threshold, once its \
+          table's statistics show small_n_threshold vectors. Off, \
           index_overread, index_drift and maintenance_status \
           still report.",
         c"",
         &AUTO_MAINTAIN,
         GucContext::Userset,
         GucFlags::default(),
+    );
+    crate::pg::define_rebuild_sizes_guc(
+        c"cubelet.auto_rebuild_at",
+        c"Sizes, in rows, at which the pg_cubelet background worker \
+          REINDEXes a scheduled index that grew past one of them \
+          and to twice its rows since its last build. Any other \
+          index that is due, or one more than twice the largest \
+          size, it warns of in the server log instead.",
+        c"Row counts above 0, separated by commas. Empty: it only \
+          warns, of a flat index that outgrew its \
+          small_n_threshold too. Does nothing while \
+          cubelet.auto_maintain is off.",
+        &AUTO_REBUILD_AT,
     );
     GucRegistry::define_bool_guc(
         c"cubelet.maintain_concurrently",
@@ -381,6 +456,53 @@ pub(crate) fn init() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sizes(list: &str) -> RebuildSizes {
+        RebuildSizes::parse(list).unwrap()
+    }
+
+    #[test]
+    fn rebuild_sizes_are_row_counts_above_0() {
+        assert_eq!(sizes("100000, 1000000").0, [100_000, 1_000_000]);
+        assert_eq!(sizes(" 5 ").0, [5]);
+        assert_eq!(sizes(" "), RebuildSizes::default());
+        for bad in ["100k", "0", "-1", "1,,2", "1,", "1.5"] {
+            assert_eq!(RebuildSizes::parse(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn an_index_passes_a_size_once_it_has_doubled() {
+        let ships = sizes("100000, 1000000");
+        for (built, rows, passed) in [
+            (2_000, 99_999, false),
+            (2_000, 100_000, true),
+            // Less than twice its rows.
+            (90_000, 110_000, false),
+            (90_000, 180_000, true),
+            // The size was its build's.
+            (100_000, 900_000, false),
+            (100_000, 1_000_000, true),
+            (1_000_000, 9_000_000, false),
+        ] {
+            assert_eq!(
+                ships.passed(built, rows),
+                passed,
+                "{built} to {rows}"
+            );
+        }
+        assert!(!sizes("").passed(0, u64::MAX));
+    }
+
+    #[test]
+    fn an_index_past_twice_the_largest_size_is_left() {
+        // In any order.
+        let sizes = sizes("1000000, 100000");
+        assert!(sizes.allow(2_000));
+        assert!(sizes.allow(2_000_000));
+        assert!(!sizes.allow(2_000_001));
+        assert!(!RebuildSizes::default().allow(0));
+    }
 
     /// What ships: 256 MB, at least 64 MB, at most what an integer
     /// setting takes. A `pg_test` build's minimum is not it.
