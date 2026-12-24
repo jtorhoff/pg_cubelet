@@ -373,6 +373,39 @@ next round moves the schedule to the new index and drops `<index>_ccold`. With `
 drop `<index>_ccold` yourself after that round, or set the schedule again with
 `cubelet.schedule_maintenance`.
 
+**Copies the worker leaves.** It drops no copy of an index without a schedule, such as one a client's failed
+`REINDEX INDEX CONCURRENTLY` left, nor one left before its index was renamed or its options changed, and none
+at all while `cubelet.auto_maintain` is off. Those are yours to drop: each takes the disk space of an index,
+and if its build got far enough every insert writes to it too. This lists the invalid copies in a database.
+It leaves out a table that a rebuild may be running on, whose copy is in use: one with the lock that a
+`REINDEX CONCURRENTLY` holds, as a `VACUUM` or `ANALYZE` does too, so run it again after those.
+
+```sql
+SELECT x.indexrelid::REGCLASS AS copy,
+       x.indrelid::REGCLASS AS on_table,
+       pg_size_pretty(pg_relation_size(x.indexrelid)) AS size
+FROM pg_index AS x
+JOIN pg_class AS c ON c.oid = x.indexrelid
+JOIN pg_am AS a ON a.oid = c.relam
+WHERE a.amname = 'cubelet'
+  AND NOT x.indisvalid
+  AND c.relname ~ '_cc(new|old)[0-9]*$'
+  AND NOT EXISTS (
+      SELECT 1
+      FROM pg_locks AS l
+      JOIN pg_database AS d ON d.oid = l.database
+      WHERE d.datname = current_database()
+        AND l.relation = x.indrelid
+        AND l.mode = 'ShareUpdateExclusiveLock'
+        AND l.granted);
+```
+
+As the table's owner, right after listing them, `SET lock_timeout = '5s'` and `DROP INDEX CONCURRENTLY <copy>`
+each. A drop waits for the transactions on the table to end. If it times out, list the copies again before the
+next try: a rebuild that has started since would fail with a deadlock on a drop that waits for it. An `_ccold`
+may still hold its index's schedule (above): let the worker's next round move that first, or set it again after
+the drop.
+
 <a id="how-long-a-rebuild-waits"></a>
 
 **How long a rebuild waits.** One worker rebuilds the indexes of a database one after the other, so what one
