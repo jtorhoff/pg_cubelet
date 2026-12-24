@@ -54,8 +54,7 @@ pub(crate) fn extension_namespace() -> String {
 }
 
 /// The installed version of extension `name` in this database, `None`
-/// if not installed: the worker skips such databases and detects skew
-/// against the preloaded library.
+/// if not installed.
 pub(crate) fn extension_version(name: &str) -> Option<String> {
     Spi::get_one_with_args::<String>(
         r#"

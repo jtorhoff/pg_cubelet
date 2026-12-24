@@ -1563,14 +1563,9 @@ mod tests {
     /// decides.
     #[test]
     fn blocked_assignment_is_exact_far_from_the_origin() {
-        let shift = |v: Vec<Vec<f32>>| -> Vec<Vec<f32>> {
-            v.into_iter()
-                .map(|r| r.into_iter().map(|x| x + 1000.0).collect())
-                .collect()
-        };
         assert_blocked_is_exact(
-            &shift(random_rows(11, 40, 768, 0.0)),
-            shift(random_rows(12, 25, 768, 0.0)),
+            &random_rows(11, 40, 768, 1000.0),
+            random_rows(12, 25, 768, 1000.0),
             "offset 1000",
         );
     }

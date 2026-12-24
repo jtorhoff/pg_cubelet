@@ -1,7 +1,7 @@
-//! Test support for the RaBitQ quantiser: deterministic data, an f64
-//! oracle written from the formulas alone (it shares no code with
-//! `rotation.rs`, `rabitq.rs` or `kernel.rs`), and the
-//! error statistics. Pure functions only: plain `#[test]`s link
+//! Test support for the engine: deterministic data, and for the
+//! RaBitQ quantiser an f64 oracle written from the formulas alone (it
+//! shares no code with `rotation.rs`, `rabitq.rs` or `kernel.rs`) and
+//! the error statistics. Pure functions only: plain `#[test]`s link
 //! without Postgres.
 
 #![forbid(unsafe_code)]
