@@ -205,8 +205,8 @@ fn keep_best(
 }
 
 /// The live rows nearest `query`, best first, each with its exact
-/// key and its list: the best `pool` candidates of the `probes`
-/// nearest lists, rescored (`engine::shadow`,
+/// key and its list: the best `pool` candidates of `lists`
+/// ([`Directory::ranked_first`]), rescored (`engine::shadow`,
 /// `engine::recalibrate`). No session setting applies, and
 /// `cubelet.last_scan_stats()` keeps the last scan's.
 pub(crate) fn nearest(
@@ -215,7 +215,7 @@ pub(crate) fn nearest(
     meta: &MetaPage,
     directory: &Directory,
     query: &[f32],
-    probes: usize,
+    lists: &[(usize, f32)],
     pool: usize,
 ) -> Vec<(f32, (u32, u16), usize)> {
     let mut scorer = scorer(index, meta, query);
@@ -223,9 +223,7 @@ pub(crate) fn nearest(
     let mut found: Vec<(Candidate, usize)> = Vec::new();
     let mut below = f32::INFINITY;
     let pool = pool.max(1);
-    for (entry, _) in
-        directory.ranked_first(meta.metric, query, probes)
-    {
+    for &(entry, _) in lists {
         check_for_interrupts();
         scorer.prepare(
             entry as u32,
@@ -319,7 +317,11 @@ impl IvfCont {
 
         let directory = cached_directory(index, meta);
 
-        let Batch { pool, nprobe } = plan::batch(
+        let Batch {
+            pool,
+            nprobe,
+            ranking,
+        } = plan::batch(
             meta,
             pred.is_some(),
             For::Scan {
@@ -335,7 +337,7 @@ impl IvfCont {
             usize::MAX
         };
         let ranked = directory
-            .ranked_first(meta.metric, &query, keep)
+            .ranked_first(ranking, meta.metric, &query, keep)
             .into_iter()
             .map(|(i, _)| (i as u32, directory.list_head(i)));
         let lists = Lists::new(ranked, directory.n_live());

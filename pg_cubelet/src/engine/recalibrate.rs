@@ -18,6 +18,7 @@
 use super::{
     blockscan::nan_last,
     buffer::Index,
+    cache::Ranking,
     calibrate::{
         MIN_ROWS, MIN_SAMPLES, Outcome, REFINE_EVALUATIONS,
         RESCORE_COST, Stats, TOP_K, cheapest, nprobe_levels,
@@ -145,7 +146,7 @@ fn probe_codes(dim: u32) -> f64 {
 }
 
 /// The codes a calibration reads at most, as `engine::calibrate`
-/// counts them: each search ranks every centroid.
+/// counts them: as if each search ranked every centroid.
 fn most_codes(
     rows: f64,
     lists: usize,
@@ -269,14 +270,20 @@ pub(crate) fn measure(
         return Err(Unmeasurable::FewQueries(queries.len()));
     }
 
-    let top = |query: &Query, probes: usize, pool: usize| {
+    let top = |ranking, query: &Query, probes, pool| {
+        let lists = directory.ranked_first(
+            ranking,
+            meta.metric,
+            &query.vector,
+            probes,
+        );
         let found = nearest(
             index,
             heap,
             meta,
             &directory,
             &query.vector,
-            probes,
+            &lists,
             pool,
         );
 
@@ -291,7 +298,8 @@ pub(crate) fn measure(
     let queries: Vec<(Query, f32)> = queries
         .into_iter()
         .filter_map(|query| {
-            let near = top(&query, deep, truth_pool(pool));
+            let near =
+                top(Ranking::Every, &query, deep, truth_pool(pool));
             let reach = *near.get(TOP_K - 1)?;
 
             Some((query, reach))
@@ -311,10 +319,16 @@ pub(crate) fn measure(
             let hits: Vec<u8> = queries
                 .iter()
                 .map(|(query, reach)| {
-                    top(query, nprobe as usize, pool)
-                        .into_iter()
-                        .filter(|&key| nan_last(key, *reach).is_le())
-                        .count() as u8
+                    // In a scan's order.
+                    top(
+                        Ranking::ByGroups,
+                        query,
+                        nprobe as usize,
+                        pool,
+                    )
+                    .into_iter()
+                    .filter(|&key| nan_last(key, *reach).is_le())
+                    .count() as u8
                 })
                 .collect();
 

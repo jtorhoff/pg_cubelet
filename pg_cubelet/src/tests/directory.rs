@@ -1,6 +1,6 @@
 // The centroid directory's two levels: center pages, and the pages of
-// each group of lists (`engine::pages` module docs). Builds write one
-// group; these cut the lists into several.
+// each group of lists (`engine::pages` module docs). Builds of few
+// lists write one group; these cut the lists into several.
 
 /// Builds `case` with its directory cut into `groups` groups.
 fn build_in_groups(
@@ -94,7 +94,7 @@ fn a_directory_in_groups_reads_as_one_in_one_group() {
 }
 
 /// A center page's entry holds the mean of its group's centroids,
-/// unit for cosine. Nothing reads it yet, but indexes keep it.
+/// unit for cosine.
 #[pg_test]
 fn the_center_pages_hold_each_groups_center() {
     install_am_opclasses();
@@ -401,4 +401,324 @@ fn the_directory_walks_refuse_another_number_of_groups() {
         });
         assert_sql_error(&cleanup, "XX002", &[part, count]);
     }
+}
+
+/// A copy of a row goes to the list the build gave the row, by its
+/// nearest groups, also where another list is nearer.
+#[pg_test]
+fn an_insert_goes_to_the_list_a_build_gives() {
+    use crate::engine::{build::TEST_GROUPED_LISTS, metric::Metric};
+
+    install_am_opclasses();
+    let (n, lists) = (4_000, 400);
+    // Spread out, so that a row's nearest list can lie in none of
+    // its groups.
+    let mut vectors = uniform_random_vectors(359, n, 24);
+    vectors.extend_from_within(..500);
+    for (table, opclass, metric) in [
+        ("dir_insert_l2", "vector_l2_ops", Metric::L2),
+        ("dir_insert_cos", "vector_cosine_ops", Metric::Cosine),
+    ] {
+        let case = SplitCase {
+            opclass,
+            built: n,
+            options: "n_lists = 400, seed = 7",
+            ..SplitCase::new(table)
+        };
+        TEST_GROUPED_LISTS.set(Some(lists));
+        let oid = case.build(&vectors);
+        TEST_GROUPED_LISTS.set(None);
+
+        let ids = ids_by_ctid(table);
+        let mut list_of = vec![usize::MAX; vectors.len() + 1];
+        let mut farther = 0;
+        split_with(oid, |index, meta| {
+            assert!(meta.n_groups > 32, "{}", meta.n_groups);
+            let directory =
+                crate::engine::scan::cached_directory(index, meta);
+            for list in 0..directory.n_entries() {
+                for tid in crate::engine::split::test_tail_tids(
+                    index, meta, list,
+                ) {
+                    list_of[ids[&ctid_to_id(&tid)] as usize] = list;
+                }
+            }
+            for id in 1..=500 {
+                let ranked =
+                    directory.ranked(metric, &vectors[id - 1]);
+                farther += usize::from(ranked[0].0 != list_of[id]);
+            }
+        });
+        for id in 1..=500 {
+            assert_eq!(
+                list_of[n + id],
+                list_of[id],
+                "{opclass}, row {id}"
+            );
+        }
+        assert!(farther > 0, "premise: some have a nearer list");
+    }
+}
+
+/// Each row's id by its ctid.
+fn ids_by_ctid(
+    table: &str
+) -> std::collections::HashMap<String, i64> {
+    ctid_map(table)
+        .into_iter()
+        .map(|(id, tid)| (tid, id.parse().unwrap()))
+        .collect()
+}
+
+/// The ids of the rows in the first `keep` lists of a ranking.
+fn ids_ranked(
+    oid: pg_sys::Oid,
+    table: &str,
+    ranking: crate::engine::cache::Ranking,
+    query: &[f32],
+    keep: usize,
+) -> Vec<i64> {
+    let ids = ids_by_ctid(table);
+    let mut found: Vec<i64> = split_with(oid, |index, meta| {
+        crate::engine::scan::cached_directory(index, meta)
+            .ranked_first(ranking, meta.metric, query, keep)
+            .into_iter()
+            .flat_map(|(list, _)| {
+                crate::engine::split::test_tail_tids(
+                    index, meta, list,
+                )
+            })
+            .map(|tid| ids[&ctid_to_id(&tid)])
+            .collect()
+    });
+    found.sort_unstable();
+
+    found
+}
+
+/// Only an unfiltered scan's first batch takes the nearest groups'
+/// lists first: a filtered one takes the nearest lists, and so does
+/// an iterative one, `auto`'s second included.
+#[pg_test]
+fn only_an_unfiltered_first_batch_ranks_by_groups() {
+    use crate::engine::{
+        build::TEST_DIRECTORY_GROUPS,
+        cache::{Ranking, TEST_RANKED_GROUPS},
+    };
+
+    install_am_opclasses();
+    let vectors = uniform_random_vectors(367, 2_000, 8);
+    let case = SplitCase {
+        built: 2_000,
+        tenant: Some(|_| Some(1)),
+        options: "n_lists = 40, small_n_threshold = 100, seed = 7",
+        ..SplitCase::new("dir_ranked")
+    };
+    TEST_DIRECTORY_GROUPS.set(Some(8));
+    let oid = case.build(&vectors);
+    TEST_DIRECTORY_GROUPS.set(None);
+    TEST_RANKED_GROUPS.set(Some(1));
+    // Four lists, and every row of them.
+    run_sql(
+        r#"
+            SET cubelet.scan_fraction = 0.1;
+
+            SET cubelet.rescore_multiplier = 100;
+
+            SET cubelet.scan_prune = OFF;
+
+            SET cubelet.force_scan_mode = 'h';
+        "#,
+    );
+    let query = vectors
+        .iter()
+        .find(|query| {
+            let first = |ranking| {
+                ids_ranked(oid, case.table, ranking, query, 1)
+            };
+
+            first(Ranking::Every) != first(Ranking::ByGroups)
+        })
+        .expect("a query whose nearest list is in another group");
+    let lists =
+        |ranking| ids_ranked(oid, case.table, ranking, query, 4);
+    let scan = |filter: &str, limit| {
+        let rows =
+            ranked_rows(case.table, filter, query, limit, false);
+        let mut ids: Vec<i64> = rows.iter().map(|r| r.0).collect();
+        ids.sort_unstable();
+
+        ids
+    };
+
+    set_iterative_scan("off");
+    assert_eq!(scan("true", 2_000), lists(Ranking::ByGroups));
+    assert_eq!(scan("tenant = 1", 2_000), lists(Ranking::Every));
+    reset_iterative_scan();
+    let all: Vec<i64> = (1..=2_000).collect();
+    assert_eq!(
+        scan("true", 2_000),
+        all,
+        "auto goes on to every list"
+    );
+    set_iterative_scan("relaxed_order");
+    let nearest = ranked_rows(case.table, "true", query, 1, true);
+    let found = ranked_rows(case.table, "true", query, 1, false);
+    assert_eq!(found, nearest, "in the nearest list");
+    assert_eq!(scan("true", 2_000), all);
+    reset_iterative_scan();
+    TEST_RANKED_GROUPS.set(None);
+}
+
+/// A build's calibration and a later one count what a ranking by
+/// groups misses: with one group ranked first they probe more lists.
+#[pg_test]
+fn calibrations_count_what_the_groups_miss() {
+    use crate::engine::cache::TEST_RANKED_GROUPS;
+
+    install_am_opclasses();
+    // The sixteen lists of a group are any lists, as the test cuts
+    // them, so most of the first ones are far.
+    let vectors = uniform_random_vectors(373, 4_000, 16);
+    let case = |table| SplitCase {
+        built: 4_000,
+        options: "n_lists = 64, small_n_threshold = 100, seed = 7",
+        ..SplitCase::new(table)
+    };
+    let (every, by_groups) =
+        (case("dir_calib_every"), case("dir_calib_groups"));
+
+    build_in_groups(&every, &vectors, 4);
+    TEST_RANKED_GROUPS.set(Some(1));
+    build_in_groups(&by_groups, &vectors, 4);
+
+    let probes = |case: &SplitCase<'_>| {
+        let meta = index_meta(&case.index());
+        assert!(meta.calibrated());
+
+        meta.default_nprobe()
+    };
+    let before = probes(&every);
+    assert!(probes(&by_groups) > before, "{before}");
+    Spi::run_with_args(
+        "SELECT * FROM cubelet.recalibrate($1::REGCLASS)",
+        &[every.index().into()],
+    )
+    .expect("recalibrate");
+    TEST_RANKED_GROUPS.set(None);
+    assert_eq!(index_meta(&every.index()).n_groups, 4);
+    assert!(probes(&every) > before, "{before}");
+}
+
+/// A group on several directory pages, two entries each, is ranked as
+/// one: the first half of the lists probed is the nearer group's,
+/// told from the pages' bytes.
+#[pg_test]
+fn a_group_of_several_pages_is_ranked_whole() {
+    use crate::engine::{
+        build::TEST_DIRECTORY_GROUPS,
+        cache::TEST_RANKED_GROUPS,
+        metric::{Metric, exact_distance},
+    };
+
+    install_am_opclasses();
+    let vectors = deterministic_clustered_vectors(379, 800, 960, 8);
+    let case = SplitCase {
+        built: 800,
+        options: "n_lists = 8, small_n_threshold = 100, seed = 7",
+        ..SplitCase::new("dir_wide_groups")
+    };
+    TEST_DIRECTORY_GROUPS.set(Some(2));
+    case.build(&vectors);
+    TEST_DIRECTORY_GROUPS.set(None);
+    let decoded = rq_decode(&case.index(), false);
+    let ids = ids_by_ctid(case.table);
+    let nearest = |to: &[Vec<f32>], query: &[f32]| -> Vec<usize> {
+        let d =
+            |i: &usize| exact_distance(Metric::L2, query, &to[*i]);
+        let mut order: Vec<usize> = (0..to.len()).collect();
+        order.sort_by(|a, b| d(a).total_cmp(&d(b)));
+
+        order
+    };
+    let centers: Vec<Vec<f32>> =
+        decoded.centers.iter().map(|c| c.0.clone()).collect();
+    assert_eq!((centers.len(), decoded.centers[0].1), (2, 4));
+    run_sql(
+        r#"
+            SET cubelet.scan_fraction = 0.5;
+
+            SET cubelet.rescore_multiplier = 100;
+        "#,
+    );
+    set_iterative_scan("off");
+    TEST_RANKED_GROUPS.set(Some(1));
+    let mut other = 0;
+
+    for query in vectors.iter().step_by(97) {
+        let group = nearest(&centers, query)[0];
+        let lists = 4 * group..4 * (group + 1);
+        let every = &nearest(&decoded.centroids, query)[..4];
+        other +=
+            usize::from(every.iter().any(|l| !lists.contains(l)));
+        let mut want: Vec<i64> = decoded.lists[lists]
+            .iter()
+            .flatten()
+            .map(|r| ids[&format!("{}:{}", r.tid.0, r.tid.1)])
+            .collect();
+        want.sort_unstable();
+        let mut got: Vec<i64> =
+            ranked_rows(case.table, "true", query, 800, false)
+                .into_iter()
+                .map(|row| row.0)
+                .collect();
+        got.sort_unstable();
+        assert_eq!(got, want);
+    }
+    TEST_RANKED_GROUPS.set(None);
+    reset_iterative_scan();
+    assert!(other > 0, "premise: a nearer list in the other group");
+}
+
+/// A center whose group has no page is a corrupt index: the groups
+/// after it would be taken for it.
+#[pg_test]
+fn a_group_without_a_page_is_refused() {
+    install_am_opclasses();
+    let vectors = deterministic_clustered_vectors(383, 1_000, 8, 8);
+    let case = SplitCase {
+        built: 1_000,
+        options: "n_lists = 8, seed = 7",
+        ..SplitCase::new("dir_no_page")
+    };
+    let oid = build_in_groups(&case, &vectors, 3);
+    split_with(oid, |index, meta| {
+        use crate::engine::{
+            buffer::{self, Image, Lock},
+            metapage::INVALID_BLOCK,
+            pages::DIR_HEADER_SIZE,
+        };
+        let mut page =
+            index.read(meta.centers_start, Lock::Exclusive);
+        // The first center's list head, past its 8 components.
+        let at = DIR_HEADER_SIZE + 8 * 4;
+        buffer::write(
+            index,
+            [(&mut page, Image::Delta)],
+            |[image]| {
+                image.contents_mut()[at..at + 4]
+                    .copy_from_slice(&INVALID_BLOCK.to_le_bytes())
+            },
+        );
+        drop(page);
+        index.invalidate_relcache();
+    });
+    // The caches drop the directory between commands.
+    Spi::run("SELECT 1").unwrap();
+
+    let error = error_of(|| {
+        split_rows(oid);
+    });
+
+    assert_sql_error(&error, "XX002", &["has no page"]);
 }

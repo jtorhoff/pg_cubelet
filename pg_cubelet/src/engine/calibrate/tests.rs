@@ -313,6 +313,7 @@ struct Fixture {
     vectors: Vec<Vec<f32>>,
     queries: Vec<Vec<f32>>,
     centroids: Vec<Vec<f32>>,
+    grouping: Grouping,
     lists: Vec<Vec<u32>>,
     codes: Vec<u8>,
     rnorm: Vec<f32>,
@@ -355,6 +356,11 @@ fn fixture_of(
         vectors: Vec::new(),
         queries,
         centroids: km.centroids.clone(),
+        grouping: Grouping::cut(
+            &km.centroids,
+            vec![km.centroids.len()],
+            metric,
+        ),
         lists: vec![Vec::new(); km.centroids.len()],
         codes: Vec::new(),
         rnorm: Vec::new(),
@@ -503,6 +509,7 @@ fn built_of<'a>(
         dim: f.vectors[0].len(),
         has_filter: false,
         centroids: &f.centroids,
+        grouping: &f.grouping,
         counts: &pages.counts,
         pages,
     }
@@ -1550,6 +1557,11 @@ fn without_row(
         vectors,
         queries: Vec::new(),
         centroids: f.centroids.clone(),
+        grouping: Grouping::cut(
+            &f.centroids,
+            f.grouping.sizes.clone(),
+            f.metric,
+        ),
         lists: f
             .lists
             .iter()
@@ -2315,4 +2327,58 @@ fn places_at_once_fit_the_bytes() {
     assert_eq!(places_at_once(200, 2_000, 10 * place - 1), 9);
     assert_eq!(places_at_once(200, 2_000, 1), 1);
     assert_eq!(places_at_once(0, 0, 7), 7);
+}
+
+/// The sample's queries take the lists in the order a scan does,
+/// the nearest groups' first, empty lists left out.
+#[test]
+fn calibration_ranks_the_lists_as_a_scan() {
+    use crate::engine::cache::{Directory, Ranking};
+
+    for metric in [Metric::L2, Metric::Ip] {
+        let mut f = mixture_fixture(32, 1_200, 160, metric);
+        let mut pages = MemPages::of(&f);
+        pages.counts[3] = 0;
+        f.grouping = Grouping::cut(&f.centroids, vec![2; 80], metric);
+        let mut directory =
+            Directory::try_with_capacity(32, 64, 160, 0).unwrap();
+        for (lists, center) in
+            f.grouping.lists().zip(&f.grouping.centers)
+        {
+            directory.push_center(center.iter().copied());
+            directory.open_group();
+            for l in lists {
+                let head = if pages.counts[l] > 0 {
+                    1
+                } else {
+                    INVALID_BLOCK
+                };
+                directory.push(
+                    f.centroids[l].iter().copied(),
+                    head,
+                    1,
+                    |_, _| (),
+                );
+            }
+        }
+        let built = built_of(&f, &pages);
+        let mut by_groups = 0;
+
+        for query in &f.queries {
+            let ranked = |ranking| -> Vec<u32> {
+                directory
+                    .ranked_first(ranking, metric, query, usize::MAX)
+                    .into_iter()
+                    .map(|(list, _)| list as u32)
+                    .collect()
+            };
+            let scan = ranked(Ranking::ByGroups);
+            assert_eq!(built.ranked(query), scan, "{metric:?}");
+            by_groups += usize::from(scan != ranked(Ranking::Every));
+        }
+        assert!(
+            by_groups > 0,
+            "premise: the groups change the order"
+        );
+    }
 }

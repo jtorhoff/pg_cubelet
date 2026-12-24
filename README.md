@@ -89,7 +89,8 @@ the settings.
 - **Metapage**: the index's parameters, its random seed and the search defaults measured by its build or its
   last recalibration.
 - **Filter statistics**: one page, only if the index has a filter column.
-- **Centroid directory**: each list's centroid and first page.
+- **Centroid directory**: each list's centroid and first page. From 1,000 lists on, the lists lie in groups of
+  close ones, and each group's center is kept too.
 - **List pages**: a record for each row, with its code, a few correction terms, its location in the table
   and, if there is one, its filter value. At 768 dimensions a record is 116 bytes (125 with a filter
   column), 64 to a page, against about 3 KB for the `vector` itself.
@@ -120,7 +121,10 @@ list, and searches become approximate, with uncalibrated defaults until a rebuil
 
 ### Search
 
-1. Rank the centroids and pick the lists nearest the query.
+1. Rank the centroids and pick the lists nearest the query. In an index of more than 64 groups, the lists of the
+   64 groups closest to the query come first [6, 7], and the others are only looked at if those are not enough.
+   Searches with an equality filter on the index's filter column, and those that go on for more rows, rank every
+   list.
 2. Quantize the query to 4 bits per dimension and score every code in those lists with table lookups
    [8, 13]. The estimated distance is unbiased and comes with an error bound.
 3. Fetch the best candidates from the table and compute their exact distances. By default the first batch
@@ -140,7 +144,8 @@ a match is not scored.
 
 ### Changes over time
 
-- **Insert**: the row is encoded and appended to the list of its nearest centroid. Centroids do not move.
+- **Insert**: the row is encoded and appended to the list of its nearest centroid, found by groups as the build
+  does. Centroids do not move.
 - **`VACUUM`**: dead rows are removed, and a list that has grown well past its expected length is split in
   two, by 2-means with k-means++ seeding [14]. This is the split step of SPFresh [15], without its
   reassignment of rows in neighboring lists. The default number of lists to probe grows with the square root

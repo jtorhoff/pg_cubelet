@@ -1382,7 +1382,7 @@ fn a_build_in_batches_trains_as_its_batches_do() {
     use crate::engine::{
         build::{TEST_BATCH_ROWS, TEST_GROUPED_LISTS},
         distance,
-        groups::MIN_LISTS,
+        groups::{Grouping, MIN_LISTS, default_groups},
         kmeans::{KMeans, MAX_ITERATIONS, draw_sample},
         metric::Metric,
         rows::{Held, MIN_E3M4_DIM, Sample},
@@ -1521,8 +1521,19 @@ fn a_build_in_batches_trains_as_its_batches_do() {
                 "premise, {column} {ops}: {messages:?}"
             );
             let built = rq_decode(&format!("{table}_idx"), false);
+            let mut want = trained(grouped_from);
+            if lists >= grouped_from {
+                // The directory has them group by group.
+                Grouping::cluster(
+                    &mut want,
+                    default_groups(lists),
+                    metric,
+                    seed,
+                    1,
+                );
+            }
             assert!(
-                built.centroids == trained(grouped_from),
+                built.centroids == want,
                 "{column} {ops}, {grouped_from}, {parallelism}"
             );
             Spi::run(&format_sql(
@@ -1536,15 +1547,15 @@ fn a_build_in_batches_trains_as_its_batches_do() {
     Spi::run("RESET log_min_messages").expect("reset level");
 }
 
-/// A build over many lists puts each row in the list its nearest
-/// groups give it, by L2 and by cosine, whatever the parallelism,
-/// and some in another than the nearest; one of a list too few
-/// puts every row in the nearest.
+/// A build over many lists keeps them in groups and puts each row in
+/// the list its nearest groups give it, by L2 and by cosine, whatever
+/// the parallelism, and some in another than the nearest; one of a
+/// list too few puts every row in the nearest.
 #[pg_test]
 fn a_build_of_many_lists_assigns_by_groups() {
     use crate::engine::{
         build::TEST_GROUPED_LISTS,
-        groups::{Groups, SEARCHED, default_groups},
+        groups::{Grouping, Groups, SEARCHED},
         kmeans::KMeans,
         metric::Metric,
     };
@@ -1552,8 +1563,6 @@ fn a_build_of_many_lists_assigns_by_groups() {
     let (table, n, dim, lists, seed) =
         ("grouped_lists", 4_000, 24, 400usize, 5);
     let index = format!("{table}_idx");
-    let n_groups = default_groups(lists);
-    assert!(n_groups as usize > 2 * SEARCHED, "premise");
     run_fmt(
         r#"
             CREATE TABLE %I (
@@ -1636,15 +1645,24 @@ fn a_build_of_many_lists_assigns_by_groups() {
             };
             let vectors: Vec<&[f32]> =
                 rows.iter().map(|r| r.1.as_slice()).collect();
-            let groups =
-                Groups::new(&km.centroids, n_groups, metric, seed, 1);
-            let (mut want, mut nearest) = (vec![0; n], vec![0; n]);
-            groups.assign_rows(&vectors, SEARCHED, &mut want);
+            let mut nearest = vec![0; n];
             km.assign_rows(&vectors, metric, &mut nearest);
-            assert_ne!(want, nearest, "premise, {ops}");
-            if !grouped {
-                want = nearest;
-            }
+            let (centers, sizes): (Vec<_>, Vec<_>) =
+                built.centers.into_iter().unzip();
+            let want = if grouped {
+                assert!(sizes.len() > 2 * SEARCHED, "{sizes:?}");
+                let stored = Grouping { centers, sizes };
+                let mut want = vec![0; n];
+                Groups::of(&stored, &km.centroids, metric)
+                    .assign_rows(&vectors, SEARCHED, &mut want);
+                assert_ne!(want, nearest, "premise, {ops}");
+
+                want
+            } else {
+                assert_eq!(sizes, [lists], "{ops}");
+
+                nearest
+            };
             let mut got: Vec<(String, usize)> = built
                 .lists
                 .iter()

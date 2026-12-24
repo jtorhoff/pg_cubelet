@@ -8,6 +8,7 @@
 
 use crate::engine::{
     buffer::Index,
+    cache::Ranking,
     metapage::{self, INVALID_BLOCK, MetaPage},
     options::{ASSUMED_TOP_K, FALLBACK_POOL, fallback_nprobe},
     stats,
@@ -145,6 +146,7 @@ pub(crate) struct Batch {
     /// Lists in the first batch. At least 1 for an iterative scan,
     /// whose later batches probe as many again.
     pub(crate) nprobe: usize,
+    pub(crate) ranking: Ranking,
 }
 
 /// The [`Batch`] of a scan on `meta`, `filtered` behind a pushed key.
@@ -177,6 +179,14 @@ pub(crate) fn batch(
             filtered,
             iterative,
         ),
+        // By groups only where the probe count is calibrated for
+        // what they miss: not behind a pushed key. An iterative scan
+        // can want every list.
+        ranking: if filtered || iterative {
+            Ranking::Every
+        } else {
+            Ranking::ByGroups
+        },
     }
 }
 

@@ -37,21 +37,154 @@ use super::{
     blockscan::nan_last,
     buffer::Index,
     chain::ChainRef,
-    distance,
+    distance, groups,
     metapage::{INVALID_BLOCK, MetaPage},
     metric::{Metric, exact_distance, l2_norm},
     rotation::Rotation,
 };
 
+/// Which lists come first in a query's ranking
+/// ([`Directory::ranked_first`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Ranking {
+    /// The nearest, every list compared.
+    Every,
+    /// Those of the [`groups::RANKED`] nearest groups, nearest first,
+    /// then the others. A scan that wants no more lists than the
+    /// first hold compares no others. The order does not depend on
+    /// how many it wants, so calibration can take what a small probe
+    /// count reads for the start of what a larger one does.
+    ByGroups,
+}
+
+/// The groups [`Ranking::ByGroups`] ranks first.
+pub(crate) fn ranked_groups() -> usize {
+    #[cfg(feature = "pg_test")]
+    if let Some(groups) = TEST_RANKED_GROUPS.with(Cell::get) {
+        return groups;
+    }
+
+    groups::RANKED
+}
+
+#[cfg(feature = "pg_test")]
+thread_local! {
+    /// TEST-ONLY: [`ranked_groups`], for an index of few groups.
+    pub(crate) static TEST_RANKED_GROUPS: Cell<Option<usize>> =
+        const { Cell::new(None) };
+}
+
+/// The first `keep` of `found`, nearest first (ties by number, a NaN
+/// last). Only those are sorted: a scan probes few of an index's
+/// lists, and sorting them all takes longer than the distances at 128
+/// dimensions.
+pub(crate) fn nearest_first(
+    mut found: Vec<(usize, f32)>,
+    keep: usize,
+) -> Vec<(usize, f32)> {
+    // A total order, so the cut keeps what a whole sort would.
+    let nearer = |a: &(usize, f32), b: &(usize, f32)| {
+        nan_last(a.1, b.1).then(a.0.cmp(&b.0))
+    };
+    if keep < found.len() {
+        found.select_nth_unstable_by(keep, nearer);
+        found.truncate(keep);
+    }
+    found.sort_unstable_by(nearer);
+
+    found
+}
+
+/// Vectors of one dimension and their Euclidean norms.
+struct Vectors {
+    dim: usize,
+    values: Vec<f32>,
+    norms: Vec<f32>,
+}
+
+impl Vectors {
+    fn new(dim: usize) -> Self {
+        Vectors {
+            dim,
+            values: Vec::new(),
+            norms: Vec::new(),
+        }
+    }
+
+    fn try_reserve_exact(
+        &mut self,
+        n: usize,
+    ) -> Result<(), std::collections::TryReserveError> {
+        // Past `usize`, too much for any allocator.
+        self.values.try_reserve_exact(n.saturating_mul(self.dim))?;
+
+        self.norms.try_reserve_exact(n)
+    }
+
+    fn push(
+        &mut self,
+        vector: impl IntoIterator<Item = f32>,
+    ) {
+        let at = self.values.len();
+        self.values.extend(vector);
+        assert_eq!(
+            self.values.len() - at,
+            self.dim,
+            "pg_cubelet: a directory entry of another dimension"
+        ); // internal
+        self.norms.push(l2_norm(&self.values[at..]));
+    }
+
+    fn at(
+        &self,
+        i: usize,
+    ) -> &[f32] {
+        &self.values[i * self.dim..(i + 1) * self.dim]
+    }
+
+    /// The distance to `query` of each of `among`.
+    fn distances(
+        &self,
+        metric: Metric,
+        query: &[f32],
+        among: &[usize],
+    ) -> Vec<(usize, f32)> {
+        if metric != Metric::Cosine {
+            return among
+                .iter()
+                .map(|&i| {
+                    (i, exact_distance(metric, query, self.at(i)))
+                })
+                .collect();
+        }
+        // The query is loaded once for four vectors, and no norm is
+        // recomputed.
+        let norm = l2_norm(query);
+        let mut found = Vec::with_capacity(among.len());
+        for four in among.chunks(4) {
+            // A short last chunk repeats its last entry.
+            let vs = std::array::from_fn(|j| {
+                self.at(four[j.min(four.len() - 1)])
+            });
+            let dots = distance::dot_four(query, vs);
+            for (&i, ab) in four.iter().zip(dots) {
+                let d =
+                    distance::cosine_from(ab, norm, self.norms[i]);
+                found.push((i, d));
+            }
+        }
+
+        found
+    }
+}
+
 /// An index's centroid directory: per entry the centroid, its norm,
 /// its list's first block and chain id, and the rotated centroid `P^T
-/// c` the per-list query prep subtracts.
+/// c` the per-list query prep subtracts; and the groups the entries
+/// lie in.
 pub(crate) struct Directory {
-    dim: usize,
     padded: usize,
-    centroids: Vec<f32>,
-    /// Each centroid's Euclidean norm.
-    norms: Vec<f32>,
+    centroids: Vectors,
     heads: Vec<u32>,
     chains: Vec<u32>,
     rotated: Vec<f32>,
@@ -59,6 +192,9 @@ pub(crate) struct Directory {
     /// left it, `INVALID_BLOCK` before one: where the next starts
     /// (`engine::insert`). Others may have extended the list since.
     tails: Vec<Cell<pg_sys::BlockNumber>>,
+    /// The groups' centers, and each one's first entry.
+    centers: Vectors,
+    starts: Vec<usize>,
     /// The metapage generation it was read at, which its
     /// [`ChainRef`]s carry.
     generation: u32,
@@ -75,24 +211,53 @@ impl Directory {
         generation: u32,
     ) -> Result<Self, std::collections::TryReserveError> {
         let mut directory = Directory {
-            dim,
             padded,
-            centroids: Vec::new(),
-            norms: Vec::new(),
+            centroids: Vectors::new(dim),
             heads: Vec::new(),
             chains: Vec::new(),
             rotated: Vec::new(),
             tails: Vec::new(),
+            centers: Vectors::new(dim),
+            starts: Vec::new(),
             generation,
         };
-        directory.centroids.try_reserve_exact(n * dim)?;
-        directory.norms.try_reserve_exact(n)?;
+        directory.centroids.try_reserve_exact(n)?;
         directory.heads.try_reserve_exact(n)?;
         directory.chains.try_reserve_exact(n)?;
         directory.rotated.try_reserve_exact(n * padded)?;
         directory.tails.try_reserve_exact(n)?;
 
         Ok(directory)
+    }
+
+    /// Room for `n` groups, as [`try_with_capacity`] for entries.
+    ///
+    /// [`try_with_capacity`]: Self::try_with_capacity
+    pub(crate) fn try_reserve_groups(
+        &mut self,
+        n: usize,
+    ) -> Result<(), std::collections::TryReserveError> {
+        self.centers.try_reserve_exact(n)?;
+
+        self.starts.try_reserve_exact(n)
+    }
+
+    /// The next group's center.
+    pub(crate) fn push_center(
+        &mut self,
+        center: impl IntoIterator<Item = f32>,
+    ) {
+        self.centers.push(center);
+    }
+
+    /// Begins the next group, of the centers pushed: the entries
+    /// pushed from here on are its.
+    pub(crate) fn open_group(&mut self) {
+        assert!(
+            self.starts.len() < self.centers.norms.len(),
+            "pg_cubelet: a group without a center"
+        ); // internal
+        self.starts.push(self.n_entries());
     }
 
     pub(crate) fn push(
@@ -102,20 +267,16 @@ impl Directory {
         chain_id: u32,
         rotate: impl FnOnce(&[f32], &mut [f32]),
     ) {
-        let at = self.centroids.len();
-        self.centroids.extend(centroid);
-        assert_eq!(
-            self.centroids.len() - at,
-            self.dim,
-            "pg_cubelet: a directory entry of another dimension"
-        ); // internal
-        self.norms.push(l2_norm(&self.centroids[at..]));
+        self.centroids.push(centroid);
         self.heads.push(head);
         self.chains.push(chain_id);
         self.tails.push(Cell::new(INVALID_BLOCK));
         let to = self.rotated.len();
         self.rotated.resize(to + self.padded, 0.0);
-        rotate(&self.centroids[at..], &mut self.rotated[to..]);
+        rotate(
+            self.centroids.at(self.heads.len() - 1),
+            &mut self.rotated[to..],
+        );
     }
 
     pub(crate) fn n_entries(&self) -> usize {
@@ -126,7 +287,7 @@ impl Directory {
         &self,
         i: usize,
     ) -> &[f32] {
-        &self.centroids[i * self.dim..(i + 1) * self.dim]
+        self.centroids.at(i)
     }
 
     /// Entry `i`'s rotated centroid, `D` floats.
@@ -189,77 +350,143 @@ impl Directory {
         }
     }
 
-    /// The entries with a non-empty list and their distance to
-    /// `query`, nearest first (ties by entry, a NaN last). Empty
-    /// lists go before ranking: a probe slot spent on one returns
-    /// nothing, and at `nprobe = 1` would return no rows at all.
+    /// Every entry with a non-empty list and its distance to
+    /// `query`, nearest first.
     pub(crate) fn ranked(
         &self,
         metric: Metric,
         query: &[f32],
     ) -> Vec<(usize, f32)> {
-        self.ranked_first(metric, query, usize::MAX)
+        self.ranked_first(Ranking::Every, metric, query, usize::MAX)
     }
 
-    /// The first `keep` of [`ranked`](Self::ranked). Only those are
-    /// sorted: a scan probes few of an index's lists, and sorting
-    /// them all takes longer than the distances at 128 dimensions.
+    /// The first `keep` entries with a non-empty list in `ranking`'s
+    /// order, and their distance to `query`. Empty lists go before
+    /// ranking: a probe slot spent on one returns nothing, and at
+    /// `nprobe = 1` would return no rows at all.
     pub(crate) fn ranked_first(
         &self,
+        ranking: Ranking,
         metric: Metric,
         query: &[f32],
         keep: usize,
     ) -> Vec<(usize, f32)> {
-        let live: Vec<usize> = (0..self.n_entries())
-            .filter(|&i| self.list_head(i) != INVALID_BLOCK)
-            .collect();
-        let mut ranked: Vec<(usize, f32)> =
-            Vec::with_capacity(live.len());
-        match metric {
-            // The query is loaded once for four centroids, and no
-            // norm is recomputed.
-            Metric::Cosine => {
-                let norm = l2_norm(query);
-                for four in live.chunks(4) {
-                    // A short last chunk repeats its last entry.
-                    let cs = std::array::from_fn(|j| {
-                        self.centroid(four[j.min(four.len() - 1)])
-                    });
-                    let dots = distance::dot_four(query, cs);
-                    for (&i, ab) in four.iter().zip(dots) {
-                        let d = distance::cosine_from(
-                            ab,
-                            norm,
-                            self.norms[i],
-                        );
-                        ranked.push((i, d));
-                    }
-                }
-            }
-            Metric::L2 | Metric::Ip => {
-                ranked.extend(live.iter().map(|&i| {
-                    let c = self.centroid(i);
-                    (i, exact_distance(metric, query, c))
-                }));
-            }
-        }
-        // A total order, so the cut keeps what a whole sort would.
-        let nearer = |a: &(usize, f32), b: &(usize, f32)| {
-            nan_last(a.1, b.1).then(a.0.cmp(&b.0))
+        let n_groups = match ranking {
+            Ranking::Every => usize::MAX,
+            Ranking::ByGroups => ranked_groups(),
         };
-        if keep < ranked.len() {
-            ranked.select_nth_unstable_by(keep, nearer);
-            ranked.truncate(keep);
+
+        self.ranked_from(n_groups, metric, query, keep)
+    }
+
+    /// [`ranked_first`](Self::ranked_first) with the lists of the
+    /// `n_groups` nearest groups first.
+    fn ranked_from(
+        &self,
+        n_groups: usize,
+        metric: Metric,
+        query: &[f32],
+        keep: usize,
+    ) -> Vec<(usize, f32)> {
+        let rank = |lists: Vec<usize>, keep| {
+            nearest_first(
+                self.centroids.distances(metric, query, &lists),
+                keep,
+            )
+        };
+        let Some((near, far)) =
+            self.nearest_groups(n_groups, metric, query)
+        else {
+            return rank(self.live(0..self.n_entries()), keep);
+        };
+        let mut ranked = rank(self.live_in(&near), keep);
+        let missing = keep.saturating_sub(ranked.len());
+        if missing > 0 {
+            ranked.extend(rank(self.live_in(&far), missing));
         }
-        ranked.sort_unstable_by(nearer);
 
         ranked
     }
 
-    /// The entry with a non-empty list nearest to `vector` by
+    /// The `n` groups with the centers nearest to `query`, and the
+    /// others; `None` where that is every group.
+    fn nearest_groups(
+        &self,
+        n: usize,
+        metric: Metric,
+        query: &[f32],
+    ) -> Option<(Vec<usize>, Vec<usize>)> {
+        if self.starts.len() <= n {
+            return None;
+        }
+        let groups: Vec<usize> = (0..self.starts.len()).collect();
+        let near: Vec<usize> = nearest_first(
+            self.centers.distances(metric, query, &groups),
+            n,
+        )
+        .into_iter()
+        .map(|(group, _)| group)
+        .collect();
+        let far = groups
+            .into_iter()
+            .filter(|group| !near.contains(group))
+            .collect();
+
+        Some((near, far))
+    }
+
+    /// The entries of `among` with a non-empty list.
+    fn live(
+        &self,
+        among: impl Iterator<Item = usize>,
+    ) -> Vec<usize> {
+        among
+            .filter(|&i| self.list_head(i) != INVALID_BLOCK)
+            .collect()
+    }
+
+    /// Those of `groups`.
+    fn live_in(
+        &self,
+        groups: &[usize],
+    ) -> Vec<usize> {
+        let end = |group: usize| {
+            self.starts
+                .get(group + 1)
+                .copied()
+                .unwrap_or(self.n_entries())
+        };
+
+        self.live(groups.iter().flat_map(|&g| self.starts[g]..end(g)))
+    }
+
+    /// The list a row goes to: the nearest
+    /// ([`nearest_of`](Self::nearest_of)) of its
+    /// [`groups::SEARCHED`] nearest groups, as a build assigns it.
+    /// `None` if every list is empty.
+    pub(crate) fn nearest(
+        &self,
+        metric: Metric,
+        vector: &[f32],
+    ) -> Option<usize> {
+        let partition = metric.partition();
+        let lists = self
+            .nearest_groups(groups::SEARCHED, partition, vector)
+            .map(|(mut near, _)| {
+                // A tie goes to the lower list, as a build's.
+                near.sort_unstable();
+                self.live_in(&near)
+            })
+            .filter(|lists| !lists.is_empty())
+            .unwrap_or_else(|| self.live(0..self.n_entries()));
+
+        self.nearest_of(lists, metric, vector)
+    }
+
+    /// The entry of `live` nearest to `vector` by
     /// [`exact_distance`] under `metric`'s [`Metric::partition`]
-    /// (ties to the lower entry; one at a NaN distance only if
-    /// every one is), found fast; `None` if every list is empty.
+    /// (ties to the first; one at a NaN distance only if every one
+    /// is), found fast; `None` if there is none.
     /// Keys come four centroids at a time
     /// ([`distance::dot_four`]): `|c|^2 - 2 x.c` for L2 and
     /// `-x.c / |c|` for cosine, the distance's order for one
@@ -271,16 +498,15 @@ impl Directory {
     /// that is one entry. The bounds assume no underflow: a cosine
     /// key of a norm below [`TINY_NORM`] filters nothing, and an L2
     /// bound has a floor above any sum of subnormal terms.
-    pub(crate) fn nearest(
+    fn nearest_of(
         &self,
+        live: Vec<usize>,
         metric: Metric,
         vector: &[f32],
     ) -> Option<usize> {
         let metric = metric.partition();
-        let live: Vec<usize> = (0..self.n_entries())
-            .filter(|&i| self.list_head(i) != INVALID_BLOCK)
-            .collect();
-        let per_scale = distance::key_error_per_scale(self.dim);
+        let per_scale =
+            distance::key_error_per_scale(self.centroids.dim);
         let xn = l2_norm(vector);
         let cosine_err = if xn >= TINY_NORM {
             per_scale * xn
@@ -297,7 +523,7 @@ impl Directory {
             });
             let dots = distance::dot_four(vector, cs);
             for (&i, dot) in four.iter().zip(dots) {
-                let n = self.norms[i];
+                let n = self.centroids.norms[i];
                 keys.push(match metric {
                     Metric::Cosine if n >= TINY_NORM => {
                         (-dot / n, cosine_err)
@@ -518,8 +744,11 @@ unsafe extern "C-unwind" fn evict(
 
 #[cfg(test)]
 mod tests {
-    use super::{Directory, INVALID_BLOCK, nan_last};
-    use crate::engine::metric::{Metric, exact_distance};
+    use super::{Directory, INVALID_BLOCK, Ranking, nan_last};
+    use crate::engine::{
+        groups::SEARCHED,
+        metric::{Metric, exact_distance},
+    };
 
     #[test]
     fn a_directory_too_large_to_allocate_is_an_error() {
@@ -659,8 +888,12 @@ mod tests {
             whole.sort_by(|a, b| nan_last(a.1, b.1));
             assert_eq!(whole.len(), 17);
             for keep in (0..=18).chain([usize::MAX]) {
-                let got =
-                    directory.ranked_first(metric, &query, keep);
+                let got = directory.ranked_first(
+                    Ranking::Every,
+                    metric,
+                    &query,
+                    keep,
+                );
                 assert_eq!(
                     bits(&got),
                     bits(&whole[..keep.min(17)]),
@@ -668,6 +901,152 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// [`directory`] with the entries in groups of `sizes`, each
+    /// about its first centroid.
+    fn in_groups(
+        centroids: &[Vec<f32>],
+        empty: &[usize],
+        sizes: &[usize],
+    ) -> Directory {
+        let whole = directory(centroids, empty);
+        let dim = centroids[0].len();
+        let mut grouped =
+            Directory::try_with_capacity(dim, 64, centroids.len(), 0)
+                .unwrap();
+        let mut entries = 0..centroids.len();
+        for &size in sizes {
+            grouped.push_center(
+                centroids[entries.start].iter().copied(),
+            );
+            grouped.open_group();
+            for i in entries.by_ref().take(size) {
+                grouped.push(
+                    centroids[i].iter().copied(),
+                    whole.list_head(i),
+                    1,
+                    |_, _| (),
+                );
+            }
+        }
+        assert_eq!(entries.len(), 0, "every entry is in a group");
+
+        grouped
+    }
+
+    /// The groups of `sizes` by the exact distance of their centers
+    /// ([`in_groups`]) to `query`, ties to the lower.
+    fn groups_by_distance(
+        centroids: &[Vec<f32>],
+        sizes: &[usize],
+        metric: Metric,
+        query: &[f32],
+    ) -> Vec<std::ops::Range<usize>> {
+        let mut end = 0;
+        let mut groups: Vec<_> = sizes
+            .iter()
+            .map(|size| {
+                let start = end;
+                end += size;
+                let d =
+                    exact_distance(metric, query, &centroids[start]);
+
+                (d, start..end)
+            })
+            .collect();
+        groups.sort_by(|a, b| nan_last(a.0, b.0));
+
+        groups.into_iter().map(|(_, lists)| lists).collect()
+    }
+
+    /// The lists of the nearest groups by distance, then the others
+    /// by distance, cut at every place: against the two sorts it
+    /// stands for. The nearest group of the second query is empty.
+    #[test]
+    fn a_ranking_by_groups_has_the_nearest_groups_lists_first() {
+        let centroids = centroids(41);
+        let sizes = [1, 7, 2, 9, 3, 6, 8, 5];
+        let empty = [0, 9, 30, 31, 40];
+        let grouped = in_groups(&centroids, &empty, &sizes);
+        let mut other = 0;
+        for (metric, at) in [
+            (Metric::L2, 12),
+            (Metric::Cosine, 12),
+            (Metric::Ip, 12),
+            (Metric::L2, 0),
+        ] {
+            let query: Vec<f32> =
+                centroids[at].iter().map(|x| x + 0.01).collect();
+            let by_group = groups_by_distance(
+                &centroids, &sizes, metric, &query,
+            );
+            let every = grouped.ranked(metric, &query);
+            for groups in [1, 3, 7, 8, 9] {
+                let first: Vec<usize> = by_group
+                    .iter()
+                    .take(groups)
+                    .cloned()
+                    .flatten()
+                    .collect();
+                let (near, far): (Vec<_>, Vec<_>) = every
+                    .iter()
+                    .copied()
+                    .partition(|r| first.contains(&r.0));
+                let want = [near, far].concat();
+                other += usize::from(want != every);
+                for keep in (0..=want.len()).chain([usize::MAX]) {
+                    assert_eq!(
+                        grouped.ranked_from(
+                            groups, metric, &query, keep
+                        ),
+                        want[..keep.min(want.len())],
+                        "{metric:?}, {groups} groups, first {keep}"
+                    );
+                }
+            }
+        }
+        assert!(other > 6, "premise: another order {other} times");
+    }
+
+    /// A row goes to the nearest list of its nearest groups, though
+    /// another is nearer; if those are all empty, to the nearest.
+    #[test]
+    fn nearest_is_among_the_nearest_groups() {
+        let n = 3 * (SEARCHED + 9);
+        let sizes = vec![3; SEARCHED + 9];
+        let centroids = scattered(n, 24, 0.0);
+        let rows = scattered(200, 24, 0.1);
+        let mut elsewhere = 0;
+        for (metric, by) in PARTITIONS {
+            let grouped = in_groups(&centroids, &[4, 5], &sizes);
+            for row in &rows {
+                let first: Vec<usize> =
+                    groups_by_distance(&centroids, &sizes, by, row)
+                        .into_iter()
+                        .take(SEARCHED)
+                        .flatten()
+                        .collect();
+                let outside: Vec<usize> = (0..n)
+                    .filter(|l| !first.contains(l))
+                    .chain([4, 5])
+                    .collect();
+                let want =
+                    nearest_one_by_one(&centroids, &outside, by, row);
+                assert_eq!(grouped.nearest(metric, row), want);
+                let every =
+                    nearest_one_by_one(&centroids, &[4, 5], by, row);
+                elsewhere += usize::from(want != every);
+            }
+            let live = n - 1;
+            let empty: Vec<usize> = (0..live).collect();
+            let one = in_groups(&centroids, &empty, &sizes);
+            assert_eq!(
+                one.nearest(metric, &centroids[0]),
+                Some(live)
+            );
+        }
+        assert!(elsewhere > 0, "premise: some rows miss the nearest");
     }
 
     /// What `nearest` must find: the first live entry at the least

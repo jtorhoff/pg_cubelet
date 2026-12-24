@@ -486,7 +486,10 @@ fn am_costestimate_prices_a_pushed_key_scan_at_the_pool_and_lists_it_will_use()
 /// `SET` the scan follows.
 #[pg_test]
 fn am_costestimate_prices_the_batch_an_unset_session_scans() {
-    use crate::engine::scan::plan::{Batch, For, batch};
+    use crate::engine::{
+        cache::Ranking,
+        scan::plan::{Batch, For, batch},
+    };
 
     install_am_opclasses();
     let table = "am_cost_batch";
@@ -521,6 +524,11 @@ fn am_costestimate_prices_the_batch_an_unset_session_scans() {
         let session = Batch {
             pool: 7 * crate::engine::options::ASSUMED_TOP_K,
             nprobe: meta.n_lists as usize,
+            ranking: if filtered {
+                Ranking::Every
+            } else {
+                Ranking::ByGroups
+            },
         };
         assert_ne!(planned, session, "premise: the SET moves it");
         assert_eq!(batch(&meta, filtered, scan), session);

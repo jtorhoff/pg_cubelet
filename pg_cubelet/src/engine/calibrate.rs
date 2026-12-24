@@ -21,6 +21,8 @@ use std::thread;
 
 use super::{
     blockscan::{nan_last, page_keys},
+    cache::{nearest_first, ranked_groups},
+    groups::Grouping,
     kernel::Kernel,
     metapage::Format,
     metric::{Metric, exact_distance},
@@ -672,7 +674,7 @@ struct Truth {
 struct QueryState {
     leave_out: Option<Tid>,
     scorer: Scorer,
-    /// The lists with entries, nearest centroid first.
+    /// The lists with entries, in a scan's order ([`Built::ranked`]).
     ranked: Vec<u32>,
     /// Neighbours being keyed (first pass).
     pending: Vec<(Neighbour, Option<f32>)>,
@@ -849,9 +851,47 @@ pub(crate) struct Built<'a> {
     pub(crate) dim: usize,
     pub(crate) has_filter: bool,
     pub(crate) centroids: &'a [Vec<f32>],
+    pub(crate) grouping: &'a Grouping,
     /// Entries per list, dead rows included.
     pub(crate) counts: &'a [u32],
     pub(crate) pages: &'a dyn ListPages,
+}
+
+impl Built<'_> {
+    /// The non-empty lists as a scan of `query` probes them, by
+    /// groups ([`Ranking::ByGroups`]), but for a cosine's last bits:
+    /// only lists or groups all but tied can swap.
+    fn ranked(
+        &self,
+        query: &[f32],
+    ) -> Vec<u32> {
+        let distance =
+            |to: &[f32]| exact_distance(self.metric, query, to);
+        let centers = self.grouping.centers.iter();
+        let first = nearest_first(
+            centers.map(|c| distance(c)).enumerate().collect(),
+            ranked_groups(),
+        );
+        let mut later = vec![true; self.grouping.sizes.len()];
+        for (group, _) in first {
+            later[group] = false;
+        }
+        let mut ranked: Vec<(bool, f32, u32)> = self
+            .grouping
+            .lists()
+            .zip(later)
+            .flat_map(|(lists, later)| lists.map(move |l| (later, l)))
+            .filter(|&(_, l)| self.counts[l] > 0)
+            .map(|(later, l)| {
+                (later, distance(&self.centroids[l]), l as u32)
+            })
+            .collect();
+        ranked.sort_by(|a, b| {
+            a.0.cmp(&b.0).then_with(|| nan_last(a.1, b.1))
+        });
+
+        ranked.into_iter().map(|(.., list)| list).collect()
+    }
 }
 
 /// A visit of one (query, list) pair's page: the query, the list,
@@ -911,50 +951,27 @@ impl<'a> Sweep<'a> {
         let states = queries
             .iter()
             .zip(truth)
-            .map(|(query, truth)| {
-                // As `Directory::ranked` for a scan, but for a
-                // cosine's last bits: only lists all but tied can
-                // swap.
-                let mut ranked: Vec<(u32, f32)> =
-                    (0..built.counts.len() as u32)
-                        .filter(|&l| built.counts[l as usize] > 0)
-                        .map(|l| {
-                            (
-                                l,
-                                exact_distance(
-                                    built.metric,
-                                    query.vector,
-                                    &built.centroids[l as usize],
-                                ),
-                            )
-                        })
-                        .collect();
-                ranked.sort_by(|a, b| nan_last(a.1, b.1));
-                QueryState {
-                    leave_out: query.leave_out,
-                    scorer: Scorer::build(
-                        built.metric,
-                        built.seed,
-                        built.kernel,
-                        &rotation,
-                        query.vector,
-                    ),
-                    ranked: ranked
-                        .into_iter()
-                        .map(|(l, _)| l)
-                        .collect(),
-                    pending: truth
-                        .into_iter()
-                        .map(|n| (n, None))
-                        .collect(),
-                    truth: Vec::new(),
-                    pools: pools.to_vec(),
-                    before: Vec::new(),
-                    span: 0,
-                    run: Vec::new(),
-                    reach: Vec::new(),
-                    scanned: 0,
-                }
+            .map(|(query, truth)| QueryState {
+                leave_out: query.leave_out,
+                scorer: Scorer::build(
+                    built.metric,
+                    built.seed,
+                    built.kernel,
+                    &rotation,
+                    query.vector,
+                ),
+                ranked: built.ranked(query.vector),
+                pending: truth
+                    .into_iter()
+                    .map(|n| (n, None))
+                    .collect(),
+                truth: Vec::new(),
+                pools: pools.to_vec(),
+                before: Vec::new(),
+                span: 0,
+                run: Vec::new(),
+                reach: Vec::new(),
+                scanned: 0,
             })
             .collect();
         let mut sweep = Sweep {

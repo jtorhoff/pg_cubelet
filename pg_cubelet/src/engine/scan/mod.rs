@@ -27,6 +27,13 @@
 //! [`ASSUMED_TOP_K`](super::options::ASSUMED_TOP_K) stands in for
 //! the unknown `LIMIT`.
 //!
+//! ## Which lists come first
+//!
+//! An unfiltered `off` scan and `auto`'s first batch take the lists
+//! of the nearest groups first (`engine::cache`'s
+//! `Ranking::ByGroups`): fewer centroids to compare, and calibration
+//! counts what that misses. Every other scan ranks them all.
+//!
 //! ## Early stop (`cubelet.scan_prune`)
 //!
 //! The pool is a cap. The first batch of `auto` rescores candidates

@@ -99,12 +99,18 @@ fn read_directory(
             meta.n_lists
         );
     }
-    let Ok(mut directory) = Directory::try_with_capacity(
+    let room = Directory::try_with_capacity(
         dim,
         padded,
         n_lists,
         meta.generation,
-    ) else {
+    )
+    .and_then(|mut directory| {
+        directory.try_reserve_groups(meta.n_groups as usize)?;
+
+        Ok(directory)
+    });
+    let Ok(mut directory) = room else {
         crate::errors::SqlError::new(
             pgrx::PgSqlErrorCode::ERRCODE_OUT_OF_MEMORY,
             format!(
@@ -125,15 +131,19 @@ fn read_directory(
     // `P^T c` for every entry, once per directory read.
     let rotation = cached_rotation(index, meta);
 
-    Walker::new(index).dir_pages(meta, |_, _, dir_page| {
+    let walker = Walker::new(index);
+    walker.centers(meta, |page, i| {
+        directory.push_center(page.centroid(i));
+    })?;
+    // A group can have several pages.
+    let mut last = None;
+    walker.dir_pages(meta, |group, _, dir_page| {
+        if last.replace(group) != Some(group) {
+            directory.open_group();
+        }
         for i in 0..dir_page.n_entries {
-            let entry = dir_page.entry(i);
             directory.push(
-                entry[..dim * 4]
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|&f| f32::from_le_bytes(f)),
+                dir_page.centroid(i),
                 dir_page.list_head(i),
                 dir_page.chain_id(i),
                 |centroid, out| rotation.apply_into(centroid, out),

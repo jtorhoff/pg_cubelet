@@ -11,14 +11,22 @@ pg_pinecone's history.
   threads). With 1M rows in 10,000 lists, what 100M rows get, the build's pass over the rows took 12 s, not 60 s;
   1.5% of the rows land in another list than their nearest, and a search reads 1.9% more rows for recall@10
   0.95. At 1,000 lists it reads at most 0.3% more.
-- **The centroid directory has room for groups of lists.** An index names its lists through one more level of pages,
-  the groups', and every directory page carries the id of its chain. Builds write one group, so searches read what
-  they did. More groups, which let a search or a rebuild take a part of a large index, need no new index format.
-  An index is one page (8 kB) larger, and takes at most 2,037 dimensions, not 2,038. The metapage
-  changed (tag 7): an index a development build wrote needs a `REINDEX`.
+- **Searches and inserts compare fewer lists in a large index.** A build of 1,000 lists or more now keeps the groups
+  of lists it assigns rows by. Past 1,024 lists, a search ranks the lists of the 64 groups closest to the query,
+  not every list, and an insert those of the 16 closest to the row. In 10,000 lists, what 100M rows get, a search
+  took 0.89 ms, not 1.47 ms (320,000 rows of 768-d), and 0.34 ms, not 0.44 ms (1M of 128-d), with the same
+  recall@10; an insert 0.14 ms, not 0.90 ms, and 0.05 ms, not 0.18 ms (M1, one client).
+  - Calibration takes the lists in the same order, so the probe count makes up for lists the groups miss. Scans
+    with a key on the filter column, `relaxed_order`, `strict_order` and what `auto` goes on with after its first
+    batch rank every list.
+  - About 1.5% of the inserted rows go to another list than their nearest, as a build's rows do.
+  - An index built with fewer lists has one group, and ranks them all until a `REINDEX`.
+  - An index names its lists through one more level of pages, the groups'. It is at least a page (8 kB) larger, and
+    takes at most 2,037 dimensions, not 2,038. The metapage changed (tag 7): an index a development build wrote
+    needs a `REINDEX`.
 - **Searches pick their lists faster.** A search sorted every list of the index by distance to probe the nearest few;
   it now sorts only those. Finding them takes 16 µs, not 36 µs, in 1,000 lists of 128-d (1M rows at the automatic
-  list count) and 0.73 ms, not 1.0 ms, in 10,000 of 768-d (100M rows; M1). The lists and their order are the same.
+  list count) and 0.73 ms, not 1.0 ms, in 10,000 of 768-d (100M rows; M1), before the groups above. The lists and their order are the same.
   `relaxed_order`, `strict_order` and what `auto` goes on with after its first batch still sort every list.
 - **An index can be recalibrated without a rebuild.** `cubelet.recalibrate(idx)` measures the probe count the index
   needs now for its `target_recall` and makes it the default. Until now only a `REINDEX` did, so an index whose

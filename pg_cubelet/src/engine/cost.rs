@@ -5,8 +5,8 @@
 //! Shaped on the measured cost structure (the code pass cheap, the
 //! heap rescore dominant):
 //! - Directory and probed list pages: `seq_page_cost` each, sized
-//!   with `pages`'s layout math: every list's directory entry, the
-//!   list pages of the lists the scan probes.
+//!   with `pages`'s layout math: the directory entries the scan
+//!   compares, the list pages of the lists it probes.
 //! - Code pass: `probed_tuples * cpu_operator_cost *`
 //!   [`CODE_OP_FACTOR`].
 //! - Exact rescore: `pool` random heap fetches (the index's pool; the
@@ -35,6 +35,8 @@
 #![forbid(unsafe_code)]
 
 use super::{
+    cache::Ranking,
+    groups,
     metapage::{Format, MetaPage},
     pages::{self, Geometry},
     scan::plan::{Batch, For, PlannedFilter, ScanMode, batch},
@@ -101,6 +103,10 @@ pub(crate) struct CostInputs {
     /// value and a NULL flag.
     pub(crate) has_filter: bool,
     pub(crate) n_lists: u32,
+    /// The groups the lists are in, and of how many the scan ranks
+    /// the lists.
+    pub(crate) n_groups: u32,
+    pub(crate) ranked_groups: u32,
     pub(crate) nprobe: u32,
     /// The share of the rows, 0 to 1, that match the pushed key, 1
     /// without one: the rescored rows are drawn from these. The
@@ -272,13 +278,7 @@ fn own_work(
     let probe_frac = (inputs.nprobe as f64 / n_lists).clamp(0.0, 1.0);
     let probed_tuples = inputs.rows * probe_frac;
 
-    // The pages of the directory's lists as the build lays them
-    // out, but for its center page, one for the one group.
-    let dir_pages = pages::dir_page_count_within(
-        inputs.n_lists as usize,
-        inputs.dim as usize,
-        inputs.usable_page_bytes as usize,
-    ) as f64;
+    let dir_pages = ranked_dir_pages(inputs);
 
     let probed_list_pages =
         (probed_tuples / records_per_page(inputs)).ceil();
@@ -296,6 +296,28 @@ fn own_work(
     (startup, total, dir_pages + probed_list_pages)
 }
 
+/// The pages of the directory whose centroids a scan compares, of
+/// groups all alike: those of the groups it ranks the lists of, and
+/// the centers', if it compares them.
+fn ranked_dir_pages(inputs: &CostInputs) -> f64 {
+    let pages_of = |entries: u32| {
+        pages::dir_page_count_within(
+            entries as usize,
+            inputs.dim as usize,
+            inputs.usable_page_bytes as usize,
+        ) as f64
+    };
+    let n_groups = inputs.n_groups.max(1);
+    let list_pages = f64::from(inputs.ranked_groups)
+        * pages_of(inputs.n_lists.div_ceil(n_groups));
+
+    if inputs.ranked_groups < n_groups {
+        pages_of(n_groups) + list_pages
+    } else {
+        list_pages
+    }
+}
+
 /// What a scan of a path will do, as far as pricing goes.
 #[derive(Debug, PartialEq)]
 pub(crate) struct Plan {
@@ -304,6 +326,8 @@ pub(crate) struct Plan {
     /// Rows the scan rescores (`pool`, or every match in mode L).
     pub(crate) pool: u32,
     pub(crate) nprobe: u32,
+    /// The groups whose lists it ranks.
+    pub(crate) ranked_groups: u32,
     /// The fraction of rows the path returns: the sketch's estimate
     /// for a planned key, else 1.
     pub(crate) selectivity: f64,
@@ -327,19 +351,24 @@ pub(crate) fn plan(
     let rows = rows(meta, planner_rows);
     let matches =
         |fraction: f64| (fraction.min(1.0) * rows).ceil() as u32;
-    let (pool, nprobe) = match planned {
-        _ if meta.is_flat() => (rows.ceil() as u32, meta.n_lists),
+    let (pool, nprobe, ranking) = match planned {
+        _ if meta.is_flat() => {
+            (rows.ceil() as u32, meta.n_lists, Ranking::Every)
+        }
         Some(PlannedFilter {
             mode: ScanMode::L,
             fraction,
-        }) => (matches(fraction), meta.n_lists),
+        }) => (matches(fraction), meta.n_lists, Ranking::Every),
         _ => {
-            let Batch { pool, nprobe } =
-                batch(meta, pushed_key, For::Planner);
+            let Batch {
+                pool,
+                nprobe,
+                ranking,
+            } = batch(meta, pushed_key, For::Planner);
             let pool_cap =
                 planned.map_or(u32::MAX, |key| matches(key.fraction));
 
-            ((pool as u32).min(pool_cap), nprobe as u32)
+            ((pool as u32).min(pool_cap), nprobe as u32, ranking)
         }
     };
 
@@ -347,6 +376,12 @@ pub(crate) fn plan(
         rows,
         pool,
         nprobe,
+        ranked_groups: match ranking {
+            Ranking::Every => meta.n_groups,
+            Ranking::ByGroups => {
+                meta.n_groups.min(groups::RANKED as u32)
+            }
+        },
         selectivity: planned
             .map_or(1.0, |planned| planned.fraction.clamp(0.0, 1.0)),
     }
@@ -410,7 +445,11 @@ pub(crate) fn inputs(
     rescore_pages_fetched: f64,
 ) -> CostInputs {
     let Plan {
-        rows, pool, nprobe, ..
+        rows,
+        pool,
+        nprobe,
+        ranked_groups,
+        ..
     } = *plan;
 
     CostInputs {
@@ -423,6 +462,8 @@ pub(crate) fn inputs(
         code_bits: meta.code_bits,
         has_filter: meta.has_filter(),
         n_lists: meta.n_lists,
+        n_groups: meta.n_groups,
+        ranked_groups,
         nprobe,
         key_fraction: heap.key_fraction,
         pool,
@@ -496,6 +537,8 @@ mod tests {
             code_bits: 512,
             has_filter: false,
             n_lists: 224,
+            n_groups: 1,
+            ranked_groups: 1,
             nprobe: 16,
             key_fraction: 1.0,
             pool: 200,
@@ -535,6 +578,8 @@ mod tests {
                 code_bits: 512,
                 has_filter: false,
                 n_lists: 1,
+                n_groups: 1,
+                ranked_groups: 1,
                 nprobe: 1,
                 key_fraction: 1.0,
                 pool: rows as u32,
@@ -564,6 +609,8 @@ mod tests {
             code_bits: 1024,
             has_filter: false,
             n_lists: 317,
+            n_groups: 1,
+            ranked_groups: 1,
             nprobe: 25,
             key_fraction: 1.0,
             pool: 300,
@@ -603,6 +650,8 @@ mod tests {
             code_bits: 1024,
             has_filter: false,
             n_lists: 1000,
+            n_groups: 1,
+            ranked_groups: 1,
             nprobe,
             key_fraction: 1.0,
             pool,
@@ -700,6 +749,8 @@ mod tests {
             code_bits: 1024,
             has_filter: false,
             n_lists,
+            n_groups: 1,
+            ranked_groups: 1,
             nprobe,
             key_fraction: 1.0,
             pool: 100,
@@ -1087,6 +1138,7 @@ mod tests {
                 rows: 50_000.0,
                 pool: 200,
                 nprobe: 5,
+                ranked_groups: 1,
                 selectivity: 1.0,
             }
         );
@@ -1108,5 +1160,58 @@ mod tests {
         let empty = plan(&meta, 0.0, true, planned(ScanMode::H, 1.5));
         assert_eq!(empty.rescored_rows(), 1000.0);
         assert_eq!(empty.selectivity, 1.0);
+        // Of many groups an unfiltered scan ranks the nearest.
+        let mut grouped = meta;
+        grouped.n_groups = 200;
+        let ranked = |pushed_key, planned| {
+            plan(&grouped, 50_000.0, pushed_key, planned)
+                .ranked_groups
+        };
+        assert_eq!(ranked(false, None), 64);
+        assert_eq!(ranked(true, planned(ScanMode::H, 0.2)), 200);
+        assert_eq!(ranked(true, planned(ScanMode::L, 0.001)), 200);
+    }
+
+    /// Two 768-d entries a page: 100 pages of centers and 64 of 200
+    /// groups' share of 5,000, or all of those.
+    #[test]
+    fn a_scan_by_groups_is_charged_the_pages_it_compares() {
+        let pages = |ranked_groups| {
+            ranked_dir_pages(&CostInputs {
+                n_lists: 10_000,
+                n_groups: 200,
+                ranked_groups,
+                ..million_by_768(26, 300)
+            })
+        };
+        assert_eq!(pages(64), 100.0 + 64.0 * 25.0);
+        assert_eq!(pages(200), 5_000.0);
+        // One group: its last page alone is partly filled.
+        let one = CostInputs {
+            n_lists: 1_001,
+            ..million_by_768(26, 300)
+        };
+        assert_eq!(ranked_dir_pages(&one), 501.0);
+
+        // The estimate charges them, from the plan's groups.
+        let mut meta = crate::engine::metapage::sample(768);
+        (meta.n_lists, meta.n_groups) = (10_000, 200);
+        let heap = Heap {
+            pages: 10_000.0,
+            qualifying_fraction: 1.0,
+            key_fraction: 1.0,
+            null_fraction: 0.0,
+        };
+        let priced = |plan: Plan| {
+            let by_groups = inputs(&meta, &plan, 4, &heap, 90.0);
+            let every = CostInputs {
+                ranked_groups: 200,
+                ..by_groups
+            };
+
+            estimate(&every, &default_costs()).2
+                - estimate(&by_groups, &default_costs()).2
+        };
+        assert_eq!(priced(plan(&meta, 1e6, false, None)), 3_300.0);
     }
 }

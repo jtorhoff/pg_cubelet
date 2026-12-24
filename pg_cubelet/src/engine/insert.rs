@@ -2,19 +2,20 @@
 //! centroid, one or two pages per record.
 //!
 //! ## Clustered insert
-//! Pick the nearest centroid from the cached directory
-//! (`scan::cached_directory`, [`Directory::nearest`]), encode the
-//! vector relative to it (the unit vector for cosine) as the build
-//! would, and append it to that list's last page, or extend the
-//! chain when that page is full. One
+//! Pick the nearest centroid of the nearest groups from the cached
+//! directory (`scan::cached_directory`, [`Directory::nearest`]),
+//! encode the vector relative to it (the unit vector for cosine), all
+//! as the build would, and append it to that list's last page, or
+//! extend the chain when that page is full. One
 //! GenericXLog record touches the tail (delta: the arrays sit at
 //! fixed offsets, `pages`) and, when extending, the fresh page:
 //! within `MAX_GENERIC_XLOG_PAGES`.
 //!
 //! **Empty lists stay empty.** A list empty at build time has no head
 //! in the directory. Such an insert goes to the nearest centroid with
-//! a non-empty list instead: assignment is approximate anyway, that
-//! centroid ranks next, and the rescore is exact. A list never loses
+//! a non-empty list instead, of the same groups if they have one:
+//! assignment is approximate anyway, that centroid ranks next, and
+//! the rescore is exact. A list never loses
 //! its head (VACUUM keeps emptied pages in the chain).
 //!
 //! **Splits.** VACUUM splits a grown list (`engine::split`) while

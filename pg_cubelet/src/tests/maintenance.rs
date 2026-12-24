@@ -2095,7 +2095,7 @@ fn the_overread_tests_neighbours_are_the_nearest() {
                     &meta,
                     &directory,
                     query,
-                    meta.n_lists as usize,
+                    &directory.ranked(Metric::L2, query),
                     pool,
                 )
             })

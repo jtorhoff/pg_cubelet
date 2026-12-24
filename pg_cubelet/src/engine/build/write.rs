@@ -11,7 +11,6 @@ use crate::engine::{
         self, Fallback, Format, INVALID_BLOCK, MetaPage,
         QueriesSource,
     },
-    metric::{Metric, in_index_space},
     pages::{self, ListBody},
     sorter::Records,
     stats::FilterStats,
@@ -22,7 +21,6 @@ use crate::engine::chain::{Walker, place_of};
 
 use super::{
     BuildCtx, Encoded, Trained, Written,
-    hooks::directory_groups,
     phases::{Phase, Phases},
 };
 
@@ -95,7 +93,7 @@ pub(super) fn write_index(
     // every list head by `stats_pages`.
     let stats_pages = has_filter as usize;
     let directory = DirLayout::new(
-        &directory_groups(n_lists),
+        &trained.grouping.sizes,
         dim_n,
         1 + stats_pages as u32,
     );
@@ -153,9 +151,12 @@ pub(super) fn write_index(
         );
         write_page(idx, &stats.page_body());
     }
-    directory.write(ctx.metric, &km.centroids, &heads, |body| {
-        write_page(idx, body)
-    });
+    directory.write(
+        &trained.grouping.centers,
+        &km.centroids,
+        &heads,
+        |body| write_page(idx, body),
+    );
     write_lists(
         idx,
         &mut records,
@@ -219,9 +220,9 @@ pub(crate) fn empty_index(built: &MetaPage) -> Vec<Vec<u8>> {
         let none = FilterStats::from_sorted(std::iter::empty(), 0);
         out.push(none.page_body());
     }
-    directory.write(meta.metric, &[vec![0.0; dim]], &heads, |body| {
-        out.push(body.to_vec())
-    });
+    let zero = [vec![0.0; dim]];
+    directory
+        .write(&zero, &zero, &heads, |body| out.push(body.to_vec()));
     out.push(
         ListBody::with_capacity(&geometry, 0)
             .finish(INVALID_BLOCK, chain_id(0)),
@@ -357,7 +358,7 @@ impl DirLayout {
     /// Hands each page's body to `write`, in block order.
     fn write(
         &self,
-        metric: Metric,
+        centers: &[Vec<f32>],
         centroids: &[Vec<f32>],
         list_heads: &[u32],
         mut write: impl FnMut(&[u8]),
@@ -367,11 +368,11 @@ impl DirLayout {
             self.centers_chain(),
             0..self.groups.len(),
             |g| {
-                let (lists, head) = &self.groups[g];
-                let center =
-                    center(metric, &centroids[lists.clone()]);
-
-                pages::dir_entry(&center, *head, self.group_chain(g))
+                pages::dir_entry(
+                    &centers[g],
+                    self.groups[g].1,
+                    self.group_chain(g),
+                )
             },
             &mut write,
         );
@@ -417,25 +418,6 @@ impl DirLayout {
             write(&pages::dir_page_body(next, id, &on_page));
         }
     }
-}
-
-/// The center of a group: the mean of its lists' centroids, unit for
-/// cosine as they are.
-fn center(
-    metric: Metric,
-    centroids: &[Vec<f32>],
-) -> Vec<f32> {
-    let n = centroids.len() as f64;
-    let mean = (0..centroids[0].len())
-        .map(|j| {
-            let sum: f64 =
-                centroids.iter().map(|c| f64::from(c[j])).sum();
-
-            (sum / n) as f32
-        })
-        .collect();
-
-    in_index_space(metric, mean)
 }
 
 /// Appends a page holding `body` as one full-image record.

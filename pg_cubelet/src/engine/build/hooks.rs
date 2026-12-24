@@ -56,7 +56,7 @@ thread_local! {
     pub(crate) static TEST_GROUPED_LISTS: Cell<Option<usize>> =
         const { Cell::new(None) };
     /// TEST-ONLY: the groups the directory's lists are cut into, in
-    /// order and as even as they go, in place of one.
+    /// order and as even as they go, in place of the build's.
     pub(crate) static TEST_DIRECTORY_GROUPS: Cell<Option<usize>> =
         const { Cell::new(None) };
     /// TEST-ONLY: `(block, n)`: calibration reads `n` as that list
@@ -155,21 +155,25 @@ pub(super) fn grouped_from() -> usize {
     MIN_LISTS
 }
 
-/// The lists of each group of the directory, in list order: all in
-/// one.
-pub(super) fn directory_groups(n_lists: usize) -> Vec<usize> {
+/// The lists of each group of the directory, if a test cuts them.
+pub(super) fn test_directory_groups(
+    n_lists: usize
+) -> Option<Vec<usize>> {
     #[cfg(feature = "pg_test")]
     if let Some(groups) = TEST_DIRECTORY_GROUPS.with(Cell::get) {
         let groups = groups.min(n_lists);
 
-        return (0..groups)
-            .map(|g| {
-                (g + 1) * n_lists / groups - g * n_lists / groups
-            })
-            .collect();
+        return Some(
+            (0..groups)
+                .map(|g| {
+                    (g + 1) * n_lists / groups - g * n_lists / groups
+                })
+                .collect(),
+        );
     }
+    let _ = n_lists;
 
-    vec![n_lists]
+    None
 }
 
 pub(super) fn test_hold_limit() -> Option<u64> {
