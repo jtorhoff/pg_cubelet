@@ -22,7 +22,7 @@ use std::thread;
 
 use super::{
     bounds::Bounds,
-    distance::{self, TILE_COLS, TILE_ROWS, TileRows},
+    distance::{self, BLOCK_ROWS},
     groups::{self, Groups},
     metric::{Metric, exact_distance},
     rng::SplitMix64,
@@ -717,17 +717,14 @@ impl<C: AsRef<[f32]>> Keyed<C> {
     }
 
     /// Every row's keys of the first `k` centroids, in the rows'
-    /// order, to `each` with the row's place. Keys come
-    /// [`TILE_ROWS`] rows against [`TILE_COLS`] centroids at a time
-    /// ([`distance::dot_tile`]), [`BLOCK_ROWS`] rows past each such
-    /// group: `|c|^2 - 2 x.c` for L2 and `-x.c / |c|` for cosine, the
-    /// distance's order for a fixed row (`|x|` terms dropped). A
-    /// key's rounding grows with `|c|^2`, not with the distance (data
-    /// far from the origin), so a key is only a filter: a caller
-    /// ranks those within their error bounds ([`RowKeys::slack`]) by
-    /// the exact distance. A row's keys do not depend on its
-    /// neighbours: a short last tile repeats a row, a short last
-    /// group a centroid.
+    /// order, to `each` with the row's place, from
+    /// [`distance::dot_rows`]' dot products: `|c|^2 - 2 x.c` for L2
+    /// and `-x.c / |c|` for cosine, the distance's order for a fixed
+    /// row (`|x|` terms dropped). A key's rounding grows with
+    /// `|c|^2`, not with the distance (data far from the origin), so
+    /// a key is only a filter: a caller ranks those within their
+    /// error bounds ([`RowKeys::slack`]) by the exact distance. A
+    /// row's keys do not depend on its neighbours.
     pub(super) fn each_keys(
         &self,
         rows: &[&[f32]],
@@ -735,58 +732,27 @@ impl<C: AsRef<[f32]>> Keyed<C> {
         mut each: impl FnMut(usize, &RowKeys<'_>),
     ) {
         let centroids = &self.centroids[..k];
-        let last = k - 1;
         let per_scale = distance::key_error_per_scale(
             centroids[0].as_ref().len(),
         );
-        let mut keys = vec![0f32; BLOCK_ROWS * k];
 
-        for (b, block) in rows.chunks(BLOCK_ROWS).enumerate() {
-            let tiles: Vec<TileRows<'_>> = block
-                .chunks(TILE_ROWS)
-                .map(|tile| {
-                    TileRows::new(std::array::from_fn(|r| {
-                        tile[r.min(tile.len() - 1)]
-                    }))
-                })
-                .collect();
-            for first in (0..k).step_by(TILE_COLS) {
-                let cs: [&[f32]; TILE_COLS] =
-                    std::array::from_fn(|j| {
-                        centroids[(first + j).min(last)].as_ref()
-                    });
-                for (t, tile) in tiles.iter().enumerate() {
-                    let dots = distance::dot_tile(tile, cs);
-                    for (r, row) in dots.iter().enumerate() {
-                        let at = t * TILE_ROWS + r;
-                        if at >= block.len() {
-                            break;
-                        }
-                        for (j, &dot) in row.iter().enumerate() {
-                            let c = first + j;
-                            if c > last {
-                                break;
-                            }
-                            keys[at * k + c] = match self.metric {
-                                Metric::Cosine => -dot * self.term[c],
-                                _ => self.term[c] - 2.0 * dot,
-                            };
-                        }
-                    }
-                }
-            }
-            for (at, &row) in block.iter().enumerate() {
-                let keys = RowKeys {
-                    row,
-                    keys: &keys[at * k..][..k],
-                    norm: distance::dot(row, row).sqrt(),
-                    norms: &self.norm,
-                    per_scale,
-                    metric: self.metric,
-                };
-                each(b * BLOCK_ROWS + at, &keys);
-            }
-        }
+        let key = |c: usize, dot: f32| match self.metric {
+            Metric::Cosine => -dot * self.term[c],
+            _ => self.term[c] - 2.0 * dot,
+        };
+
+        distance::dot_rows(rows, centroids, key, |at, keys| {
+            let row = rows[at];
+            let keys = RowKeys {
+                row,
+                keys,
+                norm: distance::dot(row, row).sqrt(),
+                norms: &self.norm,
+                per_scale,
+                metric: self.metric,
+            };
+            each(at, &keys);
+        });
     }
 
     /// The nearest centroid of each row by exact distance, as
@@ -866,11 +832,6 @@ impl<C: AsRef<[f32]>> Keyed<C> {
         });
     }
 }
-
-/// Rows [`Keyed::each_keys`] takes past each centroid group together:
-/// [`TILE_COLS`] tiles of [`TILE_ROWS`] share each [`TILE_COLS`]
-/// centroids read.
-pub(super) const BLOCK_ROWS: usize = TILE_COLS * TILE_ROWS;
 
 /// A row's keys ([`Keyed::each_keys`]), one a centroid.
 pub(super) struct RowKeys<'a> {
@@ -1193,6 +1154,7 @@ fn update_in_chunks<S: Sample + ?Sized>(
 mod tests {
     use super::*;
     use crate::engine::bounds::tests::COMPARED;
+    use crate::engine::distance::{TILE_COLS, TILE_ROWS};
 
     fn make_clustered_data(seed: u64) -> Vec<Vec<f32>> {
         let mut rng = SplitMix64::new(seed);

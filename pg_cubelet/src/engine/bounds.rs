@@ -22,8 +22,8 @@
 use std::thread;
 
 use super::{
-    distance,
-    kmeans::{BLOCK_ROWS, Keyed, Sample, nan_last},
+    distance::{self, BLOCK_ROWS},
+    kmeans::{Keyed, Sample, nan_last},
     metric::{Metric, exact_distance},
 };
 
