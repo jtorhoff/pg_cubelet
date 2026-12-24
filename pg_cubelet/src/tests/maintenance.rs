@@ -1814,27 +1814,35 @@ fn the_overread_tests_neighbours_are_the_nearest() {
         .map(|(id, tid)| (tid, id.parse().unwrap()))
         .collect();
     for query in rows.iter().step_by(97) {
-        // This test's own snapshot is older than the rows.
-        let found = crate::pg::with_latest_snapshot(|| {
-            crate::engine::scan::nearest(
-                open.index(),
-                heap.heap(),
-                &meta,
-                &directory,
-                query,
-                meta.n_lists as usize,
-                2_000,
-            )
-        });
+        let nearest = |pool: usize| {
+            // This test's own snapshot is older than the rows.
+            crate::pg::with_latest_snapshot(|| {
+                crate::engine::scan::nearest(
+                    open.index(),
+                    heap.heap(),
+                    &meta,
+                    &directory,
+                    query,
+                    meta.n_lists as usize,
+                    pool,
+                )
+            })
+        };
+        let found = nearest(2_000);
+        // A pool the lists overflow, each list held to the best of
+        // those before it, keeps the best ten of the same.
+        let few = nearest(400);
+        assert!(few.len() <= 400);
+        assert_eq!(few[..10], found[..10]);
         let got: Vec<i64> = found
             .iter()
             .take(10)
-            .map(|((block, offset), _)| {
+            .map(|(_, (block, offset), _)| {
                 ids[&format!("{block}:{offset}")]
             })
             .collect();
         assert_eq!(got, nearest_ids(table, query, 10, true));
-        for (&id, &(_, list)) in got.iter().zip(&found) {
+        for (&id, &(.., list)) in got.iter().zip(&found) {
             let row = &rows[id as usize - 1];
             let ranked = directory.ranked(Metric::L2, row);
             assert_eq!(list, ranked[0].0, "row {id}");
@@ -1967,10 +1975,11 @@ fn searches_are_charged_for_the_records_there_are() {
         "#,
     );
     searched(100);
+    // The searches ran at this count: the round measures it anew.
+    let meta = index_meta("charge_rows_idx");
     crate::maintain::run_round();
     crate::maintain::TEST_SEARCHES.set(None);
 
-    let meta = index_meta("charge_rows_idx");
     // 700 counted at 200 inserts, and 300 inserts since.
     let rows = 1_000.0;
     let search = f64::from(meta.default_nprobe()) * rows

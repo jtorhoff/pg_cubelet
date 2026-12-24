@@ -73,6 +73,12 @@ extension_sql!(
             -- the last test, NULL before one.
             tested_inserted BIGINT,
             tested_records BIGINT,
+            -- The same when the worker last measured the probe count,
+            -- NULL while it is the build's, and the full transaction
+            -- id to measure it once more after.
+            calibrated_inserted BIGINT,
+            calibrated_records BIGINT,
+            calibrate_after BIGINT,
             -- No rebuild before: one on this table, or this index's
             -- drop of an earlier copy, failed on what may pass.
             retry_after TIMESTAMP WITH TIME ZONE

@@ -237,8 +237,9 @@ fn maintenance_index_drift_succeeds_with_select_privilege() {
     assert_eq!(drift_fraction, 0.0);
 }
 
-/// `index_overread` reads the table and `calibration_queries` as the
-/// table's owner: for the owner alone, `SELECT` does not do.
+/// `index_overread` and `recalibrate` read the table and
+/// `calibration_queries` as the table's owner: for the owner alone,
+/// `SELECT` does not do.
 #[pg_test]
 fn index_overread_requires_table_ownership() {
     install_am_opclasses();
@@ -257,6 +258,10 @@ fn index_overread_requires_table_ownership() {
     .expect("a role that may read the table");
     let error = sql_error(
         "SELECT * FROM cubelet.index_overread('over_acl_idx')",
+    );
+    assert_sql_error(&error, "42501", &["must own"]);
+    let error = sql_error(
+        "SELECT * FROM cubelet.recalibrate('over_acl_idx')",
     );
     assert_sql_error(&error, "42501", &["must own"]);
     let error = sql_error(

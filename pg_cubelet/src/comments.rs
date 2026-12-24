@@ -54,10 +54,16 @@ extension_sql!(
 
         COMMENT ON FUNCTION cubelet.index_calibration (regclass) IS
             'The probe count and rescore pool a native index '
-        'calibrated at build time, and the defaults its scans '
-        'use. Example: SELECT * FROM '
+        'calibrated at its build or last recalibration, and '
+        'the defaults its scans use. Example: SELECT * FROM '
         'cubelet.index_calibration(''items_embedding_cubelet_id'
         'x'')';
+
+        COMMENT ON FUNCTION cubelet.recalibrate (regclass) IS
+            'Measures anew the probe count a native index needs '
+        'for its target_recall and makes it the default, '
+        'without a REINDEX. Example: SELECT * FROM '
+        'cubelet.recalibrate(''items_embedding_cubelet_idx'')';
 
         COMMENT ON FUNCTION cubelet.schedule_maintenance (regclass,
             double precision) IS

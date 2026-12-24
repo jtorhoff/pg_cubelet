@@ -912,3 +912,29 @@ fn a_publish_that_does_not_match_changes_nothing() {
     assert!(SplitFields(&mut raw).reserve_chain_ids(1).is_err());
     assert_eq!(raw.next_chain_id, u32::MAX);
 }
+
+/// The count stored for a measured one gives it back, or a probe or
+/// two more, at the lists it was measured with.
+#[test]
+fn a_measured_probe_count_survives_the_scaling() {
+    for (built, now) in
+        [(100, 100), (317, 480), (224, 446), (100, 1_600), (0, 90)]
+    {
+        for measured in 1..=60u32.min(now) {
+            let stored = unscaled_nprobe(measured, built, now);
+            let used = scaled_nprobe(stored, built, now);
+            let ratio = f64::from(now) / f64::from(built.max(1));
+            let step = if built == 0 {
+                1.0
+            } else {
+                ratio.sqrt().ceil()
+            };
+            assert!(stored >= 1 && stored <= measured);
+            assert!(
+                used >= measured
+                    && f64::from(used - measured) <= step,
+                "{measured} of {now}, built {built}: {used}"
+            );
+        }
+    }
+}

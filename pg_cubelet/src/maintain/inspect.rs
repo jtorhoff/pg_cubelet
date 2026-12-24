@@ -71,6 +71,30 @@ pub(crate) fn index_drift(
     )
 }
 
+/// The table of `idx`, or 55P03 for `func` while another's lock on it
+/// is in the way, with `hint`, a template that takes the index's
+/// name. DDL locks the table before the index, whose lock the
+/// argument holds: waiting here could deadlock with it. The index is
+/// there, so its table is.
+pub(super) fn table_if_free(
+    idx: &PgRelation,
+    func: &str,
+    hint: &'static str,
+) -> OpenTable {
+    let Some(table) = OpenTable::of_index_if_free(idx.oid()) else {
+        let name =
+            format_sql("%I.%I", &[&idx.namespace(), &idx.name()]);
+        errors::SqlError::new(
+            PgSqlErrorCode::ERRCODE_LOCK_NOT_AVAILABLE,
+            format!("{func}: the table of {name} is locked"),
+        )
+        .hint(format_sql(hint, &[&name]))
+        .raise()
+    };
+
+    table
+}
+
 /// Implements `cubelet.index_overread`: `(records, queries,
 /// queries_source, codes, shadow_codes, overread)` of a shadow test
 /// (`engine::shadow`), `NULL`s and a NOTICE where it cannot tell.
@@ -90,22 +114,13 @@ pub(crate) fn index_overread(
     const FUNC: &str = "cubelet.index_overread";
     let (open, meta) = require_native_index(&idx, FUNC);
     require_table_owner(&idx, FUNC);
-    // DDL locks the table before the index, whose lock the argument
-    // holds: waiting here could deadlock with it. The index is
-    // there, so its table is.
     let name = format_sql("%I.%I", &[&idx.namespace(), &idx.name()]);
-    let Some(table) = OpenTable::of_index_if_free(idx.oid()) else {
-        errors::SqlError::new(
-            PgSqlErrorCode::ERRCODE_LOCK_NOT_AVAILABLE,
-            format!("{FUNC}: the table of {name} is locked"),
-        )
-        .hint(format_sql(
-            "try again once that transaction has ended: SELECT * \
-             FROM cubelet.index_overread(%L)",
-            &[&name],
-        ))
-        .raise()
-    };
+    let table = table_if_free(
+        &idx,
+        FUNC,
+        "try again once that transaction has ended: SELECT * FROM \
+         cubelet.index_overread(%L)",
+    );
     let (queries, source) = debt::draw_queries(
         &table,
         open.index(),

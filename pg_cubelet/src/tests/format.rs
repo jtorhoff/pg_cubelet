@@ -321,6 +321,10 @@ fn am_format_another_format_is_refused_until_reindex() {
             "#,
             r#"
                 SELECT *
+                FROM cubelet.recalibrate($1::REGCLASS)
+            "#,
+            r#"
+                SELECT *
                 FROM cubelet.schedule_maintenance($1::REGCLASS)
             "#,
             r#"

@@ -42,6 +42,13 @@ pub(crate) fn timeline() -> i64 {
     }
 }
 
+/// 25006 naming `command` in a read-only transaction, as every one
+/// on a standby is.
+pub(crate) fn refuse_read_only(command: &CStr) {
+    // SAFETY: reads transaction state; copies the name if it raises.
+    unsafe { pg_sys::PreventCommandIfReadOnly(command.as_ptr()) }
+}
+
 /// This process's pid (`MyProcPid`).
 pub(crate) fn my_pid() -> i32 {
     // SAFETY: reads a backend global.

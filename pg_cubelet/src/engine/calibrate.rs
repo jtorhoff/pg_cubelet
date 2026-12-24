@@ -1215,16 +1215,33 @@ pub(crate) fn calibrate(
     );
     let levels = nprobe_levels(built.centroids.len());
     let rows_per_list = entries as f64 / built.centroids.len() as f64;
-    let mut chosen = search(
+
+    cheapest(
         &levels,
         &pools,
         rows_per_list,
-        Aim::of(settings.target),
-        |i| {
+        settings.target,
+        |nprobe, pools| {
             interrupt();
-            sweep.stats(levels[i] as usize, &pools)
+            sweep.stats(nprobe as usize, pools)
         },
-    );
+    )
+}
+
+/// The cheapest pair of `levels` and `pools` ([`search`]), its probe
+/// count then bisected toward the level below ([`refine`]).
+/// `evaluate(nprobe, pools)` returns one [`Stats`] per pool.
+pub(crate) fn cheapest(
+    levels: &[u32],
+    pools: &[u32],
+    rows_per_list: f64,
+    target: f64,
+    mut evaluate: impl FnMut(u32, &[u32]) -> Vec<Stats>,
+) -> Outcome {
+    let mut chosen =
+        search(levels, pools, rows_per_list, Aim::of(target), |i| {
+            evaluate(levels[i], pools)
+        });
     let mut refine_probes = 0;
     if let (Some(bar), Some(below)) =
         (chosen.held_to, chosen.level.checked_sub(1))
@@ -1235,10 +1252,7 @@ pub(crate) fn calibrate(
             chosen.nprobe,
             chosen.stats,
             bar,
-            |nprobe| {
-                interrupt();
-                sweep.stats(nprobe as usize, &[pool])[0]
-            },
+            |nprobe| evaluate(nprobe, &[pool])[0],
         );
         chosen.nprobe = refined.nprobe;
         chosen.stats = refined.stats;
@@ -1249,7 +1263,7 @@ pub(crate) fn calibrate(
         nprobe: chosen.nprobe,
         pool: chosen.pool,
         recall: chosen.stats.mean(),
-        samples: queries.len() as u32,
+        samples: chosen.stats.queries,
         reached: chosen.reached,
         levels_scanned: chosen.levels_scanned,
         refine_probes,
