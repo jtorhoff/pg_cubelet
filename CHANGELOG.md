@@ -10,6 +10,12 @@ pg_pinecone's history.
   `halfvec(384)` in 10,000 lists, what 100M rows get, the build's pass over the rows took 12 s, not 60 s (M1,
   four threads). 1.5% of the rows land in another list than their nearest, and a search reads 1.9% more rows for
   recall@10 0.95.
+- **K-means is faster over many lists.** Its iterations skip the comparisons that cannot change a row's list, for
+  the same lists to the bit, and from 4,000 lists on its further batches go by groups of lists, as the build's pass
+  over the rows does. On 768-d rows in 10,000 lists, 100,000 rows a batch (M1, four threads), the ten iterations
+  took 48 s, not 108 s, and each further batch 1.8 s, not 11.7 s: for the 25 batches 100M rows get, about 1.5
+  minutes, not 6.5. In 1,000 lists the gain is 5% to 25%. The lists a search reads for recall@10 0.95 hold as many
+  rows as before, within what k-means' seeds differ by.
 - **Loading rows into an index no longer slows down as a list grows.** Each inserted row walked its list from the
   first page to the last, so a load into one long list, as into an index made on an empty table, took time with
   the square of its rows. A session now goes on from the page its last insert into the list ended on. Six loads

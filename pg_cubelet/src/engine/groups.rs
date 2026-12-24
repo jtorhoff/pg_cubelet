@@ -1,12 +1,13 @@
-//! The build's assign pass over many lists: the centroids are
-//! clustered into groups themselves, and a row is compared with
-//! those of its nearest groups only, not with every one. The
-//! coarse quantizer's own inverted file, a two-level k-means tree
-//! searched in several branches (Nistér and Stewénius, "Scalable
-//! Recognition with a Vocabulary Tree", CVPR 2006; Muja and Lowe,
-//! "Scalable Nearest Neighbor Algorithms for High Dimensional
-//! Data", PAMI 2014). A row whose nearest centroid lies in none of
-//! its groups goes to the nearest one that does.
+//! The assign pass over many lists, the build's of every row and a
+//! mini-batch step's: the centroids are clustered into groups
+//! themselves, and a row is compared with those of its nearest
+//! groups only, not with every one. The coarse quantizer's own
+//! inverted file, a two-level k-means tree searched in several
+//! branches (Nistér and Stewénius, "Scalable Recognition with a
+//! Vocabulary Tree", CVPR 2006; Muja and Lowe, "Scalable Nearest
+//! Neighbor Algorithms for High Dimensional Data", PAMI 2014). A
+//! row whose nearest centroid lies in none of its groups goes to
+//! the nearest one that does.
 //! Clean-room from the papers: no code from any proprietary or
 //! third-party implementation.
 
@@ -56,32 +57,30 @@ pub(crate) struct Groups<'a> {
 }
 
 impl<'a> Groups<'a> {
-    /// `km`'s centroids in about `n_groups` groups. `parallelism`
+    /// `centroids` in about `n_groups` groups. `parallelism`
     /// changes no group ([`KMeans::train_sample`]).
     pub(crate) fn new(
-        km: &'a KMeans,
+        centroids: &'a [Vec<f32>],
         n_groups: u32,
         metric: Metric,
         seed: u64,
         parallelism: usize,
     ) -> Self {
         let metric = metric.partition();
-        let k = km.centroids.len();
+        let k = centroids.len();
         let (places, rng) = draw_sample(k, k, seed);
-        let sample: Vec<&[f32]> = places
-            .iter()
-            .map(|&c| km.centroids[c].as_slice())
-            .collect();
+        let sample: Vec<&[f32]> =
+            places.iter().map(|&c| centroids[c].as_slice()).collect();
         let top = KMeans::train_sample(
             sample.as_slice(),
-            km.centroids[0].len(),
+            centroids[0].len(),
             n_groups,
             metric,
             rng,
             parallelism,
         );
         let all: Vec<&[f32]> =
-            km.centroids.iter().map(Vec::as_slice).collect();
+            centroids.iter().map(Vec::as_slice).collect();
         let mut group_of = vec![0usize; k];
         top.assign_rows(&all, metric, &mut group_of);
         let mut lists = vec![Vec::new(); top.centroids.len()];
@@ -254,7 +253,8 @@ mod tests {
                 centroids: random_rows(7, 90, 20, offset),
             };
             for metric in METRICS {
-                let groups = Groups::new(&km, 12, metric, 3, 1);
+                let groups =
+                    Groups::new(&km.centroids, 12, metric, 3, 1);
                 let centers = centers_of(&groups);
                 assert!(centers.len() > 6, "premise, {metric:?}");
                 let mut found = 0;
@@ -285,7 +285,7 @@ mod tests {
         let km = KMeans {
             centroids: random_rows(9, 40, 8, 0.0),
         };
-        let groups = Groups::new(&km, 8, Metric::L2, 3, 1);
+        let groups = Groups::new(&km.centroids, 8, Metric::L2, 3, 1);
         let (mut all, mut grouped) =
             (vec![0; rows.len()], vec![0; rows.len()]);
         km.assign_rows(&refs(&rows), Metric::L2, &mut all);
@@ -313,7 +313,7 @@ mod tests {
         };
         let rows = random_rows(11, 50, 20, 0.0);
         for metric in METRICS {
-            let groups = Groups::new(&km, 12, metric, 3, 1);
+            let groups = Groups::new(&km.centroids, 12, metric, 3, 1);
             assert!(groups.len() <= 3, "{metric:?}");
             let (mut all, mut grouped) = (vec![0; 50], vec![0; 50]);
             km.assign_rows(&refs(&rows), metric, &mut all);
@@ -336,7 +336,8 @@ mod tests {
                 centroids: random_rows(2, 90, 20, offset),
             };
             for metric in METRICS {
-                let groups = Groups::new(&km, 12, metric, 3, 1);
+                let groups =
+                    Groups::new(&km.centroids, 12, metric, 3, 1);
                 let mut lists = lists_of(&groups).concat();
                 lists.sort_unstable();
                 assert!(lists.into_iter().eq(0..90), "{metric:?}");
@@ -366,7 +367,8 @@ mod tests {
                 centroids: random_rows(5, 90, 20, offset),
             };
             for metric in METRICS {
-                let groups = Groups::new(&km, 12, metric, 3, 1);
+                let groups =
+                    Groups::new(&km.centroids, 12, metric, 3, 1);
                 let centers = centers_of(&groups);
                 for searched in [1, 3] {
                     let mut got = vec![0; rows.len()];
@@ -413,7 +415,7 @@ mod tests {
         };
         let lists = |parallelism| -> Vec<Vec<usize>> {
             lists_of(&Groups::new(
-                &km,
+                &km.centroids,
                 35,
                 Metric::L2,
                 9,

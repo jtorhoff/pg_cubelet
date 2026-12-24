@@ -1134,23 +1134,40 @@ fn a_sample_in_batches_recalls_as_one_batch_does() {
 /// sample's order, a batch at a time: each batch is read back from
 /// the sort as it was drawn, and reaches the centroids. A `vector`
 /// and a `halfvec` by L2 and by cosine, held as their own values,
-/// or for a cosine index normalized, as `f32`s.
+/// or for a cosine index normalized, as `f32`s. So too where the
+/// batches past the first are assigned by groups of lists, whatever
+/// the parallelism.
 #[pg_test]
 fn a_build_in_batches_trains_as_its_batches_do() {
     use crate::engine::{
-        build::TEST_BATCH_ROWS,
+        build::{TEST_BATCH_ROWS, TEST_GROUPED_LISTS},
         distance,
-        kmeans::{
-            KMeans, MAX_ITERATIONS, default_n_lists, draw_sample,
-        },
+        groups::MIN_LISTS,
+        kmeans::{KMeans, MAX_ITERATIONS, draw_sample},
         metric::Metric,
         rows::{Held, MIN_E3M4_DIM, Sample},
     };
     install_am_opclasses();
     let (table, n, dim, batch, seed) =
         ("batches_oracle", 6_000, 24, 500, 5);
+    // Enough that a row's nearest can lie in none of its groups.
+    let lists = 400usize;
     assert!(dim < MIN_E3M4_DIM, "premise, own values");
-    stream_table("batches_source", dim, n);
+    run_fmt(
+        r#"
+            CREATE TABLE batches_source (
+                id BIGINT PRIMARY KEY,
+                embedding VECTOR(%L)
+            )
+        "#,
+        &[&dim],
+    );
+    // Spread out: in tight clusters it never does.
+    let mut rng = crate::engine::rng::SplitMix64::new(11);
+    let spread: Vec<Vec<f32>> = (0..n)
+        .map(|_| (0..dim).map(|_| rng.next_f32() - 0.5).collect())
+        .collect();
+    bulk_insert_vectors("batches_source", &spread);
     Spi::run(&format_sql(
         r#"
             CREATE TABLE %I AS SELECT id, embedding,
@@ -1194,60 +1211,88 @@ fn a_build_in_batches_trains_as_its_batches_do() {
         if metric == Metric::Cosine {
             rows.iter_mut().for_each(|row| distance::normalize(row));
         }
-        TEST_BATCH_ROWS.set(Some(batch));
-        let create = format_sql(
-            "CREATE INDEX %I ON %I USING cubelet (%I %I) WITH (seed \
-             = %L)",
-            &[&format!("{table}_idx"), &table, &column, &ops, &seed],
-        );
-        let (_, messages) = capture_level(pg_sys::DEBUG1, || {
-            Spi::run(&create).expect("create index");
-        });
-        TEST_BATCH_ROWS.set(None);
-        let said =
-            format!("trained on {n} rows in batches of {batch}");
-        assert!(
-            messages.iter().any(|m| m.contains(&said)),
-            "premise, {column} {ops}: {messages:?}"
-        );
-        let built = rq_decode(&format!("{table}_idx"), false);
-        let (places, rng) = draw_sample(n, n, seed);
-        let held = Held::native(ops == "halfvec_l2_ops");
-        let mut batches = places.chunks(batch).map(|places| {
-            let mut sample = Sample::zeroed(held, dim, places.len());
-            for (at, &place) in places.iter().enumerate() {
-                sample.set(at, &rows[place]);
-            }
-
-            sample
-        });
-        let mut first = batches.next().expect("a batch");
-        let trained = KMeans::train_batches(
-            &mut first,
-            dim,
-            default_n_lists(n),
-            metric,
-            rng,
-            1,
-            0..MAX_ITERATIONS,
-            |batch| match batches.next() {
-                Some(next) => {
-                    *batch = next;
-                    true
+        let trained = |grouped_from| {
+            let (places, rng) = draw_sample(n, n, seed);
+            let held = Held::native(ops == "halfvec_l2_ops");
+            let mut batches = places.chunks(batch).map(|places| {
+                let mut sample =
+                    Sample::zeroed(held, dim, places.len());
+                for (at, &place) in places.iter().enumerate() {
+                    sample.set(at, &rows[place]);
                 }
-                None => false,
-            },
+
+                sample
+            });
+            let mut first = batches.next().expect("a batch");
+            KMeans::train_batches(
+                &mut first,
+                dim,
+                lists as u32,
+                metric,
+                rng,
+                1,
+                0..MAX_ITERATIONS,
+                grouped_from,
+                |batch| match batches.next() {
+                    Some(next) => {
+                        *batch = next;
+                        true
+                    }
+                    None => false,
+                },
+            )
+            .centroids
+        };
+        assert!(
+            trained(lists) != trained(MIN_LISTS),
+            "premise, {column} {ops}"
         );
-        assert_eq!(
-            built.centroids, trained.centroids,
-            "{column} {ops}"
-        );
-        Spi::run(&format_sql(
-            "DROP INDEX %I",
-            &[&format!("{table}_idx")],
-        ))
-        .expect("drop");
+        for (grouped_from, parallelism) in
+            [(MIN_LISTS, 0), (lists, 0), (lists, 3)]
+        {
+            Spi::run(&format_sql(
+                "SET cubelet.build_parallelism = %L",
+                &[&parallelism],
+            ))
+            .expect("set build_parallelism");
+            TEST_BATCH_ROWS.set(Some(batch));
+            TEST_GROUPED_LISTS.set(Some(grouped_from));
+            let create = format_sql(
+                "CREATE INDEX %I ON %I USING cubelet (%I %I) WITH \
+                 (seed = %L, n_lists = %L)",
+                &[
+                    &format!("{table}_idx"),
+                    &table,
+                    &column,
+                    &ops,
+                    &seed,
+                    &lists,
+                ],
+            );
+            let (_, messages) = capture_level(pg_sys::DEBUG1, || {
+                Spi::run(&create).expect("create index");
+            });
+            TEST_BATCH_ROWS.set(None);
+            TEST_GROUPED_LISTS.set(None);
+            let said =
+                format!("trained on {n} rows in batches of {batch}");
+            assert!(
+                messages.iter().any(|m| m.contains(&said)),
+                "premise, {column} {ops}: {messages:?}"
+            );
+            let built = rq_decode(&format!("{table}_idx"), false);
+            assert!(
+                built.centroids == trained(grouped_from),
+                "{column} {ops}, {grouped_from}, {parallelism}"
+            );
+            Spi::run(&format_sql(
+                "DROP INDEX %I",
+                &[&format!("{table}_idx")],
+            ))
+            .expect("drop");
+        }
     }
+    Spi::run("RESET cubelet.build_parallelism").expect("reset");
     Spi::run("RESET log_min_messages").expect("reset level");
 }
 
@@ -1351,7 +1396,8 @@ fn a_build_of_many_lists_assigns_by_groups() {
             };
             let vectors: Vec<&[f32]> =
                 rows.iter().map(|r| r.1.as_slice()).collect();
-            let groups = Groups::new(&km, n_groups, metric, seed, 1);
+            let groups =
+                Groups::new(&km.centroids, n_groups, metric, seed, 1);
             let (mut want, mut nearest) = (vec![0; n], vec![0; n]);
             groups.assign_rows(&vectors, SEARCHED, &mut want);
             km.assign_rows(&vectors, metric, &mut nearest);

@@ -40,6 +40,7 @@ use super::{
     calibrate::{MIN_ROWS, MIN_SAMPLES, RESCORE_COST, TOP_K},
     chain::Walker,
     heap::{Heap, tid_of},
+    groups::MIN_LISTS,
     kmeans::{KMeans, MAX_BATCH_ROWS, batch_lists, default_n_lists},
     metapage::{self, INVALID_BLOCK, MetaPage},
     metric::{Metric, normalise_into},
@@ -88,8 +89,9 @@ pub(crate) fn rebuild_codes(
 }
 
 /// The CPU of clustering a sample of `rows` rows into `lists` lists,
-/// in scanned codes: each iteration, and the assignment after them,
-/// compares every row with every centroid. A comparison is charged
+/// in scanned codes, at most: every row against every centroid in
+/// each iteration and in the assignment after them, though later
+/// iterations compare fewer. A comparison is charged
 /// 1 + dim / 512 codes, 2.5 at 768 dimensions, above the 1.5
 /// measured (20 ns, where a code took 13).
 fn clustering_codes(
@@ -622,6 +624,7 @@ impl Shadow {
             SplitMix64::for_domain(meta.seed, domain::KMEANS),
             build_parallelism(),
             (0..ITERATIONS).inspect(|_| check_for_interrupts()),
+            MIN_LISTS,
             |_| false,
         );
         let mut list_of = vec![0; rows.len()];
