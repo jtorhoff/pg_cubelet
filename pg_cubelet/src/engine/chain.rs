@@ -1,13 +1,14 @@
 //! Walks the index's page chains: a list's pages from its head, and
-//! the centroid directory's from the metapage's
-//! `centroid_dir_start`. Every walk checks for a cancel at each page
-//! and counts its hops ([`metapage::max_chain_hops`]), so a corrupt,
-//! cyclic `next_block` raises instead of spinning.
+//! the centroid directory's, the center pages from the metapage's
+//! `centers_start` and each group's from its center. Every walk
+//! checks for a cancel at each page and counts its hops
+//! ([`metapage::max_chain_hops`]), so a corrupt, cyclic `next_block`
+//! raises instead of spinning.
 //!
-//! The read-only walks are here whole; a list's checks its chain id
-//! on every page. VACUUM's sweep and an insert's
-//! tail append rewrite the page they hold, so they read it
-//! themselves and take only the [`Hops`] guard.
+//! The read-only walks are here whole and check the chain id of
+//! every page. VACUUM's sweep and an insert's tail append rewrite the
+//! page they hold, so they read it themselves and take only the
+//! [`Hops`] guard.
 
 #![forbid(unsafe_code)]
 
@@ -21,9 +22,9 @@ use super::{
     pages::{self, DirPage, Geometry, ListPage},
 };
 
-/// A list's chain as a directory entry names it: the first block,
-/// the id its pages carry, and the metapage generation of the
-/// directory it was read from.
+/// A chain as a directory entry, or for the center pages the
+/// metapage, names it: the first block, the id its pages carry, and
+/// the metapage generation of the directory it was read from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ChainRef {
     pub(crate) head: pg_sys::BlockNumber,
@@ -36,7 +37,7 @@ pub(crate) struct ChainRef {
 pub(crate) enum Chain {
     /// A list's pages.
     List,
-    /// The centroid directory's pages.
+    /// The centroid directory's pages, the center pages too.
     Directory,
 }
 
@@ -150,25 +151,69 @@ impl<'rel> Walker<'rel> {
         }
     }
 
-    /// Visits the centroid directory's pages in order, share-locked,
-    /// stopping with `Err` where they hold more entries than `meta`'s
-    /// `n_lists`: a split that appended one after `meta` was read
-    /// (`scan::directory`), or corruption.
-    pub(crate) fn dir_pages(
+    /// The chain of each group of lists, from the center pages
+    /// (`pages` module docs).
+    fn groups(
         &self,
         meta: &MetaPage,
-        mut visit: impl FnMut(&DirPage<'_>),
-    ) -> Result<(), MoreEntries> {
-        let dim = meta.dim as usize;
-        let n_lists = meta.n_lists as usize;
-        let mut seen = 0;
-        let mut hops = self.hops(Chain::Directory);
-        let mut block = meta.centroid_dir_start;
+        hops: &mut Hops<'_>,
+    ) -> Result<Vec<ChainRef>, Misread> {
+        let n_groups = meta.n_groups as usize;
+        let centers = ChainRef {
+            head: meta.centers_start,
+            id: meta.centers_chain,
+            generation: meta.generation,
+        };
+        let mut groups = Vec::with_capacity(n_groups);
+        self.dir_chain(centers, meta, hops, |_, page| {
+            if groups.len() + page.n_entries > n_groups {
+                return Err(Misread::MoreGroups);
+            }
+            groups.extend((0..page.n_entries).map(|i| ChainRef {
+                head: page.list_head(i),
+                id: page.chain_id(i),
+                generation: meta.generation,
+            }));
+
+            Ok(())
+        })?;
+
+        if groups.len() < n_groups {
+            return Err(Misread::FewerGroups);
+        }
+
+        Ok(groups)
+    }
+
+    /// Visits one chain of directory pages in order, share-locked.
+    /// As for a list's, a page's chain id is checked before the page
+    /// is parsed.
+    fn dir_chain(
+        &self,
+        chain: ChainRef,
+        meta: &MetaPage,
+        hops: &mut Hops<'_>,
+        mut visit: impl FnMut(
+            pg_sys::BlockNumber,
+            &DirPage<'_>,
+        ) -> Result<(), Misread>,
+    ) -> Result<(), Misread> {
+        let mut block = chain.head;
         while block != INVALID_BLOCK {
             hops.step();
             let page = self.index.read(block, Lock::Share);
-            let dir_page = match DirPage::parse(page.contents(), dim)
-            {
+            let found = pages::chain_id_of(page.contents())
+                .unwrap_or(pages::NO_CHAIN);
+            if found != chain.id {
+                return Err(Misread::OtherChain {
+                    block,
+                    found,
+                    named: chain.id,
+                });
+            }
+            let parsed =
+                DirPage::parse(page.contents(), meta.dim as usize);
+            let dir_page = match parsed {
                 Ok(dir_page) => dir_page,
                 Err(problem) => {
                     drop(page);
@@ -179,12 +224,42 @@ impl<'rel> Walker<'rel> {
                     )
                 }
             };
-            if seen + dir_page.n_entries > n_lists {
-                return Err(MoreEntries);
-            }
-            seen += dir_page.n_entries;
-            visit(&dir_page);
+            visit(block, &dir_page)?;
             block = dir_page.next_block;
+        }
+
+        Ok(())
+    }
+
+    /// Visits the pages that hold the directory's lists, group by
+    /// group in the center pages' order, with the group's chain id
+    /// and the block of each. Counted in that order, the entries are
+    /// the lists' numbers. `Err` where the pages are not the
+    /// directory `meta` names: a VACUUM changed it after `meta` was
+    /// read (`scan::directory`), or it is corrupt.
+    pub(crate) fn dir_pages(
+        &self,
+        meta: &MetaPage,
+        mut visit: impl FnMut(u32, pg_sys::BlockNumber, &DirPage<'_>),
+    ) -> Result<(), Misread> {
+        let n_lists = meta.n_lists as usize;
+        let mut seen = 0;
+        // One guard for them all: no page is on two chains.
+        let mut hops = self.hops(Chain::Directory);
+        for group in self.groups(meta, &mut hops)? {
+            self.dir_chain(group, meta, &mut hops, |block, page| {
+                if seen + page.n_entries > n_lists {
+                    return Err(Misread::MoreLists);
+                }
+                seen += page.n_entries;
+                visit(group.id, block, page);
+
+                Ok(())
+            })?;
+        }
+
+        if seen < n_lists {
+            return Err(Misread::FewerLists);
         }
 
         Ok(())
@@ -197,21 +272,60 @@ impl<'rel> Walker<'rel> {
         meta: &MetaPage,
     ) -> Vec<pg_sys::BlockNumber> {
         let mut heads = Vec::with_capacity(meta.n_lists as usize);
-        let walked = self.dir_pages(meta, |dir_page| {
+        self.dir_pages(meta, |_, _, page| {
             heads.extend(
-                (0..dir_page.n_entries)
-                    .map(|i| dir_page.list_head(i)),
+                (0..page.n_entries).map(|i| page.list_head(i)),
             );
-        });
-        if walked.is_err() {
-            too_many_entries(self.index, meta.n_lists);
-        }
-        if heads.len() != meta.n_lists as usize {
-            too_few_entries(self.index, meta.n_lists);
-        }
+        })
+        .unwrap_or_else(|misread| misread.raise(self.index, meta));
 
         heads
     }
+
+    /// The pages [`dir_pages`](Self::dir_pages) visits. For VACUUM,
+    /// which alone changes the directory.
+    pub(crate) fn dir_blocks(
+        &self,
+        meta: &MetaPage,
+    ) -> Vec<DirBlock> {
+        let mut blocks = Vec::new();
+        self.dir_pages(meta, |group, block, page| {
+            blocks.push(DirBlock {
+                group,
+                block,
+                n_entries: page.n_entries,
+            });
+        })
+        .unwrap_or_else(|misread| misread.raise(self.index, meta));
+
+        blocks
+    }
+}
+
+/// A page of a group's directory chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DirBlock {
+    /// The chain id of its group.
+    pub(crate) group: u32,
+    pub(crate) block: pg_sys::BlockNumber,
+    pub(crate) n_entries: usize,
+}
+
+/// The page of `blocks`, the directory's, that holds entry `entry`,
+/// and the entry's slot there.
+pub(crate) fn place_of(
+    blocks: &[DirBlock],
+    entry: usize,
+) -> Option<(&DirBlock, usize)> {
+    let mut slot = entry;
+    for dir in blocks {
+        if slot < dir.n_entries {
+            return Some((dir, slot));
+        }
+        slot -= dir.n_entries;
+    }
+
+    None
 }
 
 /// [`Walker::chain_pages`]'s error for a page of another chain.
@@ -250,36 +364,65 @@ fn retired_chain(
     )
 }
 
-/// Raises for directory pages that hold more entries than an
-/// unmoved metapage's `n_lists`.
-pub(crate) fn too_many_entries(
-    index: Index,
-    n_lists: u32,
-) -> ! {
-    corrupt!(
-        index,
-        "pg_cubelet: corrupt centroid directory — more entries \
-         across its pages than the metapage's n_lists ({n_lists})"
-    )
+/// What a walk of the directory found that the metapage read before
+/// it does not name ([`Walker::dir_pages`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Misread {
+    MoreLists,
+    /// A walk that took them for all would pass lists over, or take
+    /// their pages for unused.
+    FewerLists,
+    MoreGroups,
+    FewerGroups,
+    /// Page `block` carries chain id `found`, not the one named.
+    OtherChain {
+        block: pg_sys::BlockNumber,
+        found: u32,
+        named: u32,
+    },
 }
 
-/// As [`too_many_entries`], for fewer: a walk that took them for all
-/// would pass lists over, or take their pages for unused.
-pub(crate) fn too_few_entries(
-    index: Index,
-    n_lists: u32,
-) -> ! {
-    corrupt!(
-        index,
-        "pg_cubelet: corrupt centroid directory — fewer entries \
-         across its pages than the metapage's n_lists ({n_lists})"
-    )
-}
+impl Misread {
+    /// Raises it as corruption: the metapage, `meta`, has not moved.
+    pub(crate) fn raise(
+        self,
+        index: Index,
+        meta: &MetaPage,
+    ) -> ! {
+        let (n_lists, n_groups) = (meta.n_lists, meta.n_groups);
+        let problem = match self {
+            Misread::MoreLists => format!(
+                "more entries across its pages than the metapage's \
+                 n_lists ({n_lists})"
+            ),
+            Misread::FewerLists => format!(
+                "fewer entries across its pages than the metapage's \
+                 n_lists ({n_lists})"
+            ),
+            Misread::MoreGroups => format!(
+                "more entries across its center pages than the \
+                 metapage's n_groups ({n_groups})"
+            ),
+            Misread::FewerGroups => format!(
+                "fewer entries across its center pages than the \
+                 metapage's n_groups ({n_groups})"
+            ),
+            Misread::OtherChain {
+                block,
+                found,
+                named,
+            } => format!(
+                "the page at block {block} has chain id {found}, \
+                 not {named}"
+            ),
+        };
 
-/// The directory's pages hold more entries than the metapage read
-/// before the walk names ([`Walker::dir_pages`]).
-#[derive(Debug)]
-pub(crate) struct MoreEntries;
+        corrupt!(
+            index,
+            "pg_cubelet: corrupt centroid directory — {problem}"
+        )
+    }
+}
 
 /// The guard of one walk: [`step`](Self::step) before each page.
 #[must_use = "a walk must `step` its guard before each page"]

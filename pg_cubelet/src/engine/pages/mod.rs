@@ -4,11 +4,17 @@
 //! fixed-layout byte regions at `PageGetContents` (no line pointers),
 //! sized from `metapage::usable_page_bytes()`.
 //!
-//! **Centroid directory page**: `DirPageHeader` (`next_block`,
-//! `n_entries`), then `n_entries` entries of `[f32; dim]` (the
-//! centroid) + `list_head: u32` (the list's first page, or
-//! [`crate::engine::metapage::INVALID_BLOCK`] when empty) +
+//! **Centroid directory page**: a header (`next_block: u32`,
+//! `n_entries: u32`, `chain_id: u32`), then `n_entries` entries of
+//! `[f32; dim]` (the centroid) + `list_head: u32` (the list's first
+//! page, or [`crate::engine::metapage::INVALID_BLOCK`] when empty) +
 //! `chain_id: u32` (the id every page of that chain carries).
+//!
+//! The directory has two levels of these pages. Its lists are in
+//! groups, a chain of pages each. The **center pages**, the chain
+//! the metapage names, hold an entry a group: its center, its
+//! chain's first page and its chain's id. Every entry of a group is
+//! a list's. A build writes one group.
 //!
 //! **List page** (one list's records, chained): `ListPageHeader`
 //! (`next_block: u32`, `n_in_page: u32`, `chain_id: u32`, `flags:
@@ -38,7 +44,8 @@
 //! for: a split (`engine::split`) retires whole chains and VACUUM
 //! reuses their pages, so a reader holding an older directory checks
 //! it to tell its list's page from a reused one; [`NO_CHAIN`], 0, is
-//! no chain's. `flags` ([`PageFlags`]) holds `SEALED` (a split
+//! no chain's. Directory pages keep theirs at the same offset, from
+//! the same sequence. `flags` ([`PageFlags`]) holds `SEALED` (a split
 //! retired the chain, or was about to: inserts look at the metapage's
 //! generation) and `FREE` (a reusable page, in the free space map). A
 //! head's `tried` is the rows of the list when a split of it last
@@ -72,13 +79,14 @@ pub(crate) use list::{
     set_tried_in_place,
 };
 
-// next_block: u32, n_entries: u32
-pub(crate) const DIR_HEADER_SIZE: usize = 8;
+// next_block: u32, n_entries: u32, chain_id: u32
+pub(crate) const DIR_HEADER_SIZE: usize = 12;
 // next_block: u32, n_in_page: u32, chain_id: u32, flags: u32,
 // tried: u32
 pub(crate) const LIST_HEADER_SIZE: usize = 20;
-/// Where a list page's chain id sits in its header.
+/// Where a list or directory page's chain id sits in its header.
 pub(crate) const CHAIN_ID_OFFSET: usize = 8;
+const _: () = assert!(CHAIN_ID_OFFSET + 4 <= DIR_HEADER_SIZE);
 /// Where a list page's flags sit in its header.
 pub(crate) const FLAGS_OFFSET: usize = 12;
 /// Where a chain's head keeps the rows its list had when a split of
@@ -146,24 +154,29 @@ pub(crate) fn max_centroid_dimension() -> usize {
     (metapage::usable_page_bytes() - DIR_HEADER_SIZE - 8) / 4
 }
 
-/// `ceil(n_lists / dir_entries_per_page(dim))`, at least 1.
+/// The pages of a chain of `n_entries` directory entries,
+/// `ceil(n_entries / dir_entries_per_page(dim))`, at least 1.
 pub(crate) fn dir_page_count(
-    n_lists: usize,
+    n_entries: usize,
     dim: usize,
 ) -> usize {
-    dir_page_count_within(n_lists, dim, metapage::usable_page_bytes())
+    dir_page_count_within(
+        n_entries,
+        dim,
+        metapage::usable_page_bytes(),
+    )
 }
 
 /// [`dir_page_count`] for pages of `usable` bytes: no Postgres, for
 /// the planner's cost math.
 pub(crate) fn dir_page_count_within(
-    n_lists: usize,
+    n_entries: usize,
     dim: usize,
     usable: usize,
 ) -> usize {
     let per_page = (usable - DIR_HEADER_SIZE) / dir_entry_size(dim);
 
-    n_lists.div_ceil(per_page).max(1)
+    n_entries.div_ceil(per_page).max(1)
 }
 
 /// Bytes a record takes outside its code: three scalars, `pb`, the

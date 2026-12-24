@@ -646,7 +646,11 @@ fn an_unlogged_index_serves_after_a_reset() {
     );
     assert!(!index_meta("am_reset_idx").is_flat());
     let init = fork_pages("am_reset_idx", "init");
-    assert_eq!(init.len(), 4, "metapage, stats, directory, list");
+    assert_eq!(
+        init.len(),
+        5,
+        "metapage, stats, centers, directory, list"
+    );
     {
         use crate::engine::buffer::{self, Image, Lock};
         let open = open_index_oid(am_format_oid("am_reset_idx"));
@@ -1135,14 +1139,14 @@ fn am_dim_cap_rejected_even_for_a_flat_size_table() {
 
 /// A column at exactly `max_centroid_dimension()` builds clustered
 /// and scans; one past it is rejected naming the cap. Pins the cap on
-/// 8KB pages (2038 = (8192 - 24 page header - 8 dir header - 8
+/// 8KB pages (2037 = (8192 - 24 page header - 12 dir header - 8
 /// list_head/chain_id) / 4) so a layout change can't move it
 /// silently.
 #[pg_test]
 fn am_dim_cap_exact_boundary() {
     install_am_opclasses();
     let cap = crate::engine::pages::max_centroid_dimension();
-    assert_eq!(cap, 2038, "documented cap on 8KB pages");
+    assert_eq!(cap, 2037, "documented cap on 8KB pages");
 
     let table = "am_dim_cap_exact";
     Spi::run(&format_sql(

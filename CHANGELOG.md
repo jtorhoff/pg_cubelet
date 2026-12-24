@@ -11,6 +11,11 @@ pg_pinecone's history.
   threads). With 1M rows in 10,000 lists, what 100M rows get, the build's pass over the rows took 12 s, not 60 s;
   1.5% of the rows land in another list than their nearest, and a search reads 1.9% more rows for recall@10
   0.95. At 1,000 lists it reads at most 0.3% more.
+- **The centroid directory has room for groups of lists.** An index names its lists through one more level of pages,
+  the groups', and every directory page carries the id of its chain. Builds write one group, so searches read what
+  they did. More groups, which let a search or a rebuild take a part of a large index, need no new index format.
+  An index is one page (8 kB) larger, and takes at most 2,037 dimensions, not 2,038. The metapage
+  changed (tag 7): an index a development build wrote needs a `REINDEX`.
 - **Searches pick their lists faster.** A search sorted every list of the index by distance to probe the nearest few;
   it now sorts only those. Finding them takes 16 µs, not 36 µs, in 1,000 lists of 128-d (1M rows at the automatic
   list count) and 0.73 ms, not 1.0 ms, in 10,000 of 768-d (100M rows; M1). The lists and their order are the same.
@@ -156,7 +161,7 @@ pg_pinecone's history.
   - A VACUUM that split a list, or left one past the bound, logs a line: INFO under `VERBOSE`, else LOG. A
     split's sample stays within half of the memory a VACUUM may use (`maintenance_work_mem`, or
     `autovacuum_work_mem`); where that holds fewer than 256 rows, the limit is 256.
-  - The metapage (tag 6) and list pages (layout 4) changed: an index a development build wrote needs a
+  - The metapage and list pages (layout 4) changed: an index a development build wrote needs a
     REINDEX.
 - **A damaged metapage field is an error, not a crash.** Scans and inserts trusted the column numbers
   and the filter's type stored in the index; they must now match the index's own columns, else XX002 with a
@@ -386,7 +391,7 @@ pg_pinecone's history.
 - **Renamed: pg_cubelet, a fork of pg_pinecone (native engine only).** Extension, library and crate
   `pg_cubelet`; access method `USING cubelet`; schema `cubelet`; settings `cubelet.*`; message prefix
   `pg_cubelet:`; default index name `<table>_<column>_cubelet_idx`. Operator class names are unchanged; the
-  on-disk format is not: one metapage layout (tag 6, no `mode` byte) for filtered and unfiltered indexes,
+  on-disk format is not: one metapage layout (tag 7, no `mode` byte) for filtered and unfiltered indexes,
   and the list page layout below. A pg_pinecone index's metapage is an unknown version: every scan and
   insert refuses it until a `REINDEX`. There is no `ALTER EXTENSION UPDATE` from pg_pinecone: drop it and
   build the indexes again ([runbook](docs/runbook.md#moving-from-pg_pinecone)). In-place upgrades start at

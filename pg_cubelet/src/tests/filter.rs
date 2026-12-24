@@ -172,10 +172,10 @@ fn the_filter_check_reads_the_index_collation() {
 }
 
 /// Filtered or not, a build writes the one metapage layout (tag
-/// 6), never pg_pinecone's 2 or 3 or a development build's 4 or
-/// 5.
+/// 7), never pg_pinecone's 2 or 3 or a development build's 4 to
+/// 6.
 #[pg_test]
-fn am_metapage_tag_is_6_filtered_or_not() {
+fn am_metapage_tag_is_7_filtered_or_not() {
     install_am_opclasses();
     let table = "am_filtered_meta_ver";
     run_fmt(
@@ -220,8 +220,8 @@ fn am_metapage_tag_is_6_filtered_or_not() {
         .expect("version tag query")
         .expect("not null")
     };
-    assert_eq!(version_of(&format!("{table}_plain")), 6);
-    assert_eq!(version_of(&format!("{table}_filt")), 6);
+    assert_eq!(version_of(&format!("{table}_plain")), 7);
+    assert_eq!(version_of(&format!("{table}_filt")), 7);
 }
 
 /// Mode L end-to-end (recall 1.0 by construction at ~1%

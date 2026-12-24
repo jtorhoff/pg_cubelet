@@ -867,7 +867,7 @@ fn rabitq_reindex_with_a_new_seed_refreshes_the_cached_rotation_state()
 }
 
 /// The widest column the native engine takes (a centroid must fit
-/// one page: 2,038 dimensions, D = 2,048, 256-byte codes)
+/// one page: 2,037 dimensions, D = 2,048, 256-byte codes)
 /// builds, stores the reference codes and answers.
 #[pg_test]
 fn rabitq_max_dimension_builds_and_scans() {

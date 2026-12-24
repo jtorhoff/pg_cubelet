@@ -3,9 +3,9 @@
 //! two-mode filtered scan needs.
 //!
 //! **The layout tag is checked first**: a metapage's first 4 bytes
-//! are a `u32` tag, and only [`MetaPageRaw`] (`layout`, tag 6) is
+//! are a `u32` tag, and only [`MetaPageRaw`] (`layout`, tag 7) is
 //! decoded. Any other tag — pg_pinecone's 2 and 3, a development
-//! build's 4 and 5, a corrupt page — is a clear `ERROR` naming
+//! build's 4 to 6, a corrupt page — is a clear `ERROR` naming
 //! REINDEX rather than a guess.
 //!
 //! ## Format version
@@ -68,7 +68,7 @@ fn metric_of(
 }
 
 /// `pg_sys::InvalidBlockNumber`: the on-disk "no block" for
-/// `centroid_dir_start`, `stats_start` and a list chain's
+/// `centers_start`, `stats_start` and a list chain's
 /// `next_block`.
 pub(crate) const INVALID_BLOCK: u32 = 0xFFFFFFFF;
 
@@ -266,7 +266,11 @@ pub(crate) struct MetaPage {
     /// VACUUM.
     pub(crate) total_vectors: u32,
     pub(crate) seed: u64,
-    pub(crate) centroid_dir_start: pg_sys::BlockNumber,
+    /// The center pages' first block, their chain id, and how many
+    /// groups they name (`super::pages`).
+    pub(crate) centers_start: pg_sys::BlockNumber,
+    pub(crate) centers_chain: u32,
+    pub(crate) n_groups: u32,
     /// [`FilterKind::None`] for an unfiltered index.
     pub(crate) filter_kind: FilterKind,
     pub(crate) filter_heap_attnum: i16,
@@ -718,7 +722,9 @@ fn from_raw(
         target_recall,
         total_vectors: raw.total_vectors,
         seed: raw.seed,
-        centroid_dir_start: raw.centroid_dir_start,
+        centers_start: raw.centers_start,
+        centers_chain: raw.centers_chain,
+        n_groups: raw.n_groups,
         filter_kind: FilterKind::from_u8(index, raw.filter_kind),
         filter_heap_attnum: raw.filter_heap_attnum as i16,
         stats_start: raw.stats_start,
@@ -844,6 +850,13 @@ fn untrusted_field_problem(meta: &MetaPage) -> Option<String> {
     // Every index has a list, an empty one too.
     if meta.n_lists == 0 {
         return Some("n_lists is 0".to_string());
+    }
+    // No group is empty.
+    if meta.n_groups == 0 || meta.n_groups > meta.n_lists {
+        return Some(format!(
+            "n_groups {} is not within 1..={}, the lists",
+            meta.n_groups, meta.n_lists
+        ));
     }
     if meta.rescore_multiplier > MAX_RESCORE_MULTIPLIER {
         return Some(format!(
@@ -1100,7 +1113,7 @@ fn payload_of(meta: &MetaPage) -> Payload {
         calib_nprobe: meta.calib_nprobe,
         total_vectors: meta.total_vectors,
         seed: meta.seed,
-        centroid_dir_start: meta.centroid_dir_start,
+        centers_start: meta.centers_start,
         filter_heap_attnum: meta.filter_heap_attnum as i32,
         stats_start: meta.stats_start,
         inserted_since_build: meta.inserted_since_build,
@@ -1110,11 +1123,13 @@ fn payload_of(meta: &MetaPage) -> Payload {
         calib_recall_bits: calibration[1],
         target_recall_bits: calibration[2],
         generation: meta.generation,
-        // The build numbers its chains `1..=n_lists`.
-        next_chain_id: meta.n_lists + 1,
+        // Past the center pages', the last a build gives.
+        next_chain_id: meta.centers_chain + 1,
         built_lists: meta.built_lists,
         recycle_xid: 0,
         split_state: 0,
+        centers_chain: meta.centers_chain,
+        n_groups: meta.n_groups,
         format_version: meta.format.word(),
     }
     .encode()
@@ -1363,7 +1378,7 @@ impl SplitFields<'_> {
     /// The publish of a split: one more list, a new generation, and
     /// `recycle_xid` the retirement's stamp. `Err` (nothing changed)
     /// where the directory the caller grew does not match: `entries`
-    /// entries before the new one, at the ceiling of lists, or a
+    /// entries before it grew, at the ceiling of lists, or a
     /// chain id (`first_new`) never reserved.
     pub(crate) fn publish(
         &mut self,

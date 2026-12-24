@@ -4,7 +4,8 @@
 //! - block 0: the metapage ([`metapage::write`]);
 //! - block 1, filtered builds only: the filter-stats page
 //!   ([`super::stats`]);
-//! - the centroid directory ([`pages::dir_page_count`]);
+//! - the centroid directory: the center pages, then each group's
+//!   ([`pages`]'s module docs);
 //! - each list's page chain, lists in order, empty lists none (but
 //!   a flat index's one list).
 //!
@@ -98,10 +99,10 @@ pub(crate) use self::{phases::subphase_name, write::empty_index};
 #[cfg(feature = "pg_test")]
 pub(crate) use self::hooks::{
     TEST_BATCH_ROWS, TEST_CANCEL_BATCHES, TEST_COUNT_BLOCKS,
-    TEST_FIRST_DRAW, TEST_GROUPED_LISTS, TEST_HOLD_LIMIT,
-    TEST_KEEP_ROWS, TEST_NEVER_HOLD, TEST_NO_HOLD_MEMORY,
-    TEST_OWN_SAMPLE, TEST_PAGE_ENTRIES, TEST_PROGRESS,
-    TEST_SORT_MEMORY,
+    TEST_DIRECTORY_GROUPS, TEST_FIRST_DRAW, TEST_GROUPED_LISTS,
+    TEST_HOLD_LIMIT, TEST_KEEP_ROWS, TEST_NEVER_HOLD,
+    TEST_NO_HOLD_MEMORY, TEST_OWN_SAMPLE, TEST_PAGE_ENTRIES,
+    TEST_PROGRESS, TEST_SORT_MEMORY,
 };
 #[cfg(feature = "pg_test")]
 pub(crate) use self::write::test_overwrite_directory_entry;

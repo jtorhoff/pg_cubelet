@@ -4,7 +4,8 @@
 use super::*;
 
 /// A directory page's contents, bounds-checked once by
-/// [`DirPage::parse`].
+/// [`DirPage::parse`]. A center page is one too: its entries are the
+/// groups' (parent module's docs).
 pub(crate) struct DirPage<'a> {
     pub(crate) next_block: u32,
     pub(crate) n_entries: usize,
@@ -94,6 +95,7 @@ pub(crate) fn dir_entry(
 /// A directory page's body: the header, then `entries`.
 pub(crate) fn dir_page_body(
     next_block: u32,
+    chain_id: u32,
     entries: &[Vec<u8>],
 ) -> Vec<u8> {
     let mut body = Vec::with_capacity(
@@ -101,6 +103,7 @@ pub(crate) fn dir_page_body(
     );
     body.extend_from_slice(&next_block.to_le_bytes());
     body.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    body.extend_from_slice(&chain_id.to_le_bytes());
     for entry in entries {
         body.extend_from_slice(entry);
     }
@@ -154,7 +157,8 @@ mod writer_tests {
         let a = dir_entry(&[1.0, 2.0, 3.0], 7, 11);
         let b = dir_entry(&[-1.0, 0.5, 4.0], 9, 12);
         assert_eq!(a.len(), dir_entry_size(dim));
-        let mut body = dir_page_body(99, std::slice::from_ref(&a));
+        let mut body =
+            dir_page_body(99, 13, std::slice::from_ref(&a));
         assert_eq!(body.len(), dir_used_bytes(1, dim));
         body.extend_from_slice(&b);
         set_dir_count(&mut body, 2);
@@ -162,6 +166,7 @@ mod writer_tests {
         set_dir_next(&mut body, 5);
         let page = DirPage::parse(&body, dim).unwrap();
         assert_eq!((page.next_block, page.n_entries), (5, 2));
+        assert_eq!(chain_id_of(&body), Some(13));
         for i in 0..2 {
             assert_eq!(page.list_head(i), 9);
             assert_eq!(page.chain_id(i), 12);

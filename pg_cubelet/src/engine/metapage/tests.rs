@@ -21,11 +21,11 @@ fn the_format_word_is_the_low_byte() {
     }
 }
 
-/// pg_pinecone's tags 2 and 3 and a development build's 4 and 5 are
+/// pg_pinecone's tags 2 and 3 and a development build's 4 to 6 are
 /// unknown, like any tag no build of this extension lists.
 #[test]
 fn an_unknown_tag_has_no_format() {
-    for tag in [0, 2, 3, 4, 5, 7, u32::MAX] {
+    for tag in [0, 2, 3, 4, 5, 6, 8, u32::MAX] {
         let page = payload(tag, 2);
         assert_eq!(format_of(&page), None);
     }
@@ -54,7 +54,7 @@ fn decode_reads_fields_only_of_this_format_and_layout() {
             "{stored:?}"
         );
     }
-    for tag in [0, 2, 3, 4, 5, 7, u32::MAX] {
+    for tag in [0, 2, 3, 4, 5, 6, 8, u32::MAX] {
         let mut page = written;
         page[..4].copy_from_slice(&tag.to_ne_bytes());
         assert!(
@@ -372,7 +372,10 @@ pub(super) fn meta(dim: u32) -> MetaPage {
         target_recall: 0.95,
         total_vectors: 1000,
         seed: 7,
-        centroid_dir_start: 1,
+        centers_start: 1,
+        // After the lists' and the one group's.
+        centers_chain: 12,
+        n_groups: 1,
         filter_kind: FilterKind::None,
         filter_heap_attnum: 0,
         stats_start: INVALID_BLOCK,
@@ -415,6 +418,13 @@ fn dimension_and_list_bounds_still_apply() {
     let mut m = meta(8);
     m.dim = super::super::pages::max_centroid_dimension() as u32 + 1;
     assert!(untrusted_field_problem(&m).unwrap().contains("dim"));
+    for (n_groups, fine) in [(0, false), (10, true), (11, false)] {
+        let mut m = meta(8);
+        m.n_groups = n_groups;
+        let problem = untrusted_field_problem(&m);
+        assert_eq!(problem.is_none(), fine, "{problem:?}");
+        assert!(problem.is_none_or(|p| p.contains("n_groups")));
+    }
 }
 
 /// Over the reloption's maximum, a stored multiplier means a damaged
@@ -886,10 +896,10 @@ fn the_stamp_only_moves_forward_until_it_is_cleared() {
         split_state_of(raw).recycle.map(|x| x.get())
     };
     assert_eq!(stamp(&raw), None);
-    assert_eq!(raw.next_chain_id, raw.n_lists + 1);
+    assert_eq!(raw.next_chain_id, raw.centers_chain + 1);
 
     let first = SplitFields(&mut raw).reserve_chain_ids(2).unwrap();
-    assert_eq!((first, raw.next_chain_id), (11, 13));
+    assert_eq!((first, raw.next_chain_id), (13, 15));
     SplitFields(&mut raw).publish(10, first, 90).unwrap();
     assert_eq!((raw.n_lists, raw.generation), (11, 4));
     assert_eq!(stamp(&raw), Some(90));
@@ -906,7 +916,7 @@ fn a_publish_that_does_not_match_changes_nothing() {
     let mut raw = MetaPageRaw::decode(&payload_of(&meta(128)));
     let before = raw;
     assert!(SplitFields(&mut raw).publish(9, 5, 90).is_err());
-    assert!(SplitFields(&mut raw).publish(10, 11, 90).is_err());
+    assert!(SplitFields(&mut raw).publish(10, 13, 90).is_err());
     assert_eq!(raw, before);
     raw.next_chain_id = u32::MAX;
     assert!(SplitFields(&mut raw).reserve_chain_ids(1).is_err());

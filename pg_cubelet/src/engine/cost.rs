@@ -272,7 +272,8 @@ fn own_work(
     let probe_frac = (inputs.nprobe as f64 / n_lists).clamp(0.0, 1.0);
     let probed_tuples = inputs.rows * probe_frac;
 
-    // The directory's pages as the build lays them out.
+    // The pages of the directory's lists as the build lays them
+    // out, but for its center page, one for the one group.
     let dir_pages = pages::dir_page_count_within(
         inputs.n_lists as usize,
         inputs.dim as usize,
@@ -1022,15 +1023,15 @@ mod tests {
                 );
 
                 // The directory and probed pages the estimate
-                // reports are the layout's, too: an 8-byte page
+                // reports are the layout's, too: a 12-byte page
                 // header, then entries of `dim` f32s, a list head
-                // and a list count, two a page at 768 dimensions
+                // and a chain id, two a page at 768 dimensions
                 // and one at 1024.
                 let (_, _, pages) =
                     estimate(&inputs, &default_costs());
                 let probed = inputs.rows * f64::from(inputs.nprobe)
                     / f64::from(inputs.n_lists);
-                let per_dir_page = (8168 - 8) / (dim * 4 + 8);
+                let per_dir_page = (8168 - 12) / (dim * 4 + 8);
                 assert_eq!(
                     per_dir_page,
                     if dim == 768 {
