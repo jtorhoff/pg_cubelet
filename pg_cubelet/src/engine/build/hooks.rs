@@ -8,6 +8,8 @@ use std::cell::Cell;
 #[cfg(feature = "pg_test")]
 use pgrx::prelude::*;
 
+use crate::engine::groups::MIN_LISTS;
+
 #[cfg(feature = "pg_test")]
 thread_local! {
     /// TEST-ONLY: never hold the table's rows (a streamed build).
@@ -50,9 +52,7 @@ thread_local! {
     pub(crate) static TEST_KEEP_ROWS: Cell<Option<usize>> =
         const { Cell::new(None) };
     /// TEST-ONLY: the fewest lists whose rows are assigned by
-    /// groups, in place of [`groups::MIN_LISTS`].
-    ///
-    /// [`groups::MIN_LISTS`]: crate::engine::groups::MIN_LISTS
+    /// groups, in place of [`MIN_LISTS`].
     pub(crate) static TEST_GROUPED_LISTS: Cell<Option<usize>> =
         const { Cell::new(None) };
     /// TEST-ONLY: `(block, n)`: calibration reads `n` as that list
@@ -125,11 +125,15 @@ pub(super) fn test_batch_rows() -> Option<usize> {
     None
 }
 
-pub(super) fn test_grouped_lists() -> Option<usize> {
+/// The fewest lists whose rows, the sample's later batches' and the
+/// table's, are assigned by groups.
+pub(super) fn grouped_from() -> usize {
     #[cfg(feature = "pg_test")]
-    return TEST_GROUPED_LISTS.with(Cell::get);
-    #[cfg(not(feature = "pg_test"))]
-    None
+    if let Some(lists) = TEST_GROUPED_LISTS.with(Cell::get) {
+        return lists;
+    }
+
+    MIN_LISTS
 }
 
 pub(super) fn test_hold_limit() -> Option<u64> {

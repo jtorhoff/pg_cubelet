@@ -347,7 +347,7 @@ fn main() {
          (median of {trials} trials)\n"
     );
     println!(
-        "As k-means reads a row, once a pass. Every path matched \
+        "As k-means reads a row, once a read. Every path matched \
          the definition on all 256 codes.\n"
     );
     let mut out = vec![0f32; dim];

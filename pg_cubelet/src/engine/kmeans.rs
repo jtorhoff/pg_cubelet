@@ -46,7 +46,7 @@ const UPDATE_CHUNK_SIZE: usize = 2048;
 /// time from any worker: a sample held in another form (a
 /// `halfvec`'s FP16s, or E3M4 bytes times a row's scale, plus the
 /// sample's center where the row is held less it) converts each
-/// row into the reading worker's buffer, once a pass, not once a
+/// row into the reading worker's buffer, once a read, not once a
 /// centroid.
 pub(crate) trait Sample: Sync {
     fn len(&self) -> usize;
@@ -142,6 +142,7 @@ impl KMeans {
             rng,
             parallelism,
             0..MAX_ITERATIONS,
+            groups::MIN_LISTS,
             |batch| match batches.next() {
                 Some(next) => {
                     *batch = next;
@@ -207,8 +208,10 @@ impl KMeans {
     /// and `next` puts the next in its place, `false` after the
     /// last. `iterations` of Lloyd's run on the first batch (the
     /// build's: [`MAX_ITERATIONS`]), and each further batch is one
-    /// mini-batch step ([`Training::step`]). An iterator, so that a
-    /// caller can check for interrupts between them.
+    /// mini-batch step ([`Training::step`]), which assigns by groups
+    /// from `grouped_from` lists on (the build's:
+    /// [`groups::MIN_LISTS`]). An iterator, so that a caller can
+    /// check for interrupts between them.
     ///
     /// `parallelism` (0: serial; N: up to N scoped threads) never
     /// changes the result for a fixed input ([`UPDATE_CHUNK_SIZE`]).
@@ -224,6 +227,7 @@ impl KMeans {
         rng: SplitMix64,
         parallelism: usize,
         iterations: impl Iterator<Item = usize>,
+        grouped_from: usize,
         mut next: impl FnMut(&mut S) -> bool,
     ) -> Self {
         let mut training = Training::start(
@@ -234,6 +238,7 @@ impl KMeans {
             rng,
             parallelism,
         );
+        training.grouped_from = grouped_from;
         training.iterate(&*batch, iterations, true);
         while next(batch) {
             training.step(&*batch);
@@ -339,29 +344,26 @@ impl Training {
         stop_early: bool,
     ) {
         let sample_idx: Vec<usize> = (0..sample.len()).collect();
-        let mut assignment = vec![0usize; sample.len()];
         let mut bounds = Bounds::new(
             self.metric,
             self.dim,
             sample.len(),
             self.centroids.len(),
         );
-        // Whether an update has run, and whether it restarted an
-        // empty cluster: an assignment equal to the one it was made
-        // of, with none restarted, would update to the centroids it
-        // was made with, and every later iteration repeat it.
-        // Stopping there gives the centroids all `iterations` would.
-        let mut updated = false;
-        let mut restarted = false;
+        // Whether the last update restarted an empty cluster: an
+        // assignment equal to the one it was made of, with none
+        // restarted, would update to the centroids it was made with,
+        // and every later iteration repeat it. Stopping there gives
+        // the centroids all `iterations` would. True before the first
+        // update: there is nothing to repeat yet.
+        let mut restarted = true;
         for _ in iterations {
             let moved = bounds.assign(
-                &mut assignment,
                 sample,
                 &self.centroids,
-                self.dim,
                 self.parallelism,
             );
-            if stop_early && updated && !restarted && !moved {
+            if stop_early && !restarted && !moved {
                 break;
             }
             // Each iteration's means are of its own assignment.
@@ -369,13 +371,13 @@ impl Training {
                 sum.fill(0.0);
             }
             self.counts.fill(0);
+            let (assignment, mut moves) = bounds.lists_and_moves();
             restarted = self.update(
-                &assignment,
+                assignment,
                 &sample_idx,
                 sample,
-                |list, old, new| bounds.moved(list, old, new),
+                |list, old, new| moves.moved(list, old, new),
             );
-            updated = true;
         }
     }
 
@@ -440,7 +442,7 @@ impl Training {
             sample,
             dim,
             parallelism,
-            GROUPED_ROWS,
+            grouped_rows(parallelism),
             |rows, out| {
                 groups.assign_rows(rows, groups::SEARCHED, out)
             },
@@ -581,14 +583,21 @@ pub(crate) fn full_sample(
 }
 
 /// Bytes k-means holds besides its sample: the centroids and their
-/// sums. Each worker's keys ([`Keyed::each_keys`]), small beside
-/// them, are left out: the sample, so the index, must not depend on
-/// `parallelism`.
+/// sums, and the rows a step assigns by groups at a time
+/// ([`GROUPED_ROWS`]). Each worker's keys ([`Keyed::each_keys`]) and
+/// few rows else, small beside them, are left out: the sample, so
+/// the index, must not depend on `parallelism`.
 pub(crate) fn scratch_bytes(
     n_lists: usize,
     dim: usize,
 ) -> u64 {
-    (n_lists * 2 * dim * size_of::<f32>()) as u64
+    let grouped = if n_lists < groups::MIN_LISTS {
+        0
+    } else {
+        GROUPED_ROWS
+    };
+
+    ((n_lists * 2 + grouped) * dim * size_of::<f32>()) as u64
 }
 
 /// Bytes k-means holds per sample row: the row's `vector_bytes`,
@@ -965,9 +974,9 @@ impl RowKeys<'_> {
                 };
             }
         }
-        let mut least = [best, second].concat();
-        least.sort_unstable_by(f32::total_cmp);
-        let bound = least[1];
+        let mut mosts = [best, second].concat();
+        mosts.sort_unstable_by(f32::total_cmp);
+        let bound = mosts[1];
         for (i, (keys, norms)) in chunks().enumerate() {
             let slack = slack(norms);
             let mut reach = [false; LANES];
@@ -996,10 +1005,19 @@ impl RowKeys<'_> {
     }
 }
 
-/// Rows of a mini-batch step read at a time to assign by groups:
-/// enough that a group's share fills tiles, and at 768 dimensions
-/// 3 MB a worker.
-const GROUPED_ROWS: usize = 1_024;
+/// Rows a step's workers together read at a time to assign by
+/// groups, 12 MB at 768 dimensions: split eight ways, a group's
+/// share still fills tiles.
+const GROUPED_ROWS: usize = 4_096;
+
+/// Most of them a worker reads.
+const MOST_GROUPED_ROWS: usize = 1_024;
+
+/// Those each of `workers` reads.
+fn grouped_rows(workers: usize) -> usize {
+    (GROUPED_ROWS / workers.max(1))
+        .clamp(BLOCK_ROWS, MOST_GROUPED_ROWS)
+}
 
 /// `assign` over `vectors`' rows `sample_idx`, read `at_once` at a
 /// time.
@@ -1174,6 +1192,7 @@ fn update_in_chunks<S: Sample + ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::bounds::tests::COMPARED;
 
     fn make_clustered_data(seed: u64) -> Vec<Vec<f32>> {
         let mut rng = SplitMix64::new(seed);
@@ -1467,6 +1486,22 @@ mod tests {
         }
     }
 
+    /// However many workers, they hold the rows the memory counts:
+    /// a worker's few besides.
+    #[test]
+    fn the_rows_assigned_by_groups_at_a_time_are_counted() {
+        for workers in 0..=GROUPED_ROWS / BLOCK_ROWS {
+            let each = grouped_rows(workers);
+            assert!(each >= BLOCK_ROWS, "{workers}");
+            assert!(workers * each <= GROUPED_ROWS, "{workers}");
+        }
+        assert_eq!(grouped_rows(4), MOST_GROUPED_ROWS);
+        let lists = groups::MIN_LISTS;
+        let more =
+            scratch_bytes(lists, 7) - scratch_bytes(lists - 1, 7);
+        assert_eq!(more, ((GROUPED_ROWS + 2) * 7 * 4) as u64);
+    }
+
     /// A batch fits the memory given, between the floor of
     /// [`MIN_ROWS_PER_LIST`] a list and every live row.
     #[test]
@@ -1722,6 +1757,7 @@ mod tests {
             rng,
             parallelism,
             0..MAX_ITERATIONS,
+            groups::MIN_LISTS,
             |batch| batches.next().map(|b| *batch = b).is_some(),
         )
         .centroids
@@ -1787,6 +1823,7 @@ mod tests {
                 rng(),
                 0,
                 0..MAX_ITERATIONS,
+                groups::MIN_LISTS,
                 |batch| {
                     batch.clear();
                     left -= usize::from(left > 0);
@@ -1874,8 +1911,9 @@ mod tests {
     }
 
     /// Lloyd's iterations leave the centroids that comparing every
-    /// row with every one of them does, to the bit: on overlapping
-    /// clusters, with ones that empty and restart.
+    /// row with every one of them does, to the bit, in fewer
+    /// comparisons: on uniform rows, some of them copies, so that
+    /// clusters empty and restart.
     #[test]
     fn iterations_train_as_comparing_every_centroid_does() {
         let mut rows = random_rows(21, 1_500, 12);
@@ -1901,7 +1939,19 @@ mod tests {
                     )
                 };
                 let (mut got, mut want) = (start(), start());
-                got.iterate(sample, 0..MAX_ITERATIONS, true);
+                COMPARED.set(0);
+                got.iterate(sample, 0..MAX_ITERATIONS, false);
+                let compared = COMPARED.get();
+                let every =
+                    sample.len() * k as usize * MAX_ITERATIONS;
+                // Threads count their own.
+                if parallelism == 0 {
+                    assert!(
+                        (every / 10..every * 9 / 10)
+                            .contains(&compared),
+                        "{metric:?}: {compared} of {every}"
+                    );
+                }
                 let mut restarts = 0;
                 for _ in 0..MAX_ITERATIONS {
                     let lists: Vec<usize> = sample

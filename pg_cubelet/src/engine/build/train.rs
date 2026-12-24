@@ -17,8 +17,8 @@ use crate::engine::{
 use super::{
     BuildCtx, Counted, Plan, Trained,
     hooks::{
-        test_batch_rows, test_cancel_batches, test_keep_rows,
-        test_own_sample,
+        grouped_from, test_batch_rows, test_cancel_batches,
+        test_keep_rows, test_own_sample,
     },
     phases::{Phases, SCAN_SAMPLE_ROWS},
     report::{
@@ -165,6 +165,7 @@ fn sample_and_train(
         rng,
         ctx.parallelism,
         0..kmeans::MAX_ITERATIONS,
+        grouped_from(),
         |batch| {
             phases.sample();
             let more = next(batch);

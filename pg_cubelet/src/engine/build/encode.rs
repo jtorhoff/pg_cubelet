@@ -23,7 +23,7 @@ use super::{
     BuildCtx, Encoded, RowCount,
     calibration::Calibration,
     check_rows,
-    hooks::{test_grouped_lists, test_sort_memory},
+    hooks::{grouped_from, test_sort_memory},
     phases::Phases,
 };
 
@@ -42,8 +42,7 @@ pub(super) fn encode<'q>(
     let n_lists = km.centroids.len();
     let calibrating = matches!(calibration, Calibration::Run(_));
     let rotation = Rotation::new(ctx.seed, dim_n);
-    let least = test_grouped_lists().unwrap_or(groups::MIN_LISTS);
-    let groups = (n_lists >= least).then(|| {
+    let groups = (n_lists >= grouped_from()).then(|| {
         let groups = Groups::new(
             &km.centroids,
             groups::default_groups(n_lists),

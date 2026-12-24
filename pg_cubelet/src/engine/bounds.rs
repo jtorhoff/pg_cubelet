@@ -23,7 +23,7 @@ use std::thread;
 
 use super::{
     distance,
-    kmeans::{BLOCK_ROWS, Keyed, Sample},
+    kmeans::{BLOCK_ROWS, Keyed, Sample, nan_last},
     metric::{Metric, exact_distance},
 };
 
@@ -143,29 +143,24 @@ impl Chord {
 /// What Lloyd's iterations keep from one assignment to the next.
 pub(super) struct Bounds {
     chord: Chord,
+    dim: usize,
+    /// Each row's list.
+    lists: Vec<usize>,
     /// A row's least distance to every centroid but its own, before
     /// the drift since.
     least: Vec<f64>,
-    /// How far each centroid moved since.
+    /// How far each centroid moved since: infinite until
+    /// [`Moves::moved`] says, so that one left out is compared.
     drift: Vec<f64>,
 }
 
-impl Bounds {
-    /// Nothing known of `rows` rows and `lists` centroids: the first
-    /// assignment compares every centroid.
-    pub(super) fn new(
-        metric: Metric,
-        dim: usize,
-        rows: usize,
-        lists: usize,
-    ) -> Self {
-        Bounds {
-            chord: Chord::new(metric, dim),
-            least: vec![f64::NEG_INFINITY; rows],
-            drift: vec![f64::INFINITY; lists],
-        }
-    }
+/// Where the centroids' moves after an assignment go.
+pub(super) struct Moves<'a> {
+    chord: Chord,
+    drift: &'a mut [f64],
+}
 
+impl Moves<'_> {
     /// Centroid `list` moved from `old` to `new`, once an
     /// assignment.
     pub(super) fn moved(
@@ -174,23 +169,56 @@ impl Bounds {
         old: &[f32],
         new: &[f32],
     ) {
+        debug_assert!(self.drift[list] == f64::INFINITY);
         self.drift[list] = self.chord.drift(old, new);
     }
+}
 
-    /// Moves each of `sample`'s rows from its list in `assignment`
-    /// to that of its nearest of `centroids`, by exact distance,
-    /// ties to the lower list ([`Keyed::nearest_rows`]). Whether any
-    /// row moved. A row's list and bound depend on no other row, so
-    /// any split across threads gives the same.
+impl Bounds {
+    /// Nothing known of `rows` rows, all in the first list, and
+    /// `lists` centroids: the first assignment compares every one.
+    pub(super) fn new(
+        metric: Metric,
+        dim: usize,
+        rows: usize,
+        lists: usize,
+    ) -> Self {
+        Bounds {
+            chord: Chord::new(metric, dim),
+            dim,
+            lists: vec![0; rows],
+            least: vec![f64::NEG_INFINITY; rows],
+            drift: vec![f64::INFINITY; lists],
+        }
+    }
+
+    /// Each row's list, and where to say how the centroids move
+    /// before the next assignment.
+    pub(super) fn lists_and_moves(
+        &mut self
+    ) -> (&[usize], Moves<'_>) {
+        let moves = Moves {
+            chord: self.chord,
+            drift: &mut self.drift,
+        };
+
+        (&self.lists, moves)
+    }
+
+    /// Moves each of `sample`'s rows, the same every time, to the
+    /// list of its nearest of `centroids`, by exact distance, ties
+    /// to the lower list ([`Keyed::nearest_rows`]). Whether any row
+    /// moved. A row's list and bound depend on no other row, so any
+    /// split across threads gives the same.
     pub(super) fn assign<S: Sample + ?Sized>(
         &mut self,
-        assignment: &mut [usize],
         sample: &S,
         centroids: &[Vec<f32>],
-        dim: usize,
         parallelism: usize,
     ) -> bool {
-        assert_eq!(assignment.len(), self.least.len()); // internal
+        assert_eq!(sample.len(), self.lists.len()); // internal
+        assert_eq!(centroids.len(), self.drift.len()); // internal
+        let dim = self.dim;
         let mut order: Vec<usize> = (0..centroids.len()).collect();
         order.sort_by(|&a, &b| {
             self.drift[b].total_cmp(&self.drift[a])
@@ -205,19 +233,21 @@ impl Bounds {
             order,
             centroids,
         };
+        self.drift.fill(f64::INFINITY);
         if parallelism <= 1 {
             return moved.assign(
-                assignment,
+                &mut self.lists,
                 &mut self.least,
                 sample,
                 0,
                 dim,
             );
         }
-        let share = assignment.len().div_ceil(parallelism).max(1);
+        let share = self.lists.len().div_ceil(parallelism).max(1);
 
         thread::scope(|scope| {
-            let workers: Vec<_> = assignment
+            let workers: Vec<_> = self
+                .lists
                 .chunks_mut(share)
                 .zip(self.least.chunks_mut(share))
                 .enumerate()
@@ -234,6 +264,7 @@ impl Bounds {
                     })
                 })
                 .collect();
+
             // Every worker is joined: no short circuit.
             workers.into_iter().fold(false, |any, worker| {
                 any | worker.join().expect(
@@ -290,10 +321,10 @@ impl Moved<'_> {
         first: usize,
         dim: usize,
     ) -> bool {
-        let mut any = false;
+        let mut any_moved = false;
         let mut bufs: [Vec<f32>; BLOCK_ROWS] =
             std::array::from_fn(|_| vec![0f32; dim]);
-        let mut left: Vec<Reach> = Vec::new();
+        let mut unsettled: Vec<Reach> = Vec::new();
 
         for (w, (lists, least)) in assignment
             .chunks_mut(SORTED_ROWS)
@@ -301,7 +332,7 @@ impl Moved<'_> {
             .enumerate()
         {
             let first = first + w * SORTED_ROWS;
-            left.clear();
+            unsettled.clear();
             for (at, (&list, least)) in
                 lists.iter().zip(&mut *least).enumerate()
             {
@@ -314,25 +345,25 @@ impl Moved<'_> {
                 if reach == 0 {
                     *least -= self.drift[0];
                 } else {
-                    left.push(Reach {
+                    unsettled.push(Reach {
                         row: at,
                         reach,
                         own,
                     });
                 }
             }
-            left.sort_by_key(|r| std::cmp::Reverse(r.reach));
-            for block in left.chunks(BLOCK_ROWS) {
+            unsettled.sort_by_key(|r| std::cmp::Reverse(r.reach));
+            for block in unsettled.chunks(BLOCK_ROWS) {
                 let rows: Vec<&[f32]> = block
                     .iter()
                     .zip(&mut bufs)
                     .map(|(r, buf)| sample.row(first + r.row, buf))
                     .collect();
-                any |= self.compare(&rows, block, lists, least);
+                any_moved |= self.compare(&rows, block, lists, least);
             }
         }
 
-        any
+        any_moved
     }
 
     /// Moves the rows of `block` to their nearest centroids, each
@@ -344,14 +375,16 @@ impl Moved<'_> {
         lists: &mut [usize],
         least: &mut [f64],
     ) -> bool {
-        let mut any = false;
+        let mut any_moved = false;
         let farthest = block[0].reach;
 
         self.keyed.each_keys(rows, farthest, |at, keys| {
             let Reach { row, reach, own } = block[at];
+            #[cfg(test)]
+            tests::COMPARED.set(tests::COMPARED.get() + reach);
             let was = lists[row];
             let mut nearest = (own, was);
-            let mut next: Option<f32> = None;
+            let mut runner_up: Option<f32> = None;
             keys.two_nearest(reach, |c| {
                 let list = self.order[c];
                 if list == was {
@@ -367,20 +400,22 @@ impl Moved<'_> {
                 } else {
                     d
                 };
-                next = Some(next.map_or(farther, |n| n.min(farther)));
+                runner_up = Some(
+                    runner_up.map_or(farther, |d| d.min(farther)),
+                );
             });
-            any |= nearest.1 != was;
+            any_moved |= nearest.1 != was;
             lists[row] = nearest.1;
             // Those compared, then those that were not.
-            let compared =
-                next.map_or(f64::INFINITY, |d| self.chord.least(d));
+            let compared = runner_up
+                .map_or(f64::INFINITY, |d| self.chord.least(d));
             least[row] = match self.drift.get(reach) {
                 Some(drift) => compared.min(least[row] - drift),
                 None => compared,
             };
         });
 
-        any
+        any_moved
     }
 
     /// The exact distance of `row` to `list`'s centroid, NaN last.
@@ -389,7 +424,7 @@ impl Moved<'_> {
         row: &[f32],
         list: usize,
     ) -> f32 {
-        super::kmeans::nan_last(exact_distance(
+        nan_last(exact_distance(
             self.chord.metric,
             row,
             &self.centroids[list],
@@ -398,9 +433,15 @@ impl Moved<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::engine::{kmeans::KMeans, rng::SplitMix64};
+
+    thread_local! {
+        /// Centroids this thread compared rows with.
+        pub(crate) static COMPARED: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
+    }
 
     const METRICS: [Metric; 3] =
         [Metric::L2, Metric::Cosine, Metric::Ip];
@@ -460,6 +501,52 @@ mod tests {
             .sqrt()
     }
 
+    /// `bounds` told that `from` became `to`.
+    fn move_all(
+        bounds: &mut Bounds,
+        from: &[Vec<f32>],
+        to: &[Vec<f32>],
+    ) {
+        let (_, mut moves) = bounds.lists_and_moves();
+        for (c, (old, new)) in from.iter().zip(to).enumerate() {
+            moves.moved(c, old, new);
+        }
+    }
+
+    /// The bounds hold in `f64`: a drift is no less than the way
+    /// moved, and a distance as computed no farther off than its
+    /// margins.
+    #[test]
+    fn no_margin_is_less_than_the_rounding() {
+        let mut rng = SplitMix64::new(8);
+        for (metric, dim) in [Metric::L2, Metric::Cosine]
+            .into_iter()
+            .flat_map(|m| [2, 7, 100, 768].map(move |dim| (m, dim)))
+        {
+            let measure = Chord::new(metric, dim);
+            for i in 0..2_000 {
+                let mut pair = random_rows(&mut rng, 2, dim, 0.0);
+                if i % 2 == 0 {
+                    let near = 1e-3 * rng.next_f32();
+                    for d in 0..dim {
+                        pair[1][d] = pair[0][d] + near * pair[1][d];
+                    }
+                }
+                if metric == Metric::Cosine {
+                    pair.iter_mut()
+                        .for_each(|v| distance::normalize(v));
+                }
+                let (a, b) = (&pair[0], &pair[1]);
+                let is = chord(metric, a, b);
+                let d = exact_distance(metric, a, b);
+                let what = format!("{metric:?} {dim}: {is}");
+                assert!(measure.drift(a, b) >= is, "{what}");
+                assert!(measure.least(d) <= is, "{what}");
+                assert!(measure.most(d) >= is, "{what}");
+            }
+        }
+    }
+
     /// Centroids that stand still, creep, jump, come to lie on
     /// another or lose their direction: after each move every row is
     /// in the list exact distances pick, and no other centroid is
@@ -485,17 +572,15 @@ mod tests {
                     .for_each(|c| distance::normalize(c));
             }
             let mut bounds = Bounds::new(metric, dim, rows.len(), k);
-            let mut lists = vec![0; rows.len()];
             let (mut any, mut none) = (0, 0);
             for turn in 0..40 {
-                let before = lists.clone();
+                let before = bounds.lists.clone();
                 let moved = bounds.assign(
-                    &mut lists,
                     refs(&rows).as_slice(),
                     &centroids,
-                    dim,
                     turn % 4,
                 );
+                let lists = bounds.lists.clone();
                 let what = format!("{metric:?} {offset} {turn}");
                 assert_eq!(
                     lists,
@@ -525,8 +610,8 @@ mod tests {
                         }
                     }
                 }
+                let old = centroids.clone();
                 for c in 0..k {
-                    let old = centroids[c].clone();
                     let other = rng.next_bounded(k as u32) as usize;
                     let step = match rng.next_bounded(40) {
                         0 => 1.0,
@@ -550,71 +635,150 @@ mod tests {
                             distance::normalize(&mut centroids[c]);
                         }
                     }
-                    bounds.moved(c, &old, &centroids[c]);
                 }
+                move_all(&mut bounds, &old, &centroids);
                 // A turn in ten nothing moves.
                 if turn % 10 == 9 {
                     bounds.assign(
-                        &mut lists,
                         refs(&rows).as_slice(),
                         &centroids,
-                        dim,
                         0,
                     );
-                    for (c, centroid) in centroids.iter().enumerate()
-                    {
-                        bounds.moved(c, centroid, centroid);
-                    }
+                    move_all(&mut bounds, &centroids, &centroids);
                 }
             }
             assert!(any > 5 && none > 2, "premise: {any} {none}");
         }
     }
 
+    /// Rows past the first [`SORTED_ROWS`], of a worker and of the
+    /// sample, get their own lists.
+    #[test]
+    fn every_window_of_rows_is_assigned() {
+        let mut rng = SplitMix64::new(9);
+        let n = 2 * SORTED_ROWS + 500;
+        let rows = random_rows(&mut rng, n, 4, 0.0);
+        let mut centroids = rows[..30].to_vec();
+        for parallelism in [0, 3] {
+            let mut bounds = Bounds::new(Metric::L2, 4, n, 30);
+            for _ in 0..4 {
+                let sample = refs(&rows);
+                bounds.assign(
+                    sample.as_slice(),
+                    &centroids,
+                    parallelism,
+                );
+                let want = nearest(&rows, &centroids, Metric::L2);
+                assert!(bounds.lists == want, "{parallelism}");
+                let old = centroids.clone();
+                for c in centroids.iter_mut().step_by(5) {
+                    c[0] += 0.2 * (rng.next_f32() - 0.5);
+                }
+                move_all(&mut bounds, &old, &centroids);
+            }
+        }
+    }
+
     /// Centroids said not to have moved are not compared: the rows
     /// stay, wherever the centroids are. One said to have moved
-    /// far is, and draws its rows.
+    /// far, or of which nothing is said, draws its rows.
     #[test]
     fn a_row_is_compared_with_moved_centroids_only() {
-        let mut rng = SplitMix64::new(5);
-        let rows = random_rows(&mut rng, 500, 16, 0.0);
-        let first = random_rows(&mut rng, 20, 16, 0.0);
-        let mut bounds = Bounds::new(Metric::L2, 16, 500, 20);
-        let mut lists = vec![0; 500];
-        let rows = refs(&rows);
-        bounds.assign(&mut lists, rows.as_slice(), &first, 16, 0);
-        let before = lists.clone();
-        for (c, centroid) in first.iter().enumerate() {
-            bounds.moved(c, centroid, centroid);
+        for metric in [Metric::L2, Metric::Cosine] {
+            let mut rng = SplitMix64::new(5);
+            let mut rows = random_rows(&mut rng, 500, 16, 0.0);
+            let mut first = random_rows(&mut rng, 20, 16, 0.0);
+            if metric == Metric::Cosine {
+                rows.iter_mut()
+                    .chain(&mut first)
+                    .for_each(|v| distance::normalize(v));
+            }
+            let mut near = first.clone();
+            near[7] = rows[0].clone();
+            let sample = refs(&rows);
+            let sample = sample.as_slice();
+            let mut bounds = Bounds::new(metric, 16, 500, 20);
+            bounds.assign(sample, &first, 0);
+            let before = bounds.lists[0];
+            assert_ne!(before, 7, "premise");
+
+            move_all(&mut bounds, &first, &first);
+            COMPARED.set(0);
+            bounds.assign(sample, &first, 0);
+            assert_eq!(COMPARED.get(), 0, "{metric:?}");
+            move_all(&mut bounds, &first, &first);
+            bounds.assign(sample, &near, 0);
+            assert_eq!(bounds.lists[0], before, "{metric:?}");
+            move_all(&mut bounds, &first, &near);
+            bounds.assign(sample, &near, 0);
+            assert_eq!(bounds.lists[0], 7, "{metric:?}");
+
+            let mut bounds = Bounds::new(metric, 16, 500, 20);
+            bounds.assign(sample, &first, 0);
+            bounds.assign(sample, &near, 0);
+            assert_eq!(bounds.lists[0], 7, "{metric:?}, not told");
         }
-        let mut near = first.clone();
-        near[7] = rows[0].to_vec();
-        assert_ne!(before[0], 7, "premise");
-        bounds.assign(&mut lists, rows.as_slice(), &near, 16, 0);
-        assert_eq!(lists[0], before[0], "compared an unmoved one");
-        bounds.moved(7, &first[7], &near[7]);
-        bounds.assign(&mut lists, rows.as_slice(), &near, 16, 0);
-        assert_eq!(lists[0], 7);
+    }
+
+    /// One row, first nearest the first centroid, then the second as
+    /// it moves through `path`.
+    fn follows(
+        metric: Metric,
+        row: [f32; 2],
+        first: [f32; 2],
+        path: &[[f32; 2]],
+    ) {
+        let rows = [&row[..]];
+        let sample = rows.as_slice();
+        let mut centroids = vec![first.to_vec(), path[0].to_vec()];
+        let mut bounds = Bounds::new(metric, 2, 1, 2);
+        bounds.assign(sample, &centroids, 0);
+        assert_eq!(bounds.lists, [0], "premise");
+        for at in &path[1..] {
+            let old = centroids.clone();
+            centroids[1] = at.to_vec();
+            move_all(&mut bounds, &old, &centroids);
+            bounds.assign(sample, &centroids, 0);
+            let want = nearest(&[row.to_vec()], &centroids, metric);
+            assert_eq!(bounds.lists, want, "{at:?}");
+        }
+        assert_eq!(bounds.lists, [1], "premise");
     }
 
     /// A zero centroid is at cosine distance 1 of every row, not at
     /// a place it can drift from: given a direction, it is compared.
     #[test]
     fn a_zero_centroid_given_a_direction_is_compared() {
-        let row = [1.0f32, 0.0];
-        let rows = [&row[..]];
-        let mut centroids = vec![vec![0.995, 0.0998], vec![0.0; 2]];
-        distance::normalize(&mut centroids[0]);
-        let mut bounds = Bounds::new(Metric::Cosine, 2, 1, 2);
-        let mut lists = [0];
-        let sample = rows.as_slice();
-        bounds.assign(&mut lists, sample, &centroids, 2, 0);
-        assert_eq!(lists, [0], "premise");
-        bounds.moved(0, &centroids[0], &centroids[0]);
-        bounds.moved(1, &[0.0; 2], &row);
-        centroids[1] = row.to_vec();
-        bounds.assign(&mut lists, sample, &centroids, 2, 0);
-        assert_eq!(lists, [1]);
+        follows(
+            Metric::Cosine,
+            [1.0, 0.0],
+            [0.995, 0.099_874_92],
+            &[[0.0, 0.0], [1.0, 0.0]],
+        );
+    }
+
+    /// A centroid whose distance overflowed is no known way off: it
+    /// comes near in moves that each have a distance.
+    #[test]
+    fn a_centroid_comes_back_from_overflow() {
+        follows(
+            Metric::L2,
+            [0.0, 0.0],
+            [1.0, 0.0],
+            &[[3e19, 0.0], [1.5e19, 0.0], [0.5, 0.0]],
+        );
+    }
+
+    /// The square of a row this small loses a third of itself, and
+    /// its cosines are too large by a fifth: they bound nothing.
+    #[test]
+    fn a_row_whose_norm_underflows_is_compared_with_all() {
+        follows(
+            Metric::Cosine,
+            [4.5e-23, 0.0],
+            [0.8, 0.6],
+            &[[0.0, 1.0], [0.85, 0.526_782_7]],
+        );
     }
 
     /// Of one centroid nothing is second.
@@ -626,20 +790,17 @@ mod tests {
         for metric in METRICS {
             let mut centroids = vec![rows[0].to_vec()];
             let mut bounds = Bounds::new(metric, 8, 30, 1);
-            let mut lists = vec![0; 30];
             for _ in 0..3 {
                 assert!(!bounds.assign(
-                    &mut lists,
                     rows.as_slice(),
                     &centroids,
-                    8,
                     2
                 ));
-                let old = centroids[0].clone();
+                let old = centroids.clone();
                 centroids[0][1] += 0.5;
-                bounds.moved(0, &old, &centroids[0]);
+                move_all(&mut bounds, &old, &centroids);
             }
-            assert_eq!(lists, [0; 30]);
+            assert_eq!(bounds.lists, [0; 30]);
         }
     }
 }

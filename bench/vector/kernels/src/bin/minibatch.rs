@@ -132,6 +132,7 @@ impl Way {
             rng,
             threads,
             0..iterations,
+            groups::MIN_LISTS,
             |held| {
                 batches.next().map(|b| *held = b.to_vec()).is_some()
             },

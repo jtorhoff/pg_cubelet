@@ -126,6 +126,7 @@ fn main() {
         rng,
         threads,
         0..MAX_ITERATIONS,
+        groups::MIN_LISTS,
         |held| batches.next().map(|b| *held = b.to_vec()).is_some(),
     );
 
