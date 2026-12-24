@@ -106,7 +106,7 @@ Docker image's x86_64 build targets x86-64-v3 (see the `Dockerfile`), so on a CP
 features (AVX, AVX2, FMA, F16C, BMI2, ...) its library crashes Postgres (SIGILL) instead of falling back.
 `cubelet.doctor()`'s `cpu_paths` row names the paths a backend runs and the features the build assumes.
 
-**Keep the vectors inline (`STORAGE PLAIN`).** `CREATE INDEX` prints a NOTICE when a wide vector column is stored out of line (pgvector's default, `EXTERNAL`): every rescored row then costs a TOAST fetch, about 0.65 ms per 200 rows (measured on the pg_pinecone 0.9.0 profile box). The statement it prints, and the rewrite that moves the existing rows:
+**Keep the vectors inline (`STORAGE PLAIN`).** `CREATE INDEX` prints a NOTICE when a wide vector column is stored out of line (pgvector's default, `EXTERNAL`): every rescored row then costs a TOAST fetch, about 0.65 ms per 200 rows (measured on the pg_pinecone 0.9.0 profile box). A build reads such vectors one row at a time too ([reference](reference.md#native-engine-probe-count-pool-and-storage-plain)). The statement it prints, and the rewrite that moves the existing rows:
 
 ```sql
 ALTER TABLE items ALTER COLUMN embedding SET STORAGE PLAIN;
