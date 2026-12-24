@@ -11,6 +11,10 @@ pg_pinecone's history.
   threads). With 1M rows in 10,000 lists, what 100M rows get, the build's pass over the rows took 12 s, not 60 s;
   1.5% of the rows land in another list than their nearest, and a search reads 1.9% more rows for recall@10
   0.95. At 1,000 lists it reads at most 0.3% more.
+- **Searches pick their lists faster.** A search sorted every list of the index by distance to probe the nearest few;
+  it now sorts only those. Finding them takes 16 µs, not 36 µs, in 1,000 lists of 128-d (1M rows at the automatic
+  list count) and 0.73 ms, not 1.0 ms, in 10,000 of 768-d (100M rows; M1). The lists and their order are the same.
+  `relaxed_order`, `strict_order` and what `auto` goes on with after its first batch still sort every list.
 - **An index can be recalibrated without a rebuild.** `cubelet.recalibrate(idx)` measures the probe count the index
   needs now for its `target_recall` and makes it the default. Until now only a `REINDEX` did, so an index whose
   table took rows of new topics lost recall until then, and a new `target_recall` waited for one. On 12 indexes

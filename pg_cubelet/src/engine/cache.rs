@@ -145,6 +145,11 @@ impl Directory {
         self.heads[i]
     }
 
+    /// How many entries have a non-empty list.
+    pub(crate) fn n_live(&self) -> usize {
+        self.heads.iter().filter(|&&h| h != INVALID_BLOCK).count()
+    }
+
     /// The chain id entry `i`'s pages carry (`pages` module docs).
     pub(crate) fn chain_id(
         &self,
@@ -193,6 +198,18 @@ impl Directory {
         metric: Metric,
         query: &[f32],
     ) -> Vec<(usize, f32)> {
+        self.ranked_first(metric, query, usize::MAX)
+    }
+
+    /// The first `keep` of [`ranked`](Self::ranked). Only those are
+    /// sorted: a scan probes few of an index's lists, and sorting
+    /// them all takes longer than the distances at 128 dimensions.
+    pub(crate) fn ranked_first(
+        &self,
+        metric: Metric,
+        query: &[f32],
+        keep: usize,
+    ) -> Vec<(usize, f32)> {
         let live: Vec<usize> = (0..self.n_entries())
             .filter(|&i| self.list_head(i) != INVALID_BLOCK)
             .collect();
@@ -226,7 +243,15 @@ impl Directory {
                 }));
             }
         }
-        ranked.sort_by(|a, b| nan_last(a.1, b.1));
+        // A total order, so the cut keeps what a whole sort would.
+        let nearer = |a: &(usize, f32), b: &(usize, f32)| {
+            nan_last(a.1, b.1).then(a.0.cmp(&b.0))
+        };
+        if keep < ranked.len() {
+            ranked.select_nth_unstable_by(keep, nearer);
+            ranked.truncate(keep);
+        }
+        ranked.sort_unstable_by(nearer);
 
         ranked
     }
@@ -493,7 +518,7 @@ unsafe extern "C-unwind" fn evict(
 
 #[cfg(test)]
 mod tests {
-    use super::{Directory, INVALID_BLOCK};
+    use super::{Directory, INVALID_BLOCK, nan_last};
     use crate::engine::metric::{Metric, exact_distance};
 
     #[test]
@@ -606,6 +631,43 @@ mod tests {
                 .take(3)
                 .all(|r| r.1 == 1.0)
         );
+    }
+
+    /// Ties, NaNs of either sign and empty lists among them, cut at
+    /// every place.
+    #[test]
+    fn ranked_first_is_the_start_of_the_whole_ranking() {
+        let mut centroids = centroids(11);
+        // Ties, and NaNs that tie, on both sides of some cuts.
+        centroids.extend_from_within(..6);
+        centroids.push(vec![f32::NAN; 19]);
+        centroids.push(vec![-f32::NAN; 19]);
+        centroids.push(vec![f32::NAN; 19]);
+        let directory = directory(&centroids, &[2, 7, 12]);
+        let query: Vec<f32> =
+            (0..19).map(|j| (j as f32 * 0.7).sin()).collect();
+        // By bits: a NaN is not equal to itself.
+        let bits = |r: &[(usize, f32)]| -> Vec<(usize, u32)> {
+            r.iter().map(|&(i, d)| (i, d.to_bits())).collect()
+        };
+
+        assert_eq!(directory.n_live(), 17);
+        for metric in [Metric::L2, Metric::Cosine, Metric::Ip] {
+            // The sort `ranked` is documented as, spelled out.
+            let mut whole = directory.ranked(metric, &query);
+            whole.sort_by_key(|r| r.0);
+            whole.sort_by(|a, b| nan_last(a.1, b.1));
+            assert_eq!(whole.len(), 17);
+            for keep in (0..=18).chain([usize::MAX]) {
+                let got =
+                    directory.ranked_first(metric, &query, keep);
+                assert_eq!(
+                    bits(&got),
+                    bits(&whole[..keep.min(17)]),
+                    "{metric:?}, the first {keep}"
+                );
+            }
+        }
     }
 
     /// What `nearest` must find: the first live entry at the least

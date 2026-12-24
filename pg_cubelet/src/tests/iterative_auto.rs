@@ -1862,6 +1862,40 @@ fn am_iterative_scan_auto_starts_no_continuation_after_a_whole_first_batch()
     assert!(stats.lists_probed > off_stats.lists_probed, "{stats:?}");
 }
 
+/// The same where most lists are empty: they are none left to probe.
+#[pg_test]
+fn am_iterative_scan_auto_counts_no_empty_list_as_left_to_probe() {
+    install_am_opclasses();
+    // Rows all alike fill one list, which takes the later ones too.
+    let mut vectors = vec![vec![1.0; 8]; 200];
+    vectors.extend(uniform_random_vectors(211, 100, 8));
+    let case = SplitCase {
+        built: 200,
+        options: "n_lists = 8, small_n_threshold = 100, seed = 7",
+        ..SplitCase::new("am_auto_empty")
+    };
+    case.build(&vectors);
+    assert_eq!(index_meta(&case.index()).n_lists, 8);
+    Spi::run("SET cubelet.scan_fraction = 1.0")
+        .expect("probe every list");
+    Spi::run("SET cubelet.rescore_multiplier = 50")
+        .expect("a pool above the 300 rows");
+    Spi::run("SET cubelet.scan_prune = OFF")
+        .expect("fetch the whole pool");
+    let query = &vectors[250];
+
+    set_iterative_scan("off");
+    let off = ranked_rows(case.table, "true", query, 500, false);
+    let off_stats = scan_stats();
+    reset_iterative_scan();
+    let auto = ranked_rows(case.table, "true", query, 500, false);
+
+    assert_eq!(off_stats.lists_probed, 1, "{off_stats:?}");
+    assert_eq!(auto.len(), vectors.len());
+    assert_eq!(auto, off);
+    assert_eq!(scan_stats(), off_stats, "no second scan");
+}
+
 /// Missing test 3: cursor `FETCH` across a batch boundary, `MOVE`
 /// and `SCROLL`. The AM cannot scan backward (`amcanbackward
 /// = false`), so the planner puts a Material node on a

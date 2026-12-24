@@ -95,15 +95,14 @@ pub(super) struct Lists {
 }
 
 impl Lists {
-    /// The first `keep` of the `ranked` lists.
+    /// The lists to probe, `ranked`, of an index's `total`
+    /// non-empty ones.
     pub(super) fn new(
-        ranked: impl ExactSizeIterator<Item = Head>,
-        keep: usize,
+        ranked: impl Iterator<Item = Head>,
+        total: usize,
     ) -> Self {
-        let total = ranked.len();
-
         Lists {
-            heads: ranked.take(keep).collect(),
+            heads: ranked.collect(),
             next: 0,
             total,
         }
@@ -481,13 +480,13 @@ mod tests {
         assert_eq!(flags(Order::strict()), (false, true, false));
     }
 
-    fn ranked(n: u32) -> impl ExactSizeIterator<Item = Head> {
+    fn ranked(n: u32) -> impl Iterator<Item = Head> {
         (0..n).map(|i| (i, 10 + i))
     }
 
     #[test]
     fn lists_take_stops_at_the_end_and_all_probed_needs_the_total() {
-        let mut lists = Lists::new(ranked(5), 3);
+        let mut lists = Lists::new(ranked(3), 5);
         assert_eq!(lists.take(2), [(0, 10), (1, 11)]);
         assert!(!lists.done());
         assert_eq!(lists.take(usize::MAX), [(2, 12)]);
@@ -496,7 +495,7 @@ mod tests {
         assert_eq!((lists.probed(), lists.len()), (3, 3));
         assert!(!lists.all_probed(), "`off` kept 3 of 5 lists");
 
-        let mut lists = Lists::new(ranked(1), usize::MAX);
+        let mut lists = Lists::new(ranked(1), 1);
         assert_eq!(lists.len(), 1);
         lists.take(1);
         assert!(lists.all_probed());
