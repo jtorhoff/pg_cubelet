@@ -5,11 +5,12 @@
 pg_cubelet's first release. Entries are relative to pg_pinecone 0.13.0; the ones below this section are
 pg_pinecone's history.
 
-- **Builds of large tables are faster.** From 4,000 lists on (16M rows at the automatic list count), a build
-  compares each row with the lists of its 16 nearest groups of lists, not with every list. With 1M rows of
-  `halfvec(384)` in 10,000 lists, what 100M rows get, the build's pass over the rows took 12 s, not 60 s (M1,
-  four threads). 1.5% of the rows land in another list than their nearest, and a search reads 1.9% more rows for
-  recall@10 0.95.
+- **Builds of large tables are faster.** From 1,000 lists on (1M rows at the automatic list count), a build
+  compares each row with the lists of its 16 nearest groups of lists, not with every list. The more lists, the
+  more that saves: 1M rows of `halfvec(384)` took 12 s, not 15 s, and 4M of `vector(128)` 22 s, not 35 s (M1, four
+  threads). With 1M rows in 10,000 lists, what 100M rows get, the build's pass over the rows took 12 s, not 60 s;
+  1.5% of the rows land in another list than their nearest, and a search reads 1.9% more rows for recall@10
+  0.95. At 1,000 lists it reads at most 0.3% more.
 - **An index can be recalibrated without a rebuild.** `cubelet.recalibrate(idx)` measures the probe count the index
   needs now for its `target_recall` and makes it the default. Until now only a `REINDEX` did, so an index whose
   table took rows of new topics lost recall until then, and a new `target_recall` waited for one. On 12 indexes
@@ -26,11 +27,11 @@ pg_pinecone's history.
   could still be among a query's nearest: the same neighbours, so the same probe count and pool. With 200 sample
   queries and 4 threads, a 768-d row takes 1.6 µs, not 5.5 µs (M1); at 1M rows that is about 4 s less.
 - **K-means is faster over many lists.** Its iterations skip the comparisons that cannot change a row's list, for
-  the same lists to the bit, and from 4,000 lists on its further batches go by groups of lists, as the build's pass
+  the same lists to the bit, and from 1,000 lists on its further batches go by groups of lists, as the build's pass
   over the rows does. On 768-d rows in 10,000 lists, 100,000 rows a batch (M1, four threads), the ten iterations
   took 48 s, not 108 s, and each further batch 1.8 s, not 11.7 s: for the 25 batches 100M rows get, about 1.5
-  minutes, not 6.5. In 1,000 lists the gain is 5% to 25%. The lists a search reads for recall@10 0.95 hold as many
-  rows as before, within what k-means' seeds differ by.
+  minutes, not 6.5. In 1,000 lists the ten iterations gain 5% to 25%. The lists a search reads for recall@10
+  0.95 hold as many rows as before, within what k-means' seeds differ by.
 - **Loading rows into an index no longer slows down as a list grows.** Each inserted row walked its list from the
   first page to the last, so a load into one long list, as into an index made on an empty table, took time with
   the square of its rows. A session now goes on from the page its last insert into the list ended on. Six loads

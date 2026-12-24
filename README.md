@@ -86,7 +86,8 @@ the settings.
 
 ### What is stored
 
-- **Metapage**: the index's parameters, its random seed and the search defaults its build measured.
+- **Metapage**: the index's parameters, its random seed and the search defaults measured by its build or its
+  last recalibration.
 - **Filter statistics**: one page, only if the index has a filter column.
 - **Centroid directory**: each list's centroid and first page.
 - **List pages**: a record for each row, with its code, a few correction terms, its location in the table
@@ -96,17 +97,21 @@ the settings.
 ### Construction
 
 1. **Cluster.** By default the build makes about `sqrt(rows)` lists (`n_lists`). It runs k-means on a sample
-   of the rows, finishing with mini-batch steps if the sample is large [2]. Cosine indexes use spherical
-   k-means [3]. Inner-product indexes cluster by L2, a simpler variant of [4], as the centroid with the
+   of the rows, finishing with mini-batch steps if the sample is large [2]. The full iterations skip
+   comparisons that, by the triangle inequality, cannot change a row's list [3]. Cosine indexes use spherical
+   k-means [4]. Inner-product indexes cluster by L2, a simpler variant of [5], as the centroid with the
    largest norm would otherwise attract most rows.
-2. **Encode.** Each row joins the list of its nearest centroid (from 4,000 lists on, of the nearest in its 16
-   closest groups of lists, which is not always the nearest of all). Its offset from that centroid is padded
-   with zeros to a multiple of 64 dimensions (at least 256), randomly rotated and reduced to one sign bit
-   per dimension: its RaBitQ code [5]. The rotation combines random signs, Walsh-Hadamard transforms [6]
-   and permutations, after [7, 8, 9]; it is regenerated from the seed, not stored.
-3. **Write.** Codes are interleaved in blocks of 16, 32 or 64 rows, so that SIMD instructions score a
-   block at a time [10].
-4. **Calibrate.** The build runs up to 200 sample queries against the new lists and keeps the cheapest
+2. **Assign.** Each row joins the list of its nearest centroid. From 1,000 lists on, the centroids are
+   themselves clustered into about `2 * sqrt(lists)` groups, and a row is compared only with the centroids in
+   its 16 closest groups [6, 7]. That is much faster over many lists, but the centroid it finds is not always
+   the nearest of all. The mini-batch steps of k-means assign their rows the same way.
+3. **Encode.** The row's offset from its centroid is padded with zeros to a multiple of 64 dimensions (at
+   least 256), randomly rotated and reduced to one sign bit per dimension: its RaBitQ code [8]. The rotation
+   combines random signs, Walsh-Hadamard transforms [9] and permutations, after [10, 11, 12]; it is
+   regenerated from the seed, not stored.
+4. **Write.** Codes are interleaved in blocks of 16, 32 or 64 rows, so that SIMD instructions score a
+   block at a time [13].
+5. **Calibrate.** The build runs up to 200 sample queries against the new lists and keeps the cheapest
    number of lists to probe and rows to rescore that reaches the target recall@10 (0.95 by default).
 
 An index built on fewer than 1,000 rows (`small_n_threshold`) is not clustered or calibrated: it is one
@@ -117,10 +122,10 @@ list, and searches become approximate, with uncalibrated defaults until a rebuil
 
 1. Rank the centroids and pick the lists nearest the query.
 2. Quantize the query to 4 bits per dimension and score every code in those lists with table lookups
-   [5, 10]. The estimated distance is unbiased and comes with an error bound.
+   [8, 13]. The estimated distance is unbiased and comes with an error bound.
 3. Fetch the best candidates from the table and compute their exact distances. By default the first batch
    can stop early, after at least 100 rows, once the error bound shows that the remaining candidates are
-   very unlikely to reach the top results [5].
+   very unlikely to reach the top results [8].
 
 Each batch of results is sorted by exact distance: a search can miss a row, but never ranks one by its
 estimate. If the query needs more rows, the scan goes on with further batches, and by default the order
@@ -137,31 +142,39 @@ a match is not scored.
 
 - **Insert**: the row is encoded and appended to the list of its nearest centroid. Centroids do not move.
 - **`VACUUM`**: dead rows are removed, and a list that has grown well past its expected length is split in
-  two, by 2-means with k-means++ seeding [11]. This is the split step of SPFresh [12], without its
-  reassignment of rows in neighboring lists.
-- **Rebuild**: the optional background worker rebuilds a scheduled index once the extra work of its searches
-  adds up to the cost of a rebuild (by default), a rent-or-buy rule [13]. It estimates that extra work by
-  comparing the index with a small, freshly clustered sample of the table. It also rebuilds a flat index
-  that the table has outgrown.
+  two, by 2-means with k-means++ seeding [14]. This is the split step of SPFresh [15], without its
+  reassignment of rows in neighboring lists. The default number of lists to probe grows with the square root
+  of the number of lists.
+- **Recalibration**: rows unlike those the index was built on lower its recall. `cubelet.recalibrate()` measures
+  again how many lists a search has to probe for the target recall, without a rebuild: the lists and the number
+  of rows to rescore stay as they are. The optional background worker does the same for a scheduled index once
+  a fifth of its rows are new.
+- **Rebuild**: the worker also rebuilds a scheduled index once the extra work of its searches adds up to the
+  cost of a rebuild (by default), a rent-or-buy rule [16]. It estimates that extra work by comparing the index
+  with a small, freshly clustered sample of the table. It also rebuilds a flat index that the table has
+  outgrown.
 
 ### Papers
 
 1. Jégou, Douze, Schmid. *Product Quantization for Nearest Neighbor Search.* TPAMI 2011.
 2. Sculley. *Web-Scale K-Means Clustering.* WWW 2010.
-3. Dhillon, Modha. *Concept Decompositions for Large Sparse Text Data Using Clustering.* Machine Learning 2001.
-4. Auvolat et al. *Clustering is Efficient for Approximate Maximum Inner Product Search.* arXiv:1507.05910, 2015.
-5. Gao, Long. *RaBitQ: Quantizing High-Dimensional Vectors with a Theoretical Error Bound for Approximate
+3. Hamerly. *Making k-means Even Faster.* SDM 2010.
+4. Dhillon, Modha. *Concept Decompositions for Large Sparse Text Data Using Clustering.* Machine Learning 2001.
+5. Auvolat et al. *Clustering is Efficient for Approximate Maximum Inner Product Search.* arXiv:1507.05910, 2015.
+6. Nistér, Stewénius. *Scalable Recognition with a Vocabulary Tree.* CVPR 2006.
+7. Muja, Lowe. *Scalable Nearest Neighbor Algorithms for High Dimensional Data.* TPAMI 2014.
+8. Gao, Long. *RaBitQ: Quantizing High-Dimensional Vectors with a Theoretical Error Bound for Approximate
    Nearest Neighbor Search.* SIGMOD 2024.
-6. Fino, Algazi. *Unified Matrix Treatment of the Fast Walsh-Hadamard Transform.* IEEE Transactions on
+9. Fino, Algazi. *Unified Matrix Treatment of the Fast Walsh-Hadamard Transform.* IEEE Transactions on
    Computers 1976.
-7. Ailon, Chazelle. *Approximate Nearest Neighbors and the Fast Johnson-Lindenstrauss Transform.* STOC 2006.
-8. Yu et al. *Orthogonal Random Features.* NeurIPS 2016.
-9. Le, Sarlós, Smola. *Fastfood: Computing Hilbert Space Expansions in Loglinear Time.* ICML 2013.
-10. André, Kermarrec, Le Scouarnec. *Cache Locality Is Not Enough: High-Performance Nearest Neighbor Search
+10. Ailon, Chazelle. *Approximate Nearest Neighbors and the Fast Johnson-Lindenstrauss Transform.* STOC 2006.
+11. Yu et al. *Orthogonal Random Features.* NeurIPS 2016.
+12. Le, Sarlós, Smola. *Fastfood: Computing Hilbert Space Expansions in Loglinear Time.* ICML 2013.
+13. André, Kermarrec, Le Scouarnec. *Cache Locality Is Not Enough: High-Performance Nearest Neighbor Search
     with Product Quantization Fast Scan.* VLDB 2015.
-11. Arthur, Vassilvitskii. *k-means++: The Advantages of Careful Seeding.* SODA 2007.
-12. Xu et al. *SPFresh: Incremental In-Place Update for Billion-Scale Vector Search.* SOSP 2023.
-13. Karlin, Manasse, Rudolph, Sleator. *Competitive Snoopy Caching.* Algorithmica 1988.
+14. Arthur, Vassilvitskii. *k-means++: The Advantages of Careful Seeding.* SODA 2007.
+15. Xu et al. *SPFresh: Incremental In-Place Update for Billion-Scale Vector Search.* SOSP 2023.
+16. Karlin, Manasse, Rudolph, Sleator. *Competitive Snoopy Caching.* Algorithmica 1988.
 
 ## Documentation
 
