@@ -10,11 +10,10 @@
 //! the current k-th exact distance). Clean-room from the papers.
 //!
 //! **Scan**: [`scan_page`] runs the kernel over each block of a page,
-//! scores the live lanes (`rabitq::score_block`) and admits those
-//! whose key beats the admission bound `theta` of the
-//! candidate buffer; a block with no admitted lane costs no candidate
-//! work, and a block no record of which passes the pushed filter is
-//! not scored at all.
+//! scores the live lanes ([`score_block`]) and admits those whose key
+//! beats the admission bound `theta` of the candidate buffer; a block
+//! with no admitted lane costs no candidate work, and a block no
+//! record of which passes the pushed filter is not scored at all.
 //!
 //! **Rescore**: [`rescore_progressive`] walks the candidates best
 //! estimate first, in batches, keeps the k-th best exact distance
@@ -191,6 +190,44 @@ fn any_admitted(
         != 0
 }
 
+/// Fills `scores` for the live records of `page`'s block `b`, from
+/// what it returns, held in `acc` and `scalars`: the one scoring of
+/// the scan and of the build's calibration.
+#[inline]
+fn score_block<'s>(
+    page: &ListPage<'_>,
+    b: usize,
+    scoring: &Scoring<'_>,
+    acc: &'s mut [u32; 64],
+    scalars: &'s mut BlockScalars,
+    scores: &mut BlockScores,
+) -> BlockInput<'s> {
+    let live = page.block_live(b);
+    scoring.kernel.acc_block(
+        &scoring.prep.lut,
+        page.block_rows(b),
+        page.lanes(),
+        acc,
+    );
+    page.block_scalars(b, scalars);
+    let input = BlockInput {
+        acc: &acc[..live],
+        pb: &scalars.pb[..live],
+        dot: &scalars.dot[..live],
+        rnorm: &scalars.rnorm[..live],
+        rc: &scalars.rc[..live],
+    };
+    rabitq::score_block_keys(
+        scoring.metric,
+        scoring.prep,
+        scoring.dp,
+        &input,
+        scores,
+    );
+
+    input
+}
+
 /// Every record's key on `page`, in record order, into `out`: the
 /// estimates [`scan_page`] scores (no filter, nothing dropped), for
 /// the build's calibration.
@@ -205,29 +242,15 @@ pub(crate) fn page_keys(
     let mut scores = BlockScores::new();
 
     for b in 0..page.n_blocks() {
-        let live = page.block_live(b);
-        scoring.kernel.acc_block(
-            &scoring.prep.lut,
-            page.block_rows(b),
-            page.lanes(),
+        let input = score_block(
+            page,
+            b,
+            scoring,
             &mut acc,
-        );
-        page.block_scalars(b, &mut scalars);
-        let input = BlockInput {
-            acc: &acc[..live],
-            pb: &scalars.pb[..live],
-            dot: &scalars.dot[..live],
-            rnorm: &scalars.rnorm[..live],
-            rc: &scalars.rc[..live],
-        };
-        rabitq::score_block_keys(
-            scoring.metric,
-            scoring.prep,
-            scoring.dp,
-            &input,
+            &mut scalars,
             &mut scores,
         );
-        out.extend_from_slice(&scores.est[..live]);
+        out.extend_from_slice(&scores.est[..input.acc.len()]);
     }
 }
 
@@ -266,25 +289,12 @@ pub(crate) fn scan_page(
             continue;
         }
         counters.scanned += u64::from(mask.count_ones());
-        scoring.kernel.acc_block(
-            &scoring.prep.lut,
-            page.block_rows(b),
-            lanes,
+        let input = score_block(
+            page,
+            b,
+            scoring,
             &mut acc,
-        );
-        page.block_scalars(b, &mut scalars);
-        let input = BlockInput {
-            acc: &acc[..live],
-            pb: &scalars.pb[..live],
-            dot: &scalars.dot[..live],
-            rnorm: &scalars.rnorm[..live],
-            rc: &scalars.rc[..live],
-        };
-        rabitq::score_block_keys(
-            scoring.metric,
-            scoring.prep,
-            scoring.dp,
-            &input,
+            &mut scalars,
             &mut scores,
         );
         let est = &scores.est[..live];
