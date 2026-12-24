@@ -129,17 +129,18 @@ pub(crate) fn key_to_distance(
     }
 }
 
-/// `v / |v|` into `out` — the form a cosine index encodes and scores
-/// ([`distance::normalize`]: a unit vector is copied as it is, and
-/// so is a zero vector and one whose norm overflows: the exact
-/// rescore decides those rows).
-pub(crate) fn normalise_into(
-    v: &[f32],
-    out: &mut Vec<f32>,
-) {
-    out.clear();
-    out.extend_from_slice(v);
-    distance::normalize(out);
+/// `v` as the index partitions, encodes and scores it: for cosine
+/// scaled to unit length, where it has a direction
+/// ([`distance::normalize`]; the exact rescore decides the rest).
+pub(crate) fn in_index_space(
+    metric: Metric,
+    mut v: Vec<f32>,
+) -> Vec<f32> {
+    if metric == Metric::Cosine {
+        distance::normalize(&mut v);
+    }
+
+    v
 }
 
 /// The position of the first NaN or infinite component of `v`: the
@@ -192,30 +193,15 @@ mod tests {
     }
 
     #[test]
-    fn normalise_gives_unit_vectors_and_leaves_zero_and_overflowing_ones_alone()
-     {
-        let mut out = Vec::new();
-        normalise_into(&[3.0, 4.0], &mut out);
-        assert!(
-            (out[0] - 0.6).abs() < 1e-6
-                && (out[1] - 0.8).abs() < 1e-6
-        );
-        assert!((l2_norm(&out) - 1.0).abs() < 1e-6);
-        normalise_into(&[0.0, 0.0, 0.0], &mut out);
-        assert_eq!(out, [0.0, 0.0, 0.0]);
-        normalise_into(&[3e30, 4e30], &mut out);
-        assert_eq!(
-            out,
-            [3e30, 4e30],
-            "an overflowing norm is not divided by"
-        );
-        let v = lcg_vector(8, 768);
-        normalise_into(&v, &mut out);
-        assert!((l2_norm(&out) - 1.0).abs() < 1e-5);
-        // A unit vector keeps its bits.
-        let unit = out.clone();
-        normalise_into(&unit, &mut out);
-        assert_eq!(out, unit);
+    fn only_cosine_vectors_are_scaled() {
+        let row = || vec![30.0, 0.0, -40.0];
+        let unit = in_index_space(Metric::Cosine, row());
+        for (got, want) in unit.iter().zip([0.6f32, 0.0, -0.8]) {
+            assert!((got - want).abs() < 1e-6, "{unit:?}");
+        }
+        for metric in [Metric::L2, Metric::Ip] {
+            assert_eq!(in_index_space(metric, row()), row());
+        }
     }
 
     #[test]

@@ -7,7 +7,7 @@
 use super::{
     blockscan::Scoring,
     kernel::Kernel,
-    metric::{Metric, normalise_into},
+    metric::{Metric, in_index_space},
     rabitq::{self, QueryPrep},
     rotation::Rotation,
 };
@@ -42,13 +42,7 @@ impl Scorer {
         rotation: &Rotation,
         query: &[f32],
     ) -> Scorer {
-        let q = if metric == Metric::Cosine {
-            let mut unit = Vec::new();
-            normalise_into(query, &mut unit);
-            unit
-        } else {
-            query.to_vec()
-        };
+        let q = in_index_space(metric, query.to_vec());
         let ptq = rotation.apply(&q);
 
         Scorer {
