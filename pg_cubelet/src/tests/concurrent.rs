@@ -5695,3 +5695,121 @@ fn doctor_warns_of_an_index_locked_against_it() {
         &format_sql("DROP DATABASE %I WITH (FORCE)", &[&db]),
     );
 }
+
+/// A load not committed yet counts as new rows, and a calibration
+/// cannot see them: the worker looks once more when the transactions
+/// of that moment have ended, and not again.
+#[pg_test]
+fn a_calibration_during_a_load_is_repeated_after_it() {
+    let db = "cubelet_worker_load";
+    let conninfo = concurrent_db(db);
+    concurrent_table(&conninfo, "load", 3_000);
+    dblink_exec(
+        &conninfo,
+        r#"
+            CREATE INDEX load_idx ON load
+                USING cubelet (embedding vector_l2_ops) WITH
+                (small_n_threshold = 100);
+
+            DO $d$ BEGIN
+                PERFORM cubelet.schedule_maintenance('load_idx');
+            END $d$
+        "#,
+    );
+    let settle = || {
+        dblink_i64(
+            &conninfo,
+            r#"
+                SELECT cubelet._settle_debt('load_idx'::REGCLASS,
+                    FALSE)::INT::BIGINT
+            "#,
+        );
+    };
+    let looks_again = || {
+        dblink_i64(
+            &conninfo,
+            r#"
+                SELECT COUNT(calibrate_after)
+                FROM cubelet.index_maintenance
+            "#,
+        )
+    };
+    // The records it counted in the lists.
+    let counted = || {
+        dblink_i64(
+            &conninfo,
+            r#"
+                SELECT COALESCE(calibrated_records, 0)
+                FROM cubelet.index_maintenance
+            "#,
+        )
+    };
+    settle();
+    assert_eq!((counted(), looks_again()), (0, 0), "no row is new");
+
+    hold(
+        &conninfo,
+        &[
+            "BEGIN",
+            r#"
+                INSERT INTO load
+                SELECT
+                    id + 3000,
+                    embedding
+                FROM load
+                WHERE
+                    id <= 1500
+            "#,
+        ],
+    );
+    settle();
+    assert_eq!((counted(), looks_again()), (4_500, 1), "a third is");
+    // More rows, too few to look for themselves.
+    dblink_exec(
+        &conninfo,
+        "INSERT INTO load SELECT id + 9000, embedding FROM load \
+         WHERE id <= 10",
+    );
+    settle();
+    assert_eq!((counted(), looks_again()), (4_500, 1), "it runs on");
+    release();
+
+    // Other tests' transactions run on, in other databases.
+    let ended = || {
+        dblink_exec(
+            &conninfo,
+            r#"
+                UPDATE cubelet.index_maintenance
+                SET
+                    calibrate_after = 0
+            "#,
+        );
+    };
+    ended();
+    settle();
+    assert_eq!((counted(), looks_again()), (4_510, 0), "looked");
+
+    // Many dead rows are not a load: one more look, no third.
+    dblink_exec(&conninfo, "DELETE FROM load WHERE id % 3 = 0");
+    dblink_exec(
+        &conninfo,
+        "INSERT INTO load SELECT id + 20000, embedding FROM load \
+         WHERE id <= 2250",
+    );
+    settle();
+    let then = counted();
+    assert_eq!(looks_again(), 1);
+    dblink_exec(
+        &conninfo,
+        "INSERT INTO load SELECT id + 30000, embedding FROM load \
+         WHERE id <= 10",
+    );
+    ended();
+    settle();
+    assert_eq!(looks_again(), 0);
+    assert_eq!(counted(), then, "it saw too few to count from");
+    dblink_exec(
+        &dblink_conninfo(),
+        &format_sql("DROP DATABASE %I WITH (FORCE)", &[&db]),
+    );
+}

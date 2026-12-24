@@ -13,14 +13,14 @@ pg_pinecone's history.
 - **An index can be recalibrated without a rebuild.** `cubelet.recalibrate(idx)` measures the probe count the index
   needs now for its `target_recall` and makes it the default. Until now only a `REINDEX` did, so an index whose
   table took rows of new topics lost recall until then, and a new `target_recall` waited for one. On 12 indexes
-  of SIFT and wiki_dpr rows, recall@10 rose from 0.94 to 0.96 after as many rows of new topics, and from 0.91 to
+  of SIFT and wiki_dpr rows, recall@10 rose from 0.94 to 0.96 after as many rows of new topics, and from 0.92 to
   0.96 where those had replaced every row; a `REINDEX` gave 0.96 and 0.97. At 1M SIFT rows it takes 1.3 to 2.2 s,
   the build 12 s (M1). The lists stay, so searches read more of them than after a `REINDEX`.
-  - The maintenance worker does it for a scheduled index once a tenth of its rows are new, searched or not. A
+  - The maintenance worker does it for a scheduled index once a fifth of its rows are new, searched or not. A
     `debt_threshold` of `'infinity'` leaves the index alone. It never runs a view or other code of the table's
     owner: with `calibration_queries` it cannot read, the index keeps its probe count.
 - **`cubelet.index_overread` is faster.** The deep search behind it sorted every list's candidates; it now keeps
-  only those that beat the best so far.
+  only those that can still be among the best.
 - **Calibration's pass over the table is about 3 times faster.** It took the exact distance of every row to every
   sample query. It now takes a dot product, twelve pairs at a time, and the exact distance only of the rows that
   could still be among a query's nearest: the same neighbours, so the same probe count and pool. With 200 sample

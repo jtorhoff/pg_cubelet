@@ -1814,18 +1814,26 @@ fn the_overread_tests_neighbours_are_the_nearest() {
         .map(|(id, tid)| (tid, id.parse().unwrap()))
         .collect();
     for query in rows.iter().step_by(97) {
-        // This test's own snapshot is older than the rows.
-        let found = crate::pg::with_latest_snapshot(|| {
-            crate::engine::scan::nearest(
-                open.index(),
-                heap.heap(),
-                &meta,
-                &directory,
-                query,
-                meta.n_lists as usize,
-                2_000,
-            )
-        });
+        let nearest = |pool: usize| {
+            // This test's own snapshot is older than the rows.
+            crate::pg::with_latest_snapshot(|| {
+                crate::engine::scan::nearest(
+                    open.index(),
+                    heap.heap(),
+                    &meta,
+                    &directory,
+                    query,
+                    meta.n_lists as usize,
+                    pool,
+                )
+            })
+        };
+        let found = nearest(2_000);
+        // A pool the lists overflow, each list held to the best of
+        // those before it, keeps the best ten of the same.
+        let few = nearest(400);
+        assert!(few.len() <= 400);
+        assert_eq!(few[..10], found[..10]);
         let got: Vec<i64> = found
             .iter()
             .take(10)

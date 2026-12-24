@@ -234,7 +234,7 @@ impl Untestable {
 }
 
 /// A record: its row, named as the list pages do.
-type Tid = (u32, u16);
+pub(super) type Tid = (u32, u16);
 
 /// A query and the row it copies, left out of its own search.
 pub(super) struct Query {
@@ -244,7 +244,7 @@ pub(super) struct Query {
 
 /// At least the records there are: every insert counts, deleted since
 /// or not.
-fn most_records(
+pub(super) fn most_records(
     index: Index,
     meta: &MetaPage,
 ) -> usize {

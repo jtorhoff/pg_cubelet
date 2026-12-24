@@ -116,24 +116,40 @@ fn report(
         ),
         Purpose::Recalibrate(index) => (
             "calibrating on table rows instead".to_string(),
-            format_sql(
-                "ALTER INDEX %s RESET (calibration_queries) stops \
-                 this; fix or restore the table and run it again to \
-                 calibrate on it.",
-                &[&index_name(index)],
+            format!(
+                "{} {}",
+                error
+                    .hint
+                    .as_deref()
+                    .unwrap_or("Fix or restore the table."),
+                format_sql(
+                    "Then run it again, or stop this: ALTER INDEX \
+                     %s RESET (calibration_queries);",
+                    &[&index_name(index)],
+                )
             ),
         ),
-        Purpose::WorkerCalibration(index) => (
-            "the index keeps its probe count".to_string(),
-            format_sql(
-                "fix or restore the table: the worker reads it again \
-                 once a tenth of the rows are new. SELECT * FROM \
-                 cubelet.recalibrate(%L) does so now, and ALTER INDEX \
-                 %s RESET (calibration_queries) has it calibrate on \
-                 table rows.",
-                &[&index_name(index), &index_name(index)],
-            ),
-        ),
+        Purpose::WorkerCalibration(index) => {
+            let index = index_name(index);
+            (
+                format!("{index} keeps its probe count"),
+                format!(
+                    "{} {}",
+                    error
+                        .hint
+                        .as_deref()
+                        .unwrap_or("Fix or restore the table."),
+                    format_sql(
+                        "The worker reads it again as rows come in; \
+                         at once: SELECT * FROM \
+                         cubelet.recalibrate(%L); on table rows \
+                         instead: ALTER INDEX %s RESET \
+                         (calibration_queries);",
+                        &[&index, &index],
+                    )
+                ),
+            )
+        }
         Purpose::Test(index) | Purpose::WorkerTest(index) => {
             let index = index_name(index);
             let fix = error.hint.as_deref().unwrap_or(

@@ -24,11 +24,14 @@
 //! One that reads every list for a selective filter (mode L), which
 //! no rebuild speeds up, is too: Postgres keeps one count.
 //!
-//! A round also measures the probe count anew once a tenth of the
+//! A round also measures the probe count anew once a fifth of the
 //! rows are new since that was last done ([`recalibrate`]), whether
 //! anything searched or not: recall falls with rows of new topics,
-//! by 0.3 to 0.8 points on average for each tenth of them (wiki_dpr,
-//! SIFT), and no debt shows it.
+//! by about 0.3 points for each tenth of them and up to 0.7
+//! (wiki_dpr, SIFT), and no debt shows it. A build keeps 1 to 2
+//! points above its target. Rows not committed yet are counted
+//! but cannot be measured, so it looks once more when the
+//! transactions of that moment have ended.
 //!
 //! Work is counted in scanned codes, as calibration counts it, and
 //! kept in rebuilds of the table as it was when it was done: the
@@ -45,7 +48,7 @@ use std::{
 
 use pgrx::{prelude::*, spi::Spi};
 
-use super::recalibrate;
+use super::recalibrate::{Recalibrated, measure_anew};
 use crate::{
     engine::{
         buffer::{Index, OpenIndex},
@@ -54,6 +57,7 @@ use crate::{
         heap::OpenTable,
         metapage::{self, MetaPage, QueriesSource},
         options,
+        recalibrate::{self, Unmeasurable},
         shadow::{self, Reading, Untestable, rebuild_codes},
     },
     pg,
@@ -61,9 +65,12 @@ use crate::{
 
 /// Search work, in rebuilds, between two tests.
 const TEST_AFTER: f64 = 2.0;
-/// The share of the rows new since the last test, or calibration,
-/// that makes another worthwhile.
+/// The share of the rows new since the last test that makes another
+/// worthwhile.
 const CHANGED: f64 = 0.1;
+/// The share of the rows new since the probe count was measured that
+/// has it measured anew.
+const OUTDATED: f64 = 0.2;
 /// At most this share of new rows leaves a first reading a fresh
 /// index's.
 const FRESH_SHARE: f64 = 0.05;
@@ -73,11 +80,10 @@ const NOISE: f64 = 0.05;
 const NOISE_OF_ROWS: f64 = 0.10;
 
 /// What the tests and calibrations of a round may take together:
-/// once they have, the
-/// rest wait for the next round, first in turn there. A round
-/// rebuilds what is due only after its checks, so the many indexes
-/// of one owner, each with a costly table of queries, would hold up
-/// every other's.
+/// once they have, the rest wait for the next round, first in turn
+/// there. A round rebuilds what is due only after its checks, so the
+/// many indexes of one owner, each with a costly table of queries,
+/// would hold up every other's.
 const TESTS_PER_ROUND: Duration = Duration::from_secs(60);
 
 /// Whose turn it is to be tested.
@@ -199,9 +205,13 @@ struct Ledger {
     /// Rows inserted since the build, and records in the lists, at
     /// the last test; `None` before one.
     tested: Option<(i64, i64)>,
-    /// Rows inserted since the build when the probe count was last
-    /// measured: 0, the build's, until a round does.
-    calibrated: i64,
+    /// The same when a round last measured the probe count; `None`
+    /// while it is the build's.
+    calibrated: Option<(i64, i64)>,
+    /// The full transaction id every running transaction must have
+    /// reached for the probe count to be measured once more: what it
+    /// needed was in the way of one ([`calibrate_into`]).
+    again_after: Option<i64>,
 }
 
 impl Ledger {
@@ -277,14 +287,24 @@ impl Ledger {
         self.untested >= TEST_AFTER && new >= CHANGED * load.rows
     }
 
+    /// The latest count of the records: rows inserted since the
+    /// build by then, and the records. Of two at one count of
+    /// inserts the lesser is the later: VACUUM only sweeps.
+    fn counted(&self) -> Option<(i64, i64)> {
+        [self.tested, self.calibrated]
+            .into_iter()
+            .flatten()
+            .max_by_key(|&(inserted, records)| (inserted, -records))
+    }
+
     /// Whether this round measures the probe count anew.
     fn wants_calibration(
         &self,
         load: &Load,
     ) -> bool {
-        let new = (load.inserted - self.calibrated) as f64;
+        let then = self.calibrated.map_or(0, |(then, _)| then);
 
-        new >= CHANGED * load.rows
+        (load.inserted - then) as f64 >= OUTDATED * load.rows
     }
 
     /// Queries that read the zero cannot be read now: puts the test
@@ -365,7 +385,9 @@ fn stored(index_relid: pg_sys::Oid) -> Option<Stored> {
                         timeline,
                         tested_inserted,
                         tested_records,
-                        calibrated_inserted
+                        calibrated_inserted,
+                        calibrated_records,
+                        calibrate_after
                     FROM cubelet.index_maintenance
                     WHERE
                         index_relid::OID = $1
@@ -377,6 +399,8 @@ fn stored(index_relid: pg_sys::Oid) -> Option<Stored> {
             .next()?;
         let inserted = crate::spi::opt(&row, "tested_inserted");
         let records = crate::spi::opt(&row, "tested_records");
+        let calibrated = crate::spi::opt(&row, "calibrated_inserted")
+            .zip(crate::spi::opt(&row, "calibrated_records"));
 
         Some(Stored {
             threshold: crate::spi::col(&row, "debt_threshold"),
@@ -391,10 +415,8 @@ fn stored(index_relid: pg_sys::Oid) -> Option<Stored> {
                 put_off: crate::spi::col(&row, "put_off"),
                 timeline: crate::spi::col(&row, "timeline"),
                 tested: inserted.zip(records),
-                calibrated: crate::spi::col(
-                    &row,
-                    "calibrated_inserted",
-                ),
+                calibrated,
+                again_after: crate::spi::opt(&row, "calibrate_after"),
             },
         })
     })
@@ -420,7 +442,9 @@ fn store(
                 tested_records = $10,
                 put_off = $11,
                 timeline = $12,
-                calibrated_inserted = $13
+                calibrated_inserted = $13,
+                calibrated_records = $14,
+                calibrate_after = $15
             WHERE
                 index_relid::OID = $1
         "#,
@@ -437,7 +461,9 @@ fn store(
             ledger.tested.map(|(_, records)| records).into(),
             ledger.put_off.into(),
             ledger.timeline.into(),
-            ledger.calibrated.into(),
+            ledger.calibrated.map(|(inserted, _)| inserted).into(),
+            ledger.calibrated.map(|(_, records)| records).into(),
+            ledger.again_after.into(),
         ],
     )
     .expect("pg_cubelet: storing a search ledger failed");
@@ -445,10 +471,11 @@ fn store(
 
 /// Implements `cubelet._settle_debt`, for the worker's attempt:
 /// brings `index_relid`'s ledger up to date, testing the index and
-/// measuring its probe count anew if it is time, and says whether a rebuild is due. False with no
-/// schedule and at a threshold of infinity, which nothing reaches.
-/// `None`, and nothing changed, while a lock on the table or the
-/// index would make it wait: a later round charges the searches.
+/// measuring its probe count anew if it is time, and says whether a
+/// rebuild is due. False with no schedule and at a threshold of
+/// infinity, which nothing reaches. `None`, and nothing changed,
+/// while a lock on the table or the index would make it wait: a
+/// later round charges the searches.
 ///
 /// `rebuild`: the caller REINDEXes a due index in this transaction.
 /// Its ledger ends there, and is not stored: the row's lock, held
@@ -478,10 +505,14 @@ pub(crate) fn settle_debt(
         Ledger::opened(searches, pg::timeline())
     };
     ledger.count_from(searches, pg::timeline());
-    let load = load(index, &meta, searches, ledger.tested);
+    let load = load(index, &meta, searches, ledger.counted());
     ledger.charge(&load);
     let tests = ledger.wants_test(&load);
-    let calibrates = ledger.wants_calibration(&load);
+    let outdated = ledger.wants_calibration(&load);
+    let once_more = ledger
+        .again_after
+        .is_some_and(|xid| oldest_running_xid() >= xid);
+    let calibrates = outdated || once_more;
     let its_turn = (tests || calibrates)
         && TURNS.with_borrow_mut(|turns| {
             turns.takes(index_relid, tests_per_round())
@@ -493,7 +524,14 @@ pub(crate) fn settle_debt(
     let due = ledger.debt >= stored.threshold;
     // A rebuild calibrates.
     if its_turn && calibrates && !due {
-        calibrate_into(&mut ledger, &load, &table, index, &meta);
+        calibrate_into(
+            &mut ledger,
+            &load,
+            &table,
+            index,
+            &meta,
+            outdated,
+        );
     }
     if !(due && rebuild) {
         store(index_relid, file, &ledger);
@@ -536,56 +574,149 @@ fn test_into(
 /// Measures the probe count of `index` anew. Kept where its
 /// `calibration_queries` cannot be read: rows of the table would
 /// measure another, and mostly a lower one.
+///
+/// Those, or many of the new rows, may be out of reach only until
+/// another transaction ends (a refresh of the queries, a load): it
+/// looks once more after all of now have. Once: not again after a
+/// look that is no longer `outdated`, or a table with many dead rows
+/// would have it look every round. Such a second look counts the
+/// rows as measured only if it saw them: the next comes a fifth
+/// after the first.
 fn calibrate_into(
     ledger: &mut Ledger,
     load: &Load,
     table: &OpenTable,
     index: Index,
     meta: &MetaPage,
+    outdated: bool,
 ) {
-    ledger.calibrated = load.inserted;
+    ledger.again_after = None;
+    let running = pg::next_full_xid() as i64;
+    let seen = calibrate(load, table, index, meta);
+    if let Some(records) = seen.records.filter(|_| !seen.partly) {
+        ledger.calibrated = Some((load.inserted, records));
+    } else if outdated {
+        let records = seen.records.unwrap_or(load.rows as i64);
+        ledger.calibrated = Some((load.inserted, records));
+        ledger.again_after = seen.partly.then_some(running);
+    }
+}
+
+/// What [`calibrate`] saw of an index.
+struct Seen {
+    /// The records in its lists, where it was measured.
+    records: Option<i64>,
+    /// Whether a transaction may have been in the way of the rest.
+    partly: bool,
+}
+
+/// [`calibrate_into`]'s look, said in the log.
+fn calibrate(
+    load: &Load,
+    table: &OpenTable,
+    index: Index,
+    meta: &MetaPage,
+) -> Seen {
+    let name = quoted_name(index);
+    let kept = |why: Unmeasurable| {
+        log!("pg_cubelet: index {name} keeps its probe count: {why}")
+    };
+    let why = recalibrate::refused(index, meta, Some(load.rows));
+    if let Some(why) = why {
+        kept(why);
+
+        return Seen {
+            records: None,
+            partly: false,
+        };
+    }
     let (queries, source) = draw_queries(
         table,
         index,
         meta,
         Purpose::WorkerCalibration(index.oid()),
     );
+    let nothing = Seen {
+        records: None,
+        partly: true,
+    };
     if source == QueriesSource::Fallback {
+        return nothing;
+    }
+
+    match measure_anew(table, index, meta, queries, source) {
+        Ok(new) => {
+            log_recalibrated(&name, &new);
+
+            Seen {
+                records: Some(new.measured.records as i64),
+                partly: new.measured.unseen,
+            }
+        }
+        Err(why) => {
+            kept(why);
+
+            nothing
+        }
+    }
+}
+
+/// Says a count that changed, or that misses its target.
+fn log_recalibrated(
+    name: &str,
+    new: &Recalibrated,
+) {
+    let found = &new.measured.found;
+    if new.nprobe == new.old && found.reached {
         return;
     }
-    let (schema, name) =
-        pg::relation_name(index.oid()).unwrap_or_default();
-    let name = crate::spi::format_sql("%I.%I", &[&schema, &name]);
-    match recalibrate::measure_anew(
-        table, index, meta, queries, source,
-    ) {
-        Ok(new) if new.nprobe != new.old => log!(
-            "pg_cubelet: index {name} now probes {} lists, not {}: \
-             recall@10 {:.3} on {} queries",
-            new.nprobe,
-            new.old,
-            new.found.recall,
-            new.found.samples
-        ),
-        Ok(_) => {}
-        Err(why) => log!(
-            "pg_cubelet: index {name} keeps its probe count: {why}"
-        ),
-    }
+    let missed = if found.reached {
+        String::new()
+    } else {
+        format!(", short of its target_recall of {}", new.target)
+    };
+    log!(
+        "pg_cubelet: index {name} now probes {} lists by default, \
+         {} before: recall@10 {:.3} on {} queries{missed}",
+        new.nprobe,
+        new.old,
+        found.recall,
+        found.samples
+    );
+}
+
+/// The oldest transaction still running, as a full id.
+fn oldest_running_xid() -> i64 {
+    Spi::get_one::<i64>(
+        r#"
+            SELECT
+                pg_catalog.pg_snapshot_xmin(
+                    pg_catalog.pg_current_snapshot()
+                )::TEXT::BIGINT
+        "#,
+    )
+    .expect("pg_cubelet: reading the oldest transaction failed")
+    .expect("pg_cubelet: a snapshot has an xmin")
 }
 
 fn log_untestable(
     index: Index,
     why: Untestable,
 ) {
-    let (schema, name) =
-        pg::relation_name(index.oid()).unwrap_or_default();
-    let index = crate::spi::format_sql("%I.%I", &[&schema, &name]);
+    let index = quoted_name(index);
     log!(
         "pg_cubelet: index {index} cannot be tested for overread, so \
          its last reading stands, or none: {why}. {}",
         why.remedy(&index).unwrap_or_default()
     );
+}
+
+/// `index`'s schema-qualified name, quoted, for the log.
+fn quoted_name(index: Index) -> String {
+    let (schema, name) =
+        pg::relation_name(index.oid()).unwrap_or_default();
+
+    crate::spi::format_sql("%I.%I", &[&schema, &name])
 }
 
 /// `idx_scan`: every search of the index, this server's alone (a
@@ -616,13 +747,13 @@ fn load(
     index: Index,
     meta: &MetaPage,
     searches: i64,
-    tested: Option<(i64, i64)>,
+    counted: Option<(i64, i64)>,
 ) -> Load {
     let inserted =
         i64::from(metapage::read_inserted_count_fresh(index));
-    // The build's rows and every insert since, or what the last test
+    // The build's rows and every insert since, or what was last
     // counted, which VACUUM had swept, and those since.
-    let rows = match tested {
+    let rows = match counted {
         Some((then, records)) => records + (inserted - then).max(0),
         None => i64::from(meta.total_vectors) + inserted,
     }
@@ -807,16 +938,32 @@ mod tests {
         assert!(close(ledger.debt, 1.0), "{ledger:?}");
     }
 
-    /// A tenth of the rows, searched or not, since the build or the
+    /// A fifth of the rows, searched or not, since the build or the
     /// last one.
     #[test]
     fn a_calibration_waits_for_new_rows_alone() {
         let mut ledger = Ledger::opened(0, 1);
-        assert!(!ledger.wants_calibration(&at(9_999, 99)));
-        assert!(ledger.wants_calibration(&at(0, 100)));
-        ledger.calibrated = 100;
-        assert!(!ledger.wants_calibration(&at(0, 199)));
+        assert!(!ledger.wants_calibration(&at(9_999, 199)));
         assert!(ledger.wants_calibration(&at(0, 200)));
+        ledger.calibrated = Some((200, 1_000));
+        assert!(!ledger.wants_calibration(&at(0, 399)));
+        assert!(ledger.wants_calibration(&at(0, 400)));
+    }
+
+    /// Whichever counted the records last says how many there are.
+    #[test]
+    fn the_latest_count_of_the_records_stands() {
+        let mut ledger = Ledger::opened(0, 1);
+        assert_eq!(ledger.counted(), None);
+        ledger.calibrated = Some((500, 1_000));
+        assert_eq!(ledger.counted(), Some((500, 1_000)));
+        ledger.tested = Some((200, 9_000));
+        assert_eq!(ledger.counted(), Some((500, 1_000)));
+        ledger.tested = Some((700, 1_100));
+        assert_eq!(ledger.counted(), Some((700, 1_100)));
+        // The estimate a look that measured nothing leaves.
+        ledger.calibrated = Some((700, 9_000));
+        assert_eq!(ledger.counted(), Some((700, 1_100)));
     }
 
     #[test]

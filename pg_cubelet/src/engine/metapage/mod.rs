@@ -552,7 +552,8 @@ impl MetaPage {
 /// What `cubelet.index_calibration` reports. `nprobe` and `pool` are
 /// the defaults a scan uses (`None` where none apply: a flat index,
 /// one that needs a REINDEX); the `calib_` fields are what the build
-/// measured, `None` and a zero sample count when it measured nothing.
+/// or the last recalibration measured, `None` and a zero sample count
+/// when nothing was.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct CalibrationReport {
     pub(crate) nprobe: Option<i32>,
@@ -622,11 +623,11 @@ pub(crate) fn native_codec(dim: u32) -> (u32, u32, u32) {
 }
 
 /// Reads and validates block 0 (module docs). Cached per relcache
-/// lifetime ([`super::cache`]) and generation: a split bumps
-/// [`MetaPage::generation`], so each call reads that word fresh (one
-/// share-locked page) and decodes the page again only when it
-/// moved. A format or page layout other than this build's raises
-/// 55000.
+/// lifetime ([`super::cache`]) and generation: a split or a new
+/// calibration bumps [`MetaPage::generation`], so each call reads
+/// that word fresh (one share-locked page) and decodes the page
+/// again only when it moved. A format or page layout other than this
+/// build's raises 55000.
 pub(crate) fn read(index: Index) -> MetaPage {
     let payload = read_payload(index);
     if let Some(meta) = super::cache::meta(index)
@@ -1416,8 +1417,9 @@ impl SplitFields<'_> {
 }
 
 /// Stores what `engine::recalibrate` found, `nprobe` as counted for
-/// `n_lists` lists. The generation moves with it, so that every
-/// backend's next scan reads the metapage again.
+/// `n_lists` lists, at the pool the build measured if it did. The
+/// generation moves with it, so that every backend's next scan reads
+/// the metapage again. Like any page edit it outlives a rollback.
 pub(crate) fn set_calibration(
     index: Index,
     n_lists: u32,
@@ -1425,22 +1427,26 @@ pub(crate) fn set_calibration(
     target: f64,
     source: QueriesSource,
 ) {
-    let words = with_queries_source(
-        pack_calibration(
-            found.pool,
-            found.samples,
-            found.reached,
-            found.recall as f32,
-            target as f32,
-        ),
-        source,
-    );
     let mut page = index.read(0, Lock::Exclusive);
     let edited = buffer::try_write(
         index,
         [(&mut page, Image::Delta)],
         |[image]| {
             edit_raw(image.contents_mut(), |raw| {
+                let pool = match raw.calib_pool_samples & 0xFFFF {
+                    0 => found.pool,
+                    built => built,
+                };
+                let words = with_queries_source(
+                    pack_calibration(
+                        pool,
+                        found.samples,
+                        found.reached,
+                        found.recall as f32,
+                        target as f32,
+                    ),
+                    source,
+                );
                 raw.calib_nprobe = unscaled_nprobe(
                     found.nprobe,
                     raw.built_lists,

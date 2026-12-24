@@ -127,7 +127,7 @@ SELECT * FROM cubelet.index_calibration('items_idx');
 - By default the sample is rows of the table (each left out of its own search), so the numbers describe queries that look like the rows; for a query set unlike the data, [calibrate on real queries](#calibrate-with-real-queries) instead. A query set unlike the data (question embeddings against passage embeddings, queries concentrated on a few tenants) can land below the target: on wiki_dpr rows read 0.01 to 0.04 above held-out queries, and the build's 0.01 offset covers a part of that. Measure recall@10 of real queries against the exact answers (the same query with `SET cubelet.am_enabled = off`), sweep `cubelet.scan_fraction` and `cubelet.rescore_multiplier` with `SET`, then pin the pool in the index with `ALTER INDEX items_idx SET (rescore_multiplier = 5)` and `REINDEX` (the build calibrates the probe count for that pool), or raise `target_recall` until the measured recall is where you want it.
 - A query the first batch cannot fill (a `LIMIT` above the pool, a selective `WHERE` the index cannot push) goes on under `cubelet.iterative_scan = auto`, up to `cubelet.max_scan_tuples` rescored rows: watch `capped` in `cubelet.last_scan_stats()`; `SET cubelet.iterative_scan = off` returns the whole rescored pool and nothing more (the early stop, `cubelet.scan_prune`, is `auto`'s first batch only).
 - **Capacity.** Behind a selective residual `WHERE`, the `auto` default fetches up to `cubelet.max_scan_tuples` rows (20,000, about 4 µs each when warm) for one query, and every client can do that at once. Lower it for roles whose queries carry such filters (`ALTER ROLE app SET cubelet.max_scan_tuples = 2000`) or set a `statement_timeout`.
-- Inserts do not recalibrate: the pair stays what the build found. If recall has fallen since, as it does once the table takes rows of topics the build never saw, `SELECT * FROM cubelet.recalibrate('items_idx')` measures the probe count again in seconds and changes nothing else ([reference](reference.md#recalibrating-without-a-rebuild)); scheduled maintenance does so by itself for each tenth of new rows. Scans then read more lists. When `cubelet.index_overread` has risen well above what it read after the build, `REINDEX` gives the recall back for fewer (scheduled maintenance does too).
+- An insert itself does not recalibrate. If recall has fallen since the build, as it does once the table takes rows of topics the build never saw, `SELECT * FROM cubelet.recalibrate('items_idx')` measures the probe count again in seconds and changes nothing else ([reference](reference.md#recalibrating-without-a-rebuild)); scheduled maintenance does so by itself for each fifth of new rows. Scans then read more lists. When `cubelet.index_overread` has risen well above what it read after the build, `REINDEX` gives the recall back for fewer (scheduled maintenance does too).
 - Calibration costs the build 200 sample queries over the table (fewer above a million rows; a dot product per row and query, and an exact distance only for the nearest) and a scan per probe count: under 1.7 s for a million 768-d rows with eight workers (0.5 s for 300,000), small next to the k-means it follows. [Reference](reference.md#native-engine-calibrated-defaults) has the method and its limits.
 
 <a id="calibrate-with-real-queries"></a>
@@ -137,7 +137,7 @@ SELECT * FROM cubelet.index_calibration('items_idx');
 CREATE TABLE real_queries (id serial PRIMARY KEY, embedding vector(768));
 -- load 200 to 1,000 recent queries, embedded with the model of items.embedding
 ALTER INDEX items_idx SET (calibration_queries = 'public.real_queries');  -- or WITH (...) at CREATE INDEX
-REINDEX INDEX items_idx;                                                  -- calibrates on it; tests of the overread read it already
+REINDEX INDEX items_idx;                                                  -- calibrates on it, as cubelet.recalibrate('items_idx') does without a rebuild
 SELECT queries_source, queries_count, calib_nprobe, calib_recall FROM cubelet.index_calibration('items_idx');
 -- queries_source | queries_count | calib_nprobe | calib_recall
 -- table          |           200 |           15 |       0.9715
@@ -150,8 +150,8 @@ SELECT queries_source, queries_count, calib_nprobe, calib_recall FROM cubelet.in
 - **Dump and restore.** `pg_dump` writes the option into the `CREATE INDEX`, which a restore runs after loading the data but before it restores GRANTs and refreshes materialized views. The build then fails, and the restore goes on without the index (or stops, with `--exit-on-error` or `ON_ERROR_STOP`), when the owner of the indexed table reads the queries through a GRANT (a table or schema another role owns) or the queries are a materialized view. A parallel `pg_restore -j` can also build the index before the queries table is loaded (it does not know the dependency). Restore without `-j` when the queries are a table (or a view over tables) the indexed table's owner owns, in `public` or a schema that role owns; otherwise create the index after the restore.
 - **Refresh.** Replace the rows when the workload moves and run `cubelet.recalibrate`, or `REINDEX`: inserts into the table of queries recalibrate nothing.
 
-**When centroids change.** The IVF centroids (and the calibrated probe count and pool) are computed at
-`CREATE INDEX` and recomputed in full only by a REINDEX. `aminsert` never moves them: it assigns each new
+**When centroids change.** The IVF centroids (and the calibrated pool) are computed at `CREATE INDEX` and
+recomputed only by a REINDEX; the calibrated probe count also by `cubelet.recalibrate` and the worker. `aminsert` never moves them: it assigns each new
 row to the nearest existing centroid. **VACUUM splits a list that has grown** past 1.5 times the average list
 at the build, times the square root of the table's growth since (4x the rows: 3 times), by 2-means on that
 list's rows; no other list's rows move. With the automatic list count that is 1.5 times the list a fresh build
@@ -159,9 +159,8 @@ of the current rows would have; an index built with `n_lists` set gains lists pa
 Autovacuum's insert threshold sets the pace; a manual `VACUUM` splits at once (`VACUUM (VERBOSE)` reports the
 splits at INFO, other VACUUMs in the server log). The default probe count grows with the square root of the
 list count. Simulated on SIFT1M and wiki_dpr up to 4x growth, and with topics the build never saw, the split
-index scanned within -4..+10% of a fresh build at the same recall, the unsplit one +6..+50%. A REINDEX
-recalibrates, and `cubelet.schedule_maintenance` has the worker run one once it pays (below);
-`cubelet.recalibrate` measures the probe count alone.
+index scanned within -4..+10% of a fresh build at the same recall, the unsplit one +6..+50%. `cubelet.schedule_maintenance` has
+the worker run a REINDEX once it pays (below).
 
 **What makes a rebuild pay.** A rebuild costs the work of reading and encoding every row, and saves what
 searches read in excess of a fresh index's. Measured on wiki_dpr (768d, 50,000 to 400,000 rows) and SIFT
@@ -238,13 +237,16 @@ report, and the first round after charges the searches made meanwhile. What the 
   more than 5% of its rows are newer than its build has no such reading, and is held to -0.1.
 - **It tests again** once searches have done two rebuilds' work since the last test and a tenth of the rows
   are new, and averages the reading with the ones before.
-- **It recalibrates as rows come in.** Once a tenth of the rows are new since the build or the last time, and
+- **It recalibrates as rows come in.** Once a fifth of the rows are new since the build or the last time, and
   whether anything searched or not, it measures the index's probe count again, as
   [`cubelet.recalibrate`](reference.md#recalibrating-without-a-rebuild) does. Rows of topics the build never
-  saw cost 0.3 to 0.8 points of recall on average for each tenth of them (wiki_dpr, SIFT), and a search debt
-  does not show that. It takes a second or two at a million rows; the server log says when the count changes.
-  Searches may then read more lists, or fewer. Updates count as new rows. With `calibration_queries` it cannot
-  read (below), the index keeps its count, with a WARNING.
+  saw cost about 0.3 points of recall for each tenth of them, up to 0.7 (wiki_dpr, SIFT), and a search debt
+  does not show that; a build keeps 1 to 2 points above its target. It takes a second or two at a million rows.
+  Searches may then read more lists, or fewer: the server log says so, and says when the target is out of reach.
+  Updates count as new rows. Rows a transaction still loads cannot be measured, so it looks once more after the
+  transactions running then have ended. With `calibration_queries` it cannot read (below), the index keeps its
+  count, with a WARNING. It leaves an index alone that would cost it more than a rebuild (nearly as many lists
+  as rows), and one built flat, which it rebuilds instead.
 - **It counts this server's searches only.** Those on a standby are not in `idx_scan` here: an index searched
   mostly there needs a lower threshold. `pg_stat_reset()` loses the searches since the last round, not the debt.
   With `track_counts` off, for the server, a database or a role, those searches are not counted and prompt no

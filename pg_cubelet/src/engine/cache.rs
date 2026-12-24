@@ -14,7 +14,8 @@
 //! Staleness: the metapage and the directory change through a
 //! rebuild, which swaps the relfilenode, and a split
 //! (`engine::split`), which bumps the metapage's generation in the
-//! record that changes the directory: `metapage::read` checks that
+//! record that changes the directory, as a new calibration does
+//! (`engine::recalibrate`): `metapage::read` checks that
 //! word on every call and replaces the entry, directory and all, when
 //! it moved. VACUUM rewrites list records in place, and `aminsert`
 //! appends to list chains and never touches the directory on disk; in

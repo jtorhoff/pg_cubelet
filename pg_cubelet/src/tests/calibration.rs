@@ -1199,7 +1199,10 @@ fn recalibrated(
     Spi::connect(|client| {
         let row = client
             .select(
-                "SELECT * FROM cubelet.recalibrate($1::REGCLASS)",
+                r#"
+                    SELECT *
+                    FROM cubelet.recalibrate($1::REGCLASS)
+                "#,
                 None,
                 &[index.into()],
             )
@@ -1309,6 +1312,7 @@ fn recalibrate_counts_the_lists_vacuum_split() {
             )
         })
         .expect("measured")
+        .found
         .nprobe as i32
     };
     assert!(
@@ -1393,7 +1397,7 @@ fn recalibrate_leaves_what_it_cannot_measure() {
     let (got, notices) = capture_notices(|| recalibrated(&tiny));
     assert_eq!(got, (before.nprobe, before.nprobe, None, None));
     assert!(
-        notices.iter().any(|n| n.contains("400 records")),
+        notices.iter().any(|n| n.contains("about 400 live rows")),
         "{notices:?}"
     );
     assert_eq!(calib_of(&tiny), before);
@@ -1412,64 +1416,264 @@ fn recalibrate_refuses_a_read_only_transaction() {
     assert_sql_error(&error, "25006", &["cubelet.recalibrate()"]);
 }
 
-/// The maintenance worker measures the count anew once a tenth of
-/// the rows are new, and only then; not at a threshold of infinity.
+/// An index built flat scans with a count that grows with its lists
+/// until a rebuild calibrates it: a measured one would stay behind
+/// as VACUUM splits more.
 #[pg_test]
-fn a_round_recalibrates_after_a_tenth_of_new_rows() {
-    let table = "recal_round";
-    let vectors = calib_uniform(0x4F1, 5_000, 16);
+fn recalibrate_leaves_an_index_built_flat() {
+    let table = "recal_grown";
+    let vectors = calib_uniform(0x4F4, 6_000, 16);
     rq_table(table, 16, "");
-    rq_load(table, 1, &vectors[..4_000], None);
-    let index =
-        rq_index(table, RQ_L2, "", "seed = 5, target_recall = 0.6");
+    let index = rq_index(table, RQ_L2, "", "seed = 5");
+    rq_load(table, 1, &vectors[..2_000], None);
+    vacuum_pass(&index, table, true);
+    let before = index_meta(&index);
+    assert!(before.n_lists > 1, "no list was split");
+
+    let (got, notices) = capture_notices(|| recalibrated(&index));
+    let kept = Some(before.default_nprobe() as i32);
+    assert_eq!(got, (kept, kept, None, None));
+    assert!(
+        notices.iter().any(|n| n.contains("only a rebuild")),
+        "{notices:?}"
+    );
+    rq_load(table, 2_001, &vectors[2_000..], None);
+    vacuum_pass(&index, table, true);
+    let after = index_meta(&index);
+    assert!(after.default_nprobe() > before.default_nprobe());
+}
+
+/// Rows deleted and not swept are in the lists and no neighbours: a
+/// count measured on the few left would serve the next load.
+#[pg_test]
+fn recalibrate_needs_live_rows() {
+    let table = "recal_gone";
+    rq_table(table, 16, "");
+    rq_load(table, 1, &calib_uniform(0x4F5, 4_000, 16), None);
+    rq_table("recal_gone_q", 16, "");
+    rq_load("recal_gone_q", 1, &calib_uniform(0x4F6, 100, 16), None);
+    let index = rq_index(
+        table,
+        RQ_L2,
+        "",
+        "seed = 5, calibration_queries = 'public.recal_gone_q'",
+    );
     let built = calib_of(&index);
-    let schedule = |threshold: &str| {
-        Spi::run_with_args(
-            r#"
-                SELECT cubelet.schedule_maintenance($1::REGCLASS,
-                    $2::DOUBLE PRECISION)
-            "#,
-            &[index.as_str().into(), threshold.into()],
-        )
-        .expect("schedule");
-    };
-    schedule("infinity");
+    Spi::run("DELETE FROM recal_gone WHERE id > 200")
+        .expect("delete");
+
+    let (got, notices) = capture_notices(|| recalibrated(&index));
+    assert_eq!(got, (built.nprobe, built.nprobe, None, None));
+    assert!(
+        notices.iter().any(|n| n.contains("live rows")),
+        "{notices:?}"
+    );
+    assert_eq!(calib_of(&index), built);
+}
+
+/// A target the pool cannot reach is stored and said as missed.
+#[pg_test]
+fn recalibrate_says_when_the_target_is_out_of_reach() {
+    let table = "recal_missed";
+    let vectors = calib_uniform(0x4F7, 6_000, 64);
+    rq_table(table, 64, "");
+    rq_load(table, 1, &vectors[..4_000], None);
+    let index = rq_index(
+        table,
+        RQ_L2,
+        "",
+        "seed = 5, rescore_multiplier = 1, target_recall = 0.999",
+    );
+    let (.., reached) = recalibrated(&index);
+    assert_eq!(reached, Some(false));
+    assert_eq!(calib_of(&index).calib_reached, Some(false));
+
+    schedule_at(&index, "1");
+    rq_load(table, 4_001, &vectors[4_000..], None);
+    let (_, logged) =
+        capture_level(pg_sys::LOG, crate::maintain::run_round);
+    assert!(
+        logged
+            .iter()
+            .any(|l| l.contains("short of its target_recall")),
+        "{logged:?}"
+    );
+}
+
+/// Past 256 lists the truth is a search of some, not of all: the
+/// count found with it still holds against the exact neighbours.
+#[pg_test]
+fn recalibrate_measures_an_index_of_many_lists() {
+    let table = "recal_many";
+    let data = calib_clustered_table(table, 16, 12_000, 0x4F8);
+    let index = rq_index(
+        table,
+        RQ_L2,
+        "",
+        "seed = 5, n_lists = 600, target_recall = 0.6",
+    );
     Spi::run(&format_sql(
         "ALTER INDEX %I SET (target_recall = 0.95)",
         &[&index],
     ))
     .expect("alter index");
-    // 444 of 4,444 rows are a tenth.
-    rq_load(table, 4_001, &vectors[4_000..4_500], None);
+    let (old, now, _, reached) = recalibrated(&index);
+    assert!(index_meta(&index).n_lists > 512);
+    assert_eq!(reached, Some(true));
+    assert!(now > old, "{old:?}, then {now:?}");
+
+    let literals = calib_literals(&data.queries);
+    let exact = rq_exact(table, RQ_L2, "", &literals, 10);
+    let found = rq_via_index(table, RQ_L2, "", &literals, 10);
+    let got = pooled_recall(&exact, &found);
+    assert!(got >= 0.95 - CALIB_TOLERANCE, "recall {got}");
+}
+
+fn schedule_at(
+    index: &str,
+    threshold: &str,
+) {
+    Spi::run_with_args(
+        r#"
+            SELECT cubelet.schedule_maintenance($1::REGCLASS,
+                $2::DOUBLE PRECISION)
+        "#,
+        &[index.into(), threshold.into()],
+    )
+    .expect("schedule");
+}
+
+/// The maintenance worker measures the count anew once a fifth of
+/// the rows are new, and only then; not at a threshold of infinity.
+#[pg_test]
+fn a_round_recalibrates_after_a_fifth_of_new_rows() {
+    let table = "recal_round";
+    let vectors = calib_uniform(0x4F1, 6_500, 16);
+    rq_table(table, 16, "");
+    rq_load(table, 1, &vectors[..4_000], None);
+    let index =
+        rq_index(table, RQ_L2, "", "seed = 5, target_recall = 0.6");
+    let built = calib_of(&index);
+    schedule_at(&index, "infinity");
+    Spi::run(&format_sql(
+        "ALTER INDEX %I SET (target_recall = 0.95)",
+        &[&index],
+    ))
+    .expect("alter index");
+    // 1,000 of 5,000 rows are a fifth.
+    rq_load(table, 4_001, &vectors[4_000..4_900], None);
+    assert_eq!(crate::maintain::run_round(), 0);
+    schedule_at(&index, "1");
+    assert_eq!(crate::maintain::run_round(), 0);
+    assert_eq!(calib_of(&index), built, "900 rows are no fifth");
+    rq_load(table, 4_901, &vectors[4_900..5_000], None);
+    schedule_at(&index, "infinity");
     assert_eq!(crate::maintain::run_round(), 0);
     assert_eq!(calib_of(&index), built, "infinity");
 
-    schedule("1");
-    assert_eq!(crate::maintain::run_round(), 0);
+    schedule_at(&index, "1");
+    let (_, logged) =
+        capture_level(pg_sys::LOG, crate::maintain::run_round);
     let first = calib_of(&index);
     assert_eq!(first.target_recall, Some(0.95));
     assert!(first.nprobe > built.nprobe, "{first:?}");
+    assert!(
+        logged.iter().any(|l| l.contains("lists by default")),
+        "{logged:?}"
+    );
+    assert_eq!(
+        schedule_column(&index, "calibrated_records").as_deref(),
+        Some("5000")
+    );
 
     let generation = || index_meta(&index).generation;
     let then = generation();
-    rq_load(table, 4_501, &vectors[4_500..4_600], None);
+    rq_load(table, 5_001, &vectors[5_000..6_200], None);
     assert_eq!(crate::maintain::run_round(), 0);
-    assert_eq!(generation(), then, "100 rows are no tenth");
-    rq_load(table, 4_601, &vectors[4_600..], None);
+    assert_eq!(generation(), then, "1,200 of 6,200 are no fifth");
+    rq_load(table, 6_201, &vectors[6_200..], None);
     assert_eq!(crate::maintain::run_round(), 0);
-    assert_ne!(generation(), then, "500 rows are");
+    assert_ne!(generation(), then, "1,500 of 6,500 are");
 }
 
-/// Queries the worker does not read (a view's) leave the count:
-/// rows of the table would measure another.
+/// A round's time is spent on calibrations too, and one due for a
+/// rebuild, which calibrates, is not measured before it.
 #[pg_test]
-fn a_round_keeps_the_count_without_its_queries() {
+fn a_calibration_waits_its_turn_and_not_before_a_rebuild() {
+    use crate::maintain::TEST_TESTS_PER_ROUND;
+
+    let table = "recal_turn";
+    let vectors = calib_uniform(0x4F9, 6_000, 16);
+    rq_table(table, 16, "");
+    rq_load(table, 1, &vectors[..4_000], None);
+    let index = rq_index(table, RQ_L2, "", "seed = 5");
+    schedule_at(&index, "1");
+    rq_load(table, 4_001, &vectors[4_000..], None);
+    let generation = || index_meta(&index).generation;
+    let then = generation();
+
+    TEST_TESTS_PER_ROUND.set(Some(std::time::Duration::ZERO));
+    crate::maintain::run_round();
+    TEST_TESTS_PER_ROUND.set(None);
+    assert_eq!(generation(), then, "no time left");
+    assert_eq!(schedule_column(&index, "calibrated_inserted"), None);
+
+    owe(&index);
+    let due = Spi::get_one_with_args::<bool>(
+        "SELECT cubelet._settle_debt($1::REGCLASS, FALSE)",
+        &[index.as_str().into()],
+    );
+    assert_eq!(due, Ok(Some(true)));
+    assert_eq!(generation(), then, "a rebuild is due");
+
+    Spi::run(
+        r#"
+            UPDATE cubelet.index_maintenance
+            SET
+                debt = 0
+        "#,
+    )
+    .expect("forgive the debt");
+    crate::maintain::run_round();
+    assert_ne!(generation(), then, "its turn");
+}
+
+/// The worker measures on `calibration_queries` it can read. A
+/// view's it does not: the index keeps its count, as rows of the
+/// table would measure another, and that is said once.
+#[pg_test]
+fn a_round_calibrates_on_the_queries_or_not_at_all() {
     let table = "recal_view";
-    let vectors = calib_uniform(0x4F2, 5_000, 16);
+    let vectors = calib_uniform(0x4F2, 7_000, 16);
     rq_table(table, 16, "");
     rq_load(table, 1, &vectors[..4_000], None);
     rq_table("recal_vq", 16, "");
     rq_load("recal_vq", 1, &calib_uniform(0x4F3, 100, 16), None);
+    let index = rq_index(
+        table,
+        RQ_L2,
+        "",
+        "seed = 5, calibration_queries = 'public.recal_vq'",
+    );
+    schedule_at(&index, "1");
+    let generation = || index_meta(&index).generation;
+    let built = generation();
+    rq_load(table, 4_001, &vectors[4_000..5_100], None);
+    crate::maintain::run_round();
+    assert_ne!(generation(), built, "on the table's queries");
+    assert_eq!(
+        Spi::get_two_with_args::<String, i32>(
+            r#"
+                SELECT
+                    queries_source,
+                    queries_count
+                FROM cubelet.index_calibration($1::REGCLASS)
+            "#,
+            &[index.as_str().into()],
+        ),
+        Ok((Some("table".into()), Some(100)))
+    );
+
     Spi::run(
         r#"
             CREATE VIEW recal_view_q AS
@@ -1478,26 +1682,20 @@ fn a_round_keeps_the_count_without_its_queries() {
         "#,
     )
     .expect("create view");
-    let index = rq_index(
-        table,
-        RQ_L2,
-        "",
-        "seed = 5, calibration_queries = 'public.recal_view_q'",
-    );
-    let built = calib_of(&index);
-    Spi::run_with_args(
-        "SELECT cubelet.schedule_maintenance($1::REGCLASS)",
-        &[index.as_str().into()],
-    )
-    .expect("schedule");
-    rq_load(table, 4_001, &vectors[4_000..], None);
-
-    let (_, warnings) = capture_warnings(crate::maintain::run_round);
-    assert!(
-        warnings
-            .iter()
-            .any(|w| w.contains("the index keeps its probe count")),
-        "{warnings:?}"
-    );
-    assert_eq!(calib_of(&index), built);
+    Spi::run(&format_sql(
+        "ALTER INDEX %I SET (calibration_queries = \
+         'public.recal_view_q')",
+        &[&index],
+    ))
+    .expect("alter index");
+    rq_load(table, 5_101, &vectors[5_100..], None);
+    let before = calib_of(&index);
+    let kept = |warnings: Vec<String>| {
+        warnings.iter().any(|w| w.contains("keeps its probe count"))
+    };
+    let (_, first) = capture_warnings(crate::maintain::run_round);
+    assert!(kept(first), "said");
+    let (_, again) = capture_warnings(crate::maintain::run_round);
+    assert!(!kept(again), "and not each round");
+    assert_eq!(calib_of(&index), before);
 }

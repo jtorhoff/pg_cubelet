@@ -12,12 +12,11 @@ use super::{
 use crate::{
     engine::{
         buffer::Index,
-        calibrate::Outcome,
         calibration_queries::Purpose,
         heap::OpenTable,
         metapage::{self, MetaPage, QueriesSource},
-        options, recalibrate,
-        shadow::Untestable,
+        options,
+        recalibrate::{self, Measured, Unmeasurable},
     },
     errors, pg,
     spi::format_sql,
@@ -27,7 +26,8 @@ use crate::{
 pub(super) struct Recalibrated {
     pub(super) old: u32,
     pub(super) nprobe: u32,
-    pub(super) found: Outcome,
+    pub(super) target: f64,
+    pub(super) measured: Measured,
 }
 
 /// Measures the probe count of `index` on `queries`, drawn from
@@ -38,9 +38,9 @@ pub(super) fn measure_anew(
     meta: &MetaPage,
     queries: Option<Vec<Vec<f32>>>,
     source: QueriesSource,
-) -> Result<Recalibrated, Untestable> {
+) -> Result<Recalibrated, Unmeasurable> {
     let target = options::effective(index).target_recall;
-    let found = recalibrate::measure(
+    let measured = recalibrate::measure(
         index,
         table.heap(),
         meta,
@@ -49,8 +49,8 @@ pub(super) fn measure_anew(
     )?;
     metapage::set_calibration(
         index,
-        meta.n_lists,
-        &found,
+        measured.lists,
+        &measured.found,
         target,
         source,
     );
@@ -58,7 +58,8 @@ pub(super) fn measure_anew(
     Ok(Recalibrated {
         old: meta.default_nprobe(),
         nprobe: metapage::read(index).default_nprobe(),
-        found,
+        target,
+        measured,
     })
 }
 
@@ -79,24 +80,39 @@ pub(crate) fn recalibrate(
         "try again once that transaction has ended: SELECT * FROM \
          cubelet.recalibrate(%L)",
     );
-    let (queries, source) = debt::draw_queries(
-        &table,
-        open.index(),
-        &meta,
-        Purpose::Recalibrate(idx.oid()),
-    );
+    let index = open.index();
+    let done = match recalibrate::refused(index, &meta, None) {
+        Some(why) => Err(why),
+        None => {
+            let (queries, source) = debt::draw_queries(
+                &table,
+                index,
+                &meta,
+                Purpose::Recalibrate(idx.oid()),
+            );
 
-    match measure_anew(&table, open.index(), &meta, queries, source) {
+            measure_anew(&table, index, &meta, queries, source)
+        }
+    };
+
+    match done {
         Ok(new) => (
             Some(new.old as i32),
             Some(new.nprobe as i32),
-            Some(new.found.recall as f32),
-            Some(new.found.reached),
+            Some(new.measured.found.recall as f32),
+            Some(new.measured.found.reached),
         ),
         Err(why) => {
-            errors::Notice::new(format!(
+            let notice = errors::Notice::new(format!(
                 "{FUNC}: {name} keeps its probe count: {why}"
-            ))
+            ));
+            match why {
+                Unmeasurable::BuiltFlat => notice.hint(format_sql(
+                    "REINDEX INDEX CONCURRENTLY %s;",
+                    &[&name],
+                )),
+                _ => notice,
+            }
             .notice();
             let kept = (!meta.is_flat())
                 .then(|| meta.default_nprobe() as i32);
