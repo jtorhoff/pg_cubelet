@@ -287,7 +287,9 @@ fn main() {
          blocked scan with the early stop's bound on and off, a \
          bounded buffer of 300 candidates; the record-major path \
          pushes every record's candidate and partitions the best \
-         300 at the end, as the page layout before blocks did.\n",
+         300 at the end, as the page layout before blocks did. Keys \
+         alone is `page_keys`, as calibration takes them: no bound, \
+         no buffer.\n",
         cpu_model(),
         kernel.isa()
     );

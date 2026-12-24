@@ -10,10 +10,11 @@
 //! the current k-th exact distance). Clean-room from the papers.
 //!
 //! **Scan**: [`scan_page`] runs the kernel over each block of a page,
-//! scores the live lanes ([`score_block`]) and admits those whose key
-//! beats the admission bound `theta` of the candidate buffer; a block
-//! with no admitted lane costs no candidate work, and a block no
-//! record of which passes the pushed filter is not scored at all.
+//! scores the live lanes ([`score_page_block`]) and admits those
+//! whose key beats the admission bound `theta` of the candidate
+//! buffer; a block with no admitted lane costs no candidate work, and
+//! a block no record of which passes the pushed filter is not scored
+//! at all.
 //!
 //! **Rescore**: [`rescore_progressive`] walks the candidates best
 //! estimate first, in batches, keeps the k-th best exact distance
@@ -190,11 +191,12 @@ fn any_admitted(
         != 0
 }
 
-/// Fills `scores` for the live records of `page`'s block `b`, from
-/// what it returns, held in `acc` and `scalars`: the one scoring of
-/// the scan and of the build's calibration.
+/// Scores the keys of the live records of `page`'s block `b` into
+/// `scores`, for the scan and the build's calibration alike. Returns
+/// what it scored, held in `acc` and `scalars`, for
+/// [`rabitq::score_block_bounds`].
 #[inline]
-fn score_block<'s>(
+fn score_page_block<'s>(
     page: &ListPage<'_>,
     b: usize,
     scoring: &Scoring<'_>,
@@ -242,7 +244,7 @@ pub(crate) fn page_keys(
     let mut scores = BlockScores::new();
 
     for b in 0..page.n_blocks() {
-        let input = score_block(
+        let input = score_page_block(
             page,
             b,
             scoring,
@@ -289,7 +291,7 @@ pub(crate) fn scan_page(
             continue;
         }
         counters.scanned += u64::from(mask.count_ones());
-        let input = score_block(
+        let input = score_page_block(
             page,
             b,
             scoring,
