@@ -3457,6 +3457,47 @@ fn a_rebuild_drops_the_copy_the_last_one_left_first() {
     drop_scratch(db);
 }
 
+/// The drop of a failed rebuild's copy waits for every transaction
+/// on the table, but 5 s at most, however long the database's
+/// `lock_timeout` lets the rebuild wait: one left open does not hold
+/// up the round, and a later round drops the copy.
+#[pg_test]
+fn a_failed_rebuilds_drop_gives_up_on_an_open_transaction() {
+    let db = "cubelet_worker_first_drop";
+    let conninfo = new_schedule(db);
+    dblink_exec(&conninfo, &owe_sql("ric_idx"));
+    dblink_exec(
+        &conninfo,
+        &format_sql(
+            "ALTER DATABASE %I SET lock_timeout = '1h'",
+            &[&db],
+        ),
+    );
+    let [begin, snapshot] = OLD_SNAPSHOT;
+    let read = "LOCK TABLE ric IN ACCESS SHARE MODE";
+    hold(&conninfo, &[begin, snapshot, read]);
+    let (worker, pid) = start_round(db);
+    wait_until(&conninfo, WAITING_FOR_SNAPSHOTS, &[&pid]);
+    Spi::run_with_args("SELECT pg_cancel_backend($1)", &[pid.into()])
+        .expect("cancel the rebuild");
+    let ended = ends_within_30s(&worker);
+    let kept = invalid_indexes(&conninfo);
+    let failed = scheduled_where(
+        &conninfo,
+        "attempts = 1 AND last_error LIKE '%user request; dropping \
+         its leftover copy failed: %lock timeout%'",
+    );
+    release();
+    assert!(ended, "the round waited out the reader");
+    worker.wait_for_shutdown().expect("the round ended");
+    assert_eq!((kept, failed), (1, 1), "the drop gave up");
+
+    a_round(db);
+    assert_eq!(invalid_indexes(&conninfo), 0, "then dropped");
+    assert_eq!(rebuilt_schedule(&conninfo), 1);
+    drop_scratch(db);
+}
+
 /// A transaction that never touched the table fails a whole build:
 /// the next attempt waits, longer each time, and not the round after.
 /// `schedule_maintenance` ends the wait.
