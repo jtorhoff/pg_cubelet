@@ -1975,10 +1975,11 @@ fn searches_are_charged_for_the_records_there_are() {
         "#,
     );
     searched(100);
+    // The searches ran at this count: the round measures it anew.
+    let meta = index_meta("charge_rows_idx");
     crate::maintain::run_round();
     crate::maintain::TEST_SEARCHES.set(None);
 
-    let meta = index_meta("charge_rows_idx");
     // 700 counted at 200 inserts, and 300 inserts since.
     let rows = 1_000.0;
     let search = f64::from(meta.default_nprobe()) * rows
