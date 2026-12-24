@@ -8,7 +8,8 @@
 //! or raises it again); [`rolled_back_caught`] runs one read, gives
 //! its locks back and hands an ERROR back as an answer
 //! ([`rolled_back_caught_unless`]: or raises it again).
-//! [`caught`] only catches: the caller aborts the transaction.
+//! [`caught`] only catches: the caller rolls back the transaction, or
+//! a subtransaction around it.
 
 use std::panic::UnwindSafe;
 
@@ -131,9 +132,7 @@ pub(crate) fn isolated<T>(
     body: impl FnOnce() -> T + UnwindSafe
 ) -> Result<T, Caught> {
     let frame = begin();
-    let result = PgTryBuilder::new(|| Ok(body()))
-        .catch_others(|caught| Err(Caught::new(&caught)))
-        .execute();
+    let result = caught(body);
     end(frame, result.is_ok());
 
     result
@@ -148,16 +147,15 @@ pub(crate) fn rolled_back_caught<T>(
     body: impl FnOnce() -> T + UnwindSafe
 ) -> Result<T, Caught> {
     let frame = begin();
-    let result = PgTryBuilder::new(|| Ok(body()))
-        .catch_others(|caught| Err(Caught::new(&caught)))
-        .execute();
+    let result = caught(body);
     end(frame, false);
 
     result
 }
 
 /// Runs `body` and hands an ERROR back as `Err`, with no
-/// subtransaction: the caller must abort the transaction after one.
+/// subtransaction of its own: after one the caller must roll back
+/// the transaction, or a subtransaction around the call.
 pub(crate) fn caught<T>(
     body: impl FnOnce() -> T + UnwindSafe
 ) -> Result<T, Caught> {

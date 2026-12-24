@@ -102,7 +102,6 @@ use pgrx::prelude::*;
 use super::{
     buffer::{self, Image, Index, Lock, PageBuf, PageImage, corrupt},
     chain::{Chain, ChainRef, Walker},
-    distance,
     heap::{Heap, SplitRead, tid_of},
     metapage::{self, INVALID_BLOCK, MetaPage, SplitFields},
     metric::{Metric, exact_key, in_index_space},
@@ -1023,13 +1022,10 @@ fn lloyd(
         }
         smaller = n1.min(n2);
         let mean = |sum: &[f64], n: usize| -> Vec<f32> {
-            let mut c: Vec<f32> =
+            let c =
                 sum.iter().map(|s| (s / n as f64) as f32).collect();
-            if metric == Metric::Cosine {
-                distance::normalize(&mut c);
-            }
 
-            c
+            in_index_space(metric, c)
         };
         let (next1, next2) = (mean(&s1, n1), mean(&s2, n2));
         if next1 == c1 && next2 == c2 {

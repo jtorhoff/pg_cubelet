@@ -175,32 +175,13 @@ impl<'a> Groups<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::{metric::exact_distance, rng::SplitMix64};
+    use crate::engine::{
+        metric::exact_distance,
+        testkit::{random_rows, refs},
+    };
 
     const METRICS: [Metric; 3] =
         [Metric::L2, Metric::Cosine, Metric::Ip];
-
-    /// `n` random rows about `offset`.
-    fn random_rows(
-        seed: u64,
-        n: usize,
-        dim: usize,
-        offset: f32,
-    ) -> Vec<Vec<f32>> {
-        let mut rng = SplitMix64::new(seed);
-
-        (0..n)
-            .map(|_| {
-                (0..dim)
-                    .map(|_| rng.next_f32() * 2.0 - 1.0 + offset)
-                    .collect()
-            })
-            .collect()
-    }
-
-    fn refs(rows: &[Vec<f32>]) -> Vec<&[f32]> {
-        rows.iter().map(Vec::as_slice).collect()
-    }
 
     /// The nearest of `among` by exact distance, ties to the lower.
     fn nearest(

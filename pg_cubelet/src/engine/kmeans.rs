@@ -24,7 +24,7 @@ use super::{
     bounds::Bounds,
     distance::{self, BLOCK_ROWS},
     groups::{self, Groups},
-    metric::{Metric, exact_distance},
+    metric::{Metric, exact_distance, in_index_space},
     rng::SplitMix64,
 };
 
@@ -310,14 +310,13 @@ impl Training {
         );
         let n_lists = clamp_n_lists(n_lists, sample.len());
         let mut buf = vec![0f32; dim];
-        let mut centroids: Vec<Vec<f32>> = (0..n_lists)
-            .map(|i| sample.row(i, &mut buf).to_vec())
+        let centroids: Vec<Vec<f32>> = (0..n_lists)
+            .map(|i| {
+                let row = sample.row(i, &mut buf).to_vec();
+
+                in_index_space(metric, row)
+            })
             .collect();
-        if metric == Metric::Cosine {
-            for c in &mut centroids {
-                distance::normalize(c);
-            }
-        }
 
         Training {
             centroids,
@@ -512,7 +511,7 @@ fn nearest_centroid(
     centroids
         .iter()
         .enumerate()
-        .map(|(i, c)| (i, nan_last(exact_distance(metric, v, c))))
+        .map(|(i, c)| (i, nan_as_inf(exact_distance(metric, v, c))))
         .min_by(|(_, a), (_, b)| a.total_cmp(b))
         .expect("pg_cubelet: k-means centroids must be non-empty")
         .0
@@ -521,7 +520,7 @@ fn nearest_centroid(
 /// A large finite vector can overflow a distance to NaN (`inf -
 /// inf`), which must neither win nor panic the build: as `+inf`, it
 /// ranks last under `total_cmp` whatever its sign bit.
-pub(super) fn nan_last(d: f32) -> f32 {
+pub(super) fn nan_as_inf(d: f32) -> f32 {
     if d.is_nan() {
         f32::INFINITY
     } else {
@@ -709,7 +708,7 @@ impl<C: AsRef<[f32]>> Keyed<C> {
         row: &[f32],
         c: usize,
     ) -> f32 {
-        nan_last(exact_distance(
+        nan_as_inf(exact_distance(
             self.metric,
             row,
             self.centroids[c].as_ref(),
@@ -759,7 +758,7 @@ impl<C: AsRef<[f32]>> Keyed<C> {
     /// [`nearest_centroid`] has it, found fast: every centroid whose
     /// key ([`Self::each_keys`]), less twice its error bound, is
     /// within the best key plus twice its own, and any non-finite
-    /// one, is ranked by the exact distance ([`nan_last`]; ties to
+    /// one, is ranked by the exact distance ([`nan_as_inf`]; ties to
     /// the lower index). Usually that is one centroid.
     pub(super) fn nearest_rows(
         &self,
@@ -1155,6 +1154,7 @@ mod tests {
     use super::*;
     use crate::engine::bounds::tests::COMPARED;
     use crate::engine::distance::{TILE_COLS, TILE_ROWS};
+    use crate::engine::testkit::random_rows;
 
     fn make_clustered_data(seed: u64) -> Vec<Vec<f32>> {
         let mut rng = SplitMix64::new(seed);
@@ -1488,27 +1488,13 @@ mod tests {
         assert_eq!(batch_size(20, 71, 768, 3_072, 0), 20);
     }
 
-    fn random_rows(
-        seed: u64,
-        n: usize,
-        dim: usize,
-    ) -> Vec<Vec<f32>> {
-        let mut rng = SplitMix64::new(seed);
-
-        (0..n)
-            .map(|_| {
-                (0..dim).map(|_| rng.next_f32() * 2.0 - 1.0).collect()
-            })
-            .collect()
-    }
-
     /// The blocked search picks the centroid exact distances do: 37
     /// dimensions (a lane tail), 7 centroids (a short last group), 23
     /// rows (a short last tile).
     #[test]
     fn blocked_assignment_picks_the_exact_nearest_centroid() {
-        let rows = random_rows(1, 23, 37);
-        let centroids = random_rows(2, 7, 37);
+        let rows = random_rows(1, 23, 37, 0.0);
+        let centroids = random_rows(2, 7, 37, 0.0);
         let km = KMeans { centroids };
         let refs: Vec<&[f32]> =
             rows.iter().map(Vec::as_slice).collect();
@@ -1544,12 +1530,12 @@ mod tests {
     /// than one group.
     #[test]
     fn blocked_assignment_is_exact_for_any_centroid_count() {
-        let rows = random_rows(15, 9, 20);
+        let rows = random_rows(15, 9, 20, 0.0);
 
         for k in 1..=2 * TILE_COLS + 1 {
             assert_blocked_is_exact(
                 &rows,
-                random_rows(16, k, 20),
+                random_rows(16, k, 20, 0.0),
                 &format!("{k} centroids"),
             );
         }
@@ -1559,8 +1545,9 @@ mod tests {
     /// whole blocks, with a short last centroid group.
     #[test]
     fn blocked_assignment_is_exact_for_any_row_count() {
-        let rows = random_rows(17, 2 * BLOCK_ROWS + TILE_ROWS, 20);
-        let centroids = random_rows(18, TILE_COLS + 1, 20);
+        let rows =
+            random_rows(17, 2 * BLOCK_ROWS + TILE_ROWS, 20, 0.0);
+        let centroids = random_rows(18, TILE_COLS + 1, 20, 0.0);
 
         for n in 1..=rows.len() {
             assert_blocked_is_exact(
@@ -1576,14 +1563,9 @@ mod tests {
     /// decides.
     #[test]
     fn blocked_assignment_is_exact_far_from_the_origin() {
-        let shift = |v: Vec<Vec<f32>>| -> Vec<Vec<f32>> {
-            v.into_iter()
-                .map(|r| r.into_iter().map(|x| x + 1000.0).collect())
-                .collect()
-        };
         assert_blocked_is_exact(
-            &shift(random_rows(11, 40, 768)),
-            shift(random_rows(12, 25, 768)),
+            &random_rows(11, 40, 768, 1000.0),
+            random_rows(12, 25, 768, 1000.0),
             "offset 1000",
         );
     }
@@ -1593,11 +1575,11 @@ mod tests {
     /// the exact distance decides, NaN last, ties to the lower index.
     #[test]
     fn blocked_assignment_is_exact_for_overflow_and_zero_centroids() {
-        let mut rows = random_rows(13, 9, 16);
+        let mut rows = random_rows(13, 9, 16, 0.0);
         rows.push(vec![1e19; 16]);
         rows.push(vec![-1e19; 16]);
         rows.push(vec![0.0; 16]);
-        let mut centroids = random_rows(14, 4, 16);
+        let mut centroids = random_rows(14, 4, 16, 0.0);
         centroids.insert(1, vec![0.0; 16]);
         centroids.push(vec![0.0; 16]);
         centroids.push(vec![3e19; 16]);
@@ -1612,9 +1594,9 @@ mod tests {
     /// split across threads cannot change the index.
     #[test]
     fn a_row_is_assigned_alike_in_any_tile() {
-        let rows = random_rows(3, 11, 20);
+        let rows = random_rows(3, 11, 20, 0.0);
         let km = KMeans {
-            centroids: random_rows(4, 5, 20),
+            centroids: random_rows(4, 5, 20, 0.0),
         };
         let refs: Vec<&[f32]> =
             rows.iter().map(Vec::as_slice).collect();
@@ -1878,7 +1860,7 @@ mod tests {
     /// clusters empty and restart.
     #[test]
     fn iterations_train_as_comparing_every_centroid_does() {
-        let mut rows = random_rows(21, 1_500, 12);
+        let mut rows = random_rows(21, 1_500, 12, 0.0);
         // Copies: centroids that start equal leave empty clusters.
         for i in 0..300 {
             rows[i * 5] = rows[i % 7].clone();
@@ -1950,7 +1932,7 @@ mod tests {
     /// the parallelism, and below it as their nearest centroids do.
     #[test]
     fn a_step_over_many_lists_assigns_by_groups() {
-        let rows = random_rows(22, 3_000, 16);
+        let rows = random_rows(22, 3_000, 16, 0.0);
         let refs: Vec<&[f32]> =
             rows.iter().map(Vec::as_slice).collect();
         let (first, second) = refs.split_at(500);
@@ -2045,7 +2027,7 @@ mod tests {
         for (data, k) in [
             (make_clustered_data(1), 4),
             (make_larger_clustered_data(7), 16),
-            (random_rows(9, 2_000, 12), 30),
+            (random_rows(9, 2_000, 12, 0.0), 30),
         ] {
             let refs: Vec<&[f32]> =
                 data.iter().map(Vec::as_slice).collect();

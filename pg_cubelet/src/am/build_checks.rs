@@ -9,7 +9,12 @@ use pgrx::prelude::*;
 
 use crate::{
     catalog,
-    engine::{build::FilterSpec, filter::FilterKind, metric::Metric},
+    engine::{
+        build::FilterSpec,
+        cost::{TOASTED_DATUM_BYTES, datum_bytes},
+        filter::FilterKind,
+        metric::Metric,
+    },
     errors::{self, SqlError},
     opclass::VectorType,
     spi::format_sql,
@@ -310,7 +315,6 @@ fn validate_filter_column(
     })
 }
 
-const VECTOR_DATUM_HEADER_BYTES: usize = 8;
 const PLAIN_ROW_BUDGET_BYTES: usize = 8_000;
 
 /// The storage name to put in the notice when `STORAGE PLAIN` would
@@ -319,8 +323,6 @@ const PLAIN_ROW_BUDGET_BYTES: usize = 8_000;
 /// the datum is wide enough to be moved there (past
 /// [`TOASTED_DATUM_BYTES`]), and a PLAIN row still fits one page.
 /// MAIN stays inline already.
-///
-/// [`TOASTED_DATUM_BYTES`]: crate::engine::cost::TOASTED_DATUM_BYTES
 fn plain_storage_advice(
     storage: char,
     datum_bytes: usize,
@@ -330,18 +332,10 @@ fn plain_storage_advice(
         'e' => "EXTERNAL",
         _ => return None,
     };
-    let toasted = crate::engine::cost::TOASTED_DATUM_BYTES;
 
-    (datum_bytes > toasted && datum_bytes < PLAIN_ROW_BUDGET_BYTES)
+    (datum_bytes > TOASTED_DATUM_BYTES
+        && datum_bytes < PLAIN_ROW_BUDGET_BYTES)
         .then_some(name)
-}
-
-/// A `vector(dim)` or `halfvec(dim)` datum's bytes.
-fn datum_bytes(
-    dim: usize,
-    component_bytes: usize,
-) -> usize {
-    VECTOR_DATUM_HEADER_BYTES + component_bytes * dim
 }
 
 fn notice_if_plain_storage_would_help(

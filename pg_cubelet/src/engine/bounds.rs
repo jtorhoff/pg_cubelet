@@ -23,7 +23,7 @@ use std::thread;
 
 use super::{
     distance::{self, BLOCK_ROWS},
-    kmeans::{Keyed, Sample, nan_last},
+    kmeans::{Keyed, Sample, nan_as_inf},
     metric::{Metric, exact_distance},
 };
 
@@ -424,7 +424,7 @@ impl Moved<'_> {
         row: &[f32],
         list: usize,
     ) -> f32 {
-        nan_last(exact_distance(
+        nan_as_inf(exact_distance(
             self.chord.metric,
             row,
             &self.centroids[list],
@@ -435,7 +435,11 @@ impl Moved<'_> {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::engine::{kmeans::KMeans, rng::SplitMix64};
+    use crate::engine::{
+        kmeans::KMeans,
+        rng::SplitMix64,
+        testkit::{random_rows_from, refs},
+    };
 
     thread_local! {
         /// Centroids this thread compared rows with.
@@ -445,25 +449,6 @@ pub(super) mod tests {
 
     const METRICS: [Metric; 3] =
         [Metric::L2, Metric::Cosine, Metric::Ip];
-
-    fn random_rows(
-        rng: &mut SplitMix64,
-        n: usize,
-        dim: usize,
-        offset: f32,
-    ) -> Vec<Vec<f32>> {
-        (0..n)
-            .map(|_| {
-                (0..dim)
-                    .map(|_| rng.next_f32() * 2.0 - 1.0 + offset)
-                    .collect()
-            })
-            .collect()
-    }
-
-    fn refs(rows: &[Vec<f32>]) -> Vec<&[f32]> {
-        rows.iter().map(Vec::as_slice).collect()
-    }
 
     /// Each row's nearest centroid by exact distances, one by one.
     fn nearest(
@@ -525,7 +510,8 @@ pub(super) mod tests {
         {
             let measure = Chord::new(metric, dim);
             for i in 0..2_000 {
-                let mut pair = random_rows(&mut rng, 2, dim, 0.0);
+                let mut pair =
+                    random_rows_from(&mut rng, 2, dim, 0.0);
                 if i % 2 == 0 {
                     let near = 1e-3 * rng.next_f32();
                     for d in 0..dim {
@@ -560,7 +546,7 @@ pub(super) mod tests {
             .flat_map(|o| METRICS.into_iter().map(move |m| (o, m)))
         {
             let mut rng = SplitMix64::new(3);
-            let mut rows = random_rows(&mut rng, n, dim, offset);
+            let mut rows = random_rows_from(&mut rng, n, dim, offset);
             rows.push(vec![0.0; dim]);
             rows.push(vec![1e19; dim]);
             rows.push(vec![1e-22; dim]);
@@ -657,7 +643,7 @@ pub(super) mod tests {
     fn every_window_of_rows_is_assigned() {
         let mut rng = SplitMix64::new(9);
         let n = 2 * SORTED_ROWS + 500;
-        let rows = random_rows(&mut rng, n, 4, 0.0);
+        let rows = random_rows_from(&mut rng, n, 4, 0.0);
         let mut centroids = rows[..30].to_vec();
         for parallelism in [0, 3] {
             let mut bounds = Bounds::new(Metric::L2, 4, n, 30);
@@ -686,8 +672,8 @@ pub(super) mod tests {
     fn a_row_is_compared_with_moved_centroids_only() {
         for metric in [Metric::L2, Metric::Cosine] {
             let mut rng = SplitMix64::new(5);
-            let mut rows = random_rows(&mut rng, 500, 16, 0.0);
-            let mut first = random_rows(&mut rng, 20, 16, 0.0);
+            let mut rows = random_rows_from(&mut rng, 500, 16, 0.0);
+            let mut first = random_rows_from(&mut rng, 20, 16, 0.0);
             if metric == Metric::Cosine {
                 rows.iter_mut()
                     .chain(&mut first)
@@ -785,7 +771,7 @@ pub(super) mod tests {
     #[test]
     fn one_centroid_takes_every_row() {
         let mut rng = SplitMix64::new(6);
-        let rows = random_rows(&mut rng, 30, 8, 0.0);
+        let rows = random_rows_from(&mut rng, 30, 8, 0.0);
         let rows = refs(&rows);
         for metric in METRICS {
             let mut centroids = vec![rows[0].to_vec()];

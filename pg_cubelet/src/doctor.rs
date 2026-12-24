@@ -7,6 +7,7 @@
 use pgrx::{pg_sys, spi::Spi};
 
 use crate::{
+    catalog::extension_version,
     gucs::{AUTO_MAINTAIN, WORKER_ENABLED},
     engine::{features::Feature, metapage},
     opclass::{VectorType, opclass_names},
@@ -419,20 +420,6 @@ fn cpu_paths_check(paths: &CpuPaths) -> DoctorRow {
         format!("{detail}; {}", problems.join("; ")),
         Some(&hints.join("; ")),
     )
-}
-
-fn extension_version(name: &str) -> Option<String> {
-    Spi::get_one_with_args::<String>(
-        r#"
-            SELECT extversion
-            FROM pg_catalog.pg_extension
-            WHERE
-                extname = $1
-        "#,
-        &[name.into()],
-    )
-    .ok()
-    .flatten()
 }
 
 /// A mismatch is a `warn`, not an error: after a restart the new
