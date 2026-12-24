@@ -223,10 +223,8 @@ pub(crate) fn nearest(
     let mut found: Vec<(Candidate, usize)> = Vec::new();
     let mut below = f32::INFINITY;
     let pool = pool.max(1);
-    for (entry, _) in directory
-        .ranked(meta.metric, query)
-        .into_iter()
-        .take(probes)
+    for (entry, _) in
+        directory.ranked_first(meta.metric, query, probes)
     {
         check_for_interrupts();
         scorer.prepare(
@@ -321,9 +319,6 @@ impl IvfCont {
 
         let directory = cached_directory(index, meta);
 
-        // `n_lists` is about `sqrt(rows)`.
-        let ranked_lists = directory.ranked(meta.metric, &query);
-
         let Batch { pool, nprobe } = plan::batch(
             meta,
             pred.is_some(),
@@ -339,10 +334,11 @@ impl IvfCont {
         } else {
             usize::MAX
         };
-        let ranked = ranked_lists
-            .iter()
-            .map(|&(i, _)| (i as u32, directory.list_head(i)));
-        let lists = Lists::new(ranked, keep);
+        let ranked = directory
+            .ranked_first(meta.metric, &query, keep)
+            .into_iter()
+            .map(|(i, _)| (i as u32, directory.list_head(i)));
+        let lists = Lists::new(ranked, directory.n_live());
 
         IvfCont {
             meta: *meta,

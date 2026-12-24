@@ -8,7 +8,7 @@ use crate::engine::{
     cache::Directory,
     chain::Walker,
     heap::{Heap, tid_of},
-    metapage::{INVALID_BLOCK, MetaPage},
+    metapage::MetaPage,
     pages::Geometry,
 };
 
@@ -32,11 +32,7 @@ pub(super) fn mode_l_scan(
 ) -> Vec<(pg_sys::ItemPointerData, f32)> {
     let walker = Walker::new(index);
     let directory = cached_directory(index, meta);
-    record_lists_probed(
-        (0..directory.n_entries())
-            .filter(|&i| directory.list_head(i) != INVALID_BLOCK)
-            .count(),
-    );
+    record_lists_probed(directory.n_live());
     let geometry = walker.geometry(meta);
     let matches = matching_tids(&walker, &geometry, pred, &directory);
 
