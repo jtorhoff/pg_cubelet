@@ -84,7 +84,7 @@ fn am_handler(
     r.amcostestimate = Some(cost::amcostestimate);
     r.amoptions = Some(amoptions);
     r.amproperty = None;
-    r.ambuildphasename = None;
+    r.ambuildphasename = Some(ambuildphasename);
     r.amvalidate = Some(amvalidate);
     r.amadjustmembers = None;
     r.ambeginscan = Some(ambeginscan);
@@ -99,6 +99,16 @@ fn am_handler(
     r.amparallelrescan = None;
 
     r.into_pg_boxed()
+}
+
+/// The name `pg_stat_progress_create_index` shows for a build's
+/// subphase, null for a number no build reports. Postgres copies it.
+#[pg_guard]
+unsafe extern "C-unwind" fn ambuildphasename(
+    subphase: i64
+) -> *mut std::ffi::c_char {
+    crate::engine::build::subphase_name(subphase)
+        .map_or(std::ptr::null_mut(), |name| name.as_ptr().cast_mut())
 }
 
 /// Builds a native index (`engine::build::build_index`) after

@@ -29,7 +29,8 @@
 //! and sort, [`Budget::batch`]), and streams the rest through
 //! external sorts: the k-means sample past its first batch
 //! ([`SampleRows`]), then the records ([`Records`]). It runs in
-//! phases, each logged at `DEBUG1` with its wall time ([`Phases`]):
+//! phases, each shown in `pg_stat_progress_create_index` while it
+//! runs and logged at `DEBUG1` with its wall time ([`Phases`]):
 //! `count` (rows and live rows, from every block or random ones; a
 //! table that fits half the memory is held here), `sample` (the
 //! k-means and calibration rows, by place among the live rows),
@@ -42,8 +43,8 @@
 //! Each phase has its module: [`count`], [`train`] (`sample` and
 //! `kmeans`), [`encode`] (`scan`), [`write`] and [`calibration`].
 //! [`memory`] divides the setting, [`report`] holds what the build
-//! tells the user, [`phases`] the phase log and [`hooks`] the
-//! tests' levers.
+//! tells the user, [`phases`] the phases' names, progress and log
+//! and [`hooks`] the tests' levers.
 //!
 //! [`metapage::write`]: super::metapage::write
 //! [`kmeans::MIN_ROWS_PER_LIST`]: super::kmeans::MIN_ROWS_PER_LIST
@@ -78,7 +79,7 @@ use self::{
     count::count_rows,
     encode::encode,
     memory::Budget,
-    phases::Phases,
+    phases::{Phases, report_blocks},
     train::train,
     write::write_index,
 };
@@ -93,13 +94,14 @@ mod report;
 mod train;
 mod write;
 
-pub(crate) use self::write::empty_index;
+pub(crate) use self::{phases::subphase_name, write::empty_index};
 #[cfg(feature = "pg_test")]
 pub(crate) use self::hooks::{
     TEST_BATCH_ROWS, TEST_CANCEL_BATCHES, TEST_COUNT_BLOCKS,
     TEST_FIRST_DRAW, TEST_GROUPED_LISTS, TEST_HOLD_LIMIT,
     TEST_KEEP_ROWS, TEST_NEVER_HOLD, TEST_NO_HOLD_MEMORY,
-    TEST_OWN_SAMPLE, TEST_PAGE_ENTRIES, TEST_SORT_MEMORY,
+    TEST_OWN_SAMPLE, TEST_PAGE_ENTRIES, TEST_PROGRESS,
+    TEST_SORT_MEMORY,
 };
 #[cfg(feature = "pg_test")]
 pub(crate) use self::write::test_overwrite_directory_entry;
@@ -303,12 +305,15 @@ impl BuildCtx<'_> {
         read_row(row, alive, self.scan_filter())
     }
 
-    /// Scans the heap's `chosen` blocks, run by run.
+    /// Scans the heap's `chosen` blocks, run by run, reporting them
+    /// as Postgres does a whole table's.
     fn scan_chosen(
         &self,
         chosen: &[u32],
         each: &mut dyn FnMut(IndexRow<'_>, bool),
     ) {
+        let mut done = 0;
+        report_blocks(done, chosen.len());
         for (i, (start, count)) in
             runs(chosen).into_iter().enumerate()
         {
@@ -321,6 +326,8 @@ impl BuildCtx<'_> {
                 },
                 each,
             );
+            done += count as usize;
+            report_blocks(done, chosen.len());
             check_for_interrupts();
         }
     }
@@ -452,8 +459,14 @@ pub(crate) unsafe fn build_index(
     );
     let calibration =
         decide_calibration(&ctx, &counted, &plan, &trained);
-    let (encoded, pass) =
-        encode(&ctx, &trained.km, held, &calibration, &mut phases);
+    let (encoded, pass) = encode(
+        &ctx,
+        counted.rows,
+        &trained.km,
+        held,
+        &calibration,
+        &mut phases,
+    );
     let heap_rows = encoded.heap_rows;
     let written = write_index(
         &ctx,

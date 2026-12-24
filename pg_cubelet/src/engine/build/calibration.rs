@@ -19,7 +19,7 @@ use crate::engine::{
 
 use super::{
     BuildCtx, Counted, Plan, Trained, Written,
-    phases::Phases,
+    phases::{Phase, Phases},
     report::{
         report_calibration, report_fallback, retry_hint, vacuum_hint,
     },
@@ -288,6 +288,8 @@ pub(super) fn calibrate_written(
     plan: &Plan,
     phases: &mut Phases,
 ) {
+    // Its work is per probe count and pool, not per row.
+    phases.begin(Phase::Calibrate, 0);
     let Written {
         mut meta,
         heads,
@@ -345,5 +347,5 @@ pub(super) fn calibrate_written(
     meta.calib_recall = outcome.recall as f32;
     meta.calib_queries = plan.queries_source;
     metapage::rewrite(ctx.idx, &meta);
-    phases.end("calibrate");
+    phases.end();
 }

@@ -20,6 +20,11 @@ pg_pinecone's history.
   - The maintenance worker does it for a scheduled index once a fifth of its rows are new, searched or not. A
     `debt_threshold` of `'infinity'` leaves the index alone. It never runs a view or other code of the table's
     owner: with `calibration_queries` it cannot read, the index keeps its probe count.
+- **`pg_stat_progress_create_index` shows how far a build is.** Its `phase` was `building index` from start to end.
+  It now names what the build does (`counting rows`, `sampling rows`, `training k-means`, `assigning and encoding
+  rows`, `writing index pages`, `calibrating defaults`), with the table blocks read and the rows gone through where
+  the phase has them ([reference](docs/reference.md#native-engine-probe-count-pool-and-storage-plain)). The
+  maintenance worker's rebuilds show too.
 - **`cubelet.index_overread` is faster.** The deep search behind it sorted every list's candidates; it now keeps
   only those that can still be among the best.
 - **Calibration's pass over the table is about 3 times faster.** It took the exact distance of every row to every

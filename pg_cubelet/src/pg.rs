@@ -237,6 +237,33 @@ pub(crate) fn with_latest_snapshot<T>(body: impl FnOnce() -> T) -> T {
     out
 }
 
+/// Sets the `values`, each at its parameter (`PROGRESS_*`), of this
+/// backend's command progress report. Does nothing with
+/// `track_activities` off.
+pub(crate) fn update_progress<const N: usize>(
+    values: [(u32, i64); N]
+) {
+    let params = values.map(|(param, _)| {
+        assert!(
+            param < pg_sys::PGSTAT_NUM_PROGRESS_PARAM,
+            "pg_cubelet: no progress parameter {param}"
+        ); // internal
+
+        param as i32
+    });
+    let values = values.map(|(_, value)| value);
+
+    // SAFETY: writes this backend's own entry, at parameters it has;
+    // both arrays are `N` long.
+    unsafe {
+        pg_sys::pgstat_progress_update_multi_param(
+            N as i32,
+            params.as_ptr(),
+            values.as_ptr(),
+        );
+    }
+}
+
 /// This backend's command progress report (`pg_stat_progress_*`), to
 /// begin again after a subtransaction's rollback, which ends it.
 pub(crate) struct Progress {
@@ -263,6 +290,15 @@ impl Progress {
                     params: (*entry).st_progress_param,
                 })
         }
+    }
+
+    /// TEST-ONLY: the value at `param` (`PROGRESS_*`).
+    #[cfg(feature = "pg_test")]
+    pub(crate) fn param(
+        &self,
+        param: u32,
+    ) -> i64 {
+        self.params[param as usize]
     }
 
     pub(crate) fn begin_again(&self) {

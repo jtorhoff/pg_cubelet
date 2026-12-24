@@ -772,9 +772,8 @@ pub(crate) enum ScanRange {
     /// Every block, in any order (a synchronized scan may start
     /// mid-table), reported to `pg_stat_progress_create_index`.
     Table,
-    /// Every block, in block order, reported as `Table` is if
-    /// `progress`.
-    InOrder { progress: bool },
+    /// Every block, in block order, reported as `Table` is.
+    InOrder,
     /// `count` blocks from `start`, in block order, unreported. A
     /// pass of many such scans counts as one in `seq_scan`
     /// (`pg_stat_all_tables`): its `first`.
@@ -854,8 +853,8 @@ pub(crate) unsafe fn build_scan(
             ScanRange::Table => {
                 (true, true, 0, pg_sys::InvalidBlockNumber)
             }
-            ScanRange::InOrder { progress } => {
-                (false, progress, 0, pg_sys::InvalidBlockNumber)
+            ScanRange::InOrder => {
+                (false, true, 0, pg_sys::InvalidBlockNumber)
             }
             ScanRange::Blocks { start, count, .. } => {
                 (false, false, start, count)

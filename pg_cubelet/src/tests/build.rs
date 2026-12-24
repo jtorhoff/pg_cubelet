@@ -83,6 +83,246 @@ fn build_logs_phases_at_debug1() {
     assert!(clustered[0].contains(" GB; peak "), "{clustered:?}");
 }
 
+/// What `pg_stat_progress_create_index` said of one phase of a
+/// build.
+struct PhaseShown {
+    name: String,
+    /// `[blocks_total, blocks_done, tuples_total, tuples_done]` after
+    /// each change.
+    shown: Vec<[i64; 4]>,
+}
+
+impl PhaseShown {
+    /// Its name and what it ended on.
+    fn end(&self) -> (&str, [i64; 4]) {
+        (&self.name, *self.shown.last().expect("a report"))
+    }
+
+    /// Whether it showed some of its blocks done, not yet all.
+    fn blocks_partway(&self) -> bool {
+        self.shown.iter().any(|&[all, n, ..]| 0 < n && n < all)
+    }
+
+    /// Whether it showed some of its rows done, not yet all.
+    fn rows_partway(&self) -> bool {
+        self.shown.iter().any(|&[.., all, n]| 0 < n && n < all)
+    }
+}
+
+/// The phases, in order, of a build on `table`. The rows and blocks
+/// done never fell in one nor passed their totals.
+fn build_progress(
+    table: &str,
+    threshold: u32,
+) -> Vec<PhaseShown> {
+    crate::engine::build::TEST_PROGRESS.set(Some(Vec::new()));
+    run_fmt(
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops) WITH (small_n_threshold = %L, seed = 9)",
+        &[&format!("{table}_idx"), &table, &threshold],
+    );
+    let log = crate::engine::build::TEST_PROGRESS.take().unwrap();
+    run_fmt("DROP INDEX %I", &[&format!("{table}_idx")]);
+
+    let mut phases: Vec<(i64, Vec<[i64; 4]>)> = Vec::new();
+    for report in &log {
+        let subphase =
+            report.param(pg_sys::PROGRESS_CREATEIDX_SUBPHASE);
+        let now = [
+            pg_sys::PROGRESS_SCAN_BLOCKS_TOTAL,
+            pg_sys::PROGRESS_SCAN_BLOCKS_DONE,
+            pg_sys::PROGRESS_CREATEIDX_TUPLES_TOTAL,
+            pg_sys::PROGRESS_CREATEIDX_TUPLES_DONE,
+        ]
+        .map(|param| report.param(param));
+        assert!(now[1] <= now[0] && now[3] <= now[2], "{now:?}");
+        match phases.last_mut() {
+            Some((last, shown)) if *last == subphase => {
+                let was = shown[shown.len() - 1];
+                assert!(
+                    was[1] <= now[1] && was[3] <= now[3],
+                    "{was:?}, then {now:?}"
+                );
+                shown.push(now);
+            }
+            _ => phases.push((subphase, vec![now])),
+        }
+    }
+
+    phases
+        .into_iter()
+        .map(|(subphase, shown)| {
+            let name = Spi::get_one_with_args::<String>(
+                r#"
+                    SELECT pg_indexam_progress_phasename(oid, $1)
+                    FROM pg_am
+                    WHERE
+                        amname = 'cubelet'
+                "#,
+                &[subphase.into()],
+            )
+            .expect("the phase's name")
+            .expect("a name");
+
+            PhaseShown { name, shown }
+        })
+        .collect()
+}
+
+/// What each of `phases` ended on.
+fn ends(phases: &[PhaseShown]) -> Vec<(&str, [i64; 4])> {
+    phases.iter().map(PhaseShown::end).collect()
+}
+
+/// A build shows each phase in `pg_stat_progress_create_index`, with
+/// the blocks and rows it is through: some of them on its way and
+/// all at its end, from a table held in memory and one read again,
+/// a count of a few random blocks included.
+#[pg_test]
+fn a_build_reports_its_progress() {
+    install_am_opclasses();
+    let table = "build_progress";
+    let n = 5_000;
+    stream_table(table, 32, n as usize);
+    let blocks = Spi::get_one_with_args::<i64>(
+        "SELECT pg_relation_size($1::REGCLASS) / 8192",
+        &[table.into()],
+    )
+    .expect("the table's size")
+    .unwrap();
+    assert!(blocks > 20, "{blocks} blocks");
+
+    assert_eq!(
+        ends(&build_progress(table, 100)),
+        [
+            ("counting rows", [blocks, blocks, 0, 0]),
+            ("sampling rows", [0, 0, n, n]),
+            ("training k-means", [0, 0, n, n]),
+            ("assigning and encoding rows", [0, 0, n, n]),
+            ("writing index pages", [0, 0, n, n]),
+            ("calibrating defaults", [0; 4]),
+        ],
+        "held"
+    );
+    assert_eq!(
+        ends(&build_progress(table, 10_000)),
+        [
+            ("counting rows", [blocks, blocks, 0, 0]),
+            ("assigning and encoding rows", [0, 0, n, n]),
+            ("writing index pages", [0, 0, n, n]),
+        ],
+        "a flat index"
+    );
+
+    // Batches of about 1,500 rows, and the table is not held.
+    Spi::run("SET cubelet.build_work_mem = '1MB'").expect("set");
+    crate::engine::build::TEST_NEVER_HOLD.set(true);
+    let streamed = build_progress(table, 100);
+    crate::engine::build::TEST_COUNT_BLOCKS.set(Some(10));
+    let drawn = build_progress(table, 100);
+    crate::engine::build::TEST_COUNT_BLOCKS.set(None);
+    crate::engine::build::TEST_NEVER_HOLD.set(false);
+    assert_eq!(
+        ends(&streamed),
+        [
+            ("counting rows", [blocks, blocks, 0, 0]),
+            ("sampling rows", [blocks, blocks, n, n]),
+            ("training k-means", [0, 0, n, n]),
+            ("assigning and encoding rows", [blocks, blocks, n, n]),
+            ("writing index pages", [0, 0, n, n]),
+            ("calibrating defaults", [0; 4]),
+        ],
+        "streamed"
+    );
+    for phase in [&streamed[3], &streamed[4]] {
+        assert!(phase.rows_partway(), "{}", phase.name);
+    }
+
+    let [.., seen] = drawn[1].end().1;
+    assert!((1..n).contains(&seen), "{seen} rows drawn");
+    assert_eq!(
+        ends(&drawn[..3]),
+        [
+            ("counting rows", [10, 10, 0, 0]),
+            ("sampling rows", [10, 10, seen, seen]),
+            ("training k-means", [0, 0, seen, seen]),
+        ]
+    );
+    assert!(drawn[0].blocks_partway(), "{:?}", drawn[0].shown);
+}
+
+/// K-means shows the rows of each batch as it is through with it;
+/// the sample is of the live rows, the index of all.
+#[pg_test]
+fn a_build_reports_each_batch_of_its_sample() {
+    install_am_opclasses();
+    let table = "build_progress_batches";
+    stream_table(table, 32, 5_000);
+    run_fmt("DELETE FROM %I WHERE id <= 500", &[&table]);
+    crate::engine::build::TEST_BATCH_ROWS.set(Some(2_000));
+    let phases = build_progress(table, 100);
+    crate::engine::build::TEST_BATCH_ROWS.set(None);
+
+    let mut trained = phases[2].shown.clone();
+    trained.dedup();
+    assert_eq!(
+        trained,
+        [0, 2_000, 4_000, 4_500].map(|done| [0, 0, 4_500, done])
+    );
+    assert_eq!(
+        [phases[1].end(), phases[3].end()],
+        [
+            ("sampling rows", [0, 0, 4_500, 4_500]),
+            ("assigning and encoding rows", [0, 0, 5_000, 5_000]),
+        ]
+    );
+}
+
+/// Where the count's estimate falls short of the rows, their total
+/// grows with those done. All but the last block or two hold one
+/// row, which leaves no room for another; the count draws two.
+#[pg_test]
+fn a_builds_progress_outgrows_a_low_estimate() {
+    install_am_opclasses();
+    let table = "build_progress_low";
+    run_fmt(
+        r#"
+            CREATE TABLE %I (
+                embedding VECTOR(16),
+                pad TEXT STORAGE PLAIN
+            );
+
+            INSERT INTO %I
+            SELECT
+                array_fill(g, ARRAY[16])::VECTOR(16),
+                CASE WHEN g <= 400 THEN REPEAT('x', 8040) END
+            FROM GENERATE_SERIES(1, 460) AS g
+        "#,
+        &[&table, &table],
+    );
+    let blocks = Spi::get_one_with_args::<i64>(
+        "SELECT pg_relation_size($1::REGCLASS) / 8192",
+        &[table.into()],
+    )
+    .expect("the table's size")
+    .unwrap();
+    assert!((401..=402).contains(&blocks), "{blocks} blocks");
+    crate::engine::build::TEST_COUNT_BLOCKS.set(Some(2));
+    let phases = build_progress(table, 10_000);
+    crate::engine::build::TEST_COUNT_BLOCKS.set(None);
+
+    let [_, encoded, _] = &phases[..] else {
+        panic!("a flat index's phases: {:?}", ends(&phases));
+    };
+    let [_, _, estimate, _] = encoded.shown[0];
+    assert_eq!(estimate, blocks, "premise: a row a block drawn");
+    let (name, [_, _, total, done]) = encoded.end();
+    assert_eq!(
+        (name, total, done),
+        ("assigning and encoding rows", 460, 460)
+    );
+}
+
 /// `table` of `n` clustered `vector(dim)` rows and a `tenant`,
 /// every row live.
 fn stream_table(
@@ -2847,11 +3087,11 @@ fn a_failed_builds_hint_names_what_to_run_again() {
     }
 }
 
-/// A build that holds the table reads it once, in its count, and
-/// reports that scan; one that streams it does not report its count,
-/// as it scans the table again. A view of queries looks in between.
+/// `pg_stat_progress_create_index` shows the count and its scan of
+/// the table, whether the build holds the rows it reads or streams
+/// the table again. A view of queries looks right after it.
 #[pg_test]
-fn a_held_build_reports_its_heap_scan() {
+fn the_progress_view_shows_the_count() {
     install_am_opclasses();
     let table = "stream_progress";
     stream_table(table, 32, 2_000);
@@ -2862,8 +3102,10 @@ fn a_held_build_reports_its_heap_scan() {
                 AS $$
             BEGIN
                 PERFORM pg_stat_clear_snapshot();
-                RAISE NOTICE 'scanned %%', (
-                    SELECT blocks_done || ' of ' || blocks_total
+                RAISE NOTICE '%%', (
+                    SELECT
+                        phase || ', ' || blocks_done || ' of '
+                            || blocks_total
                     FROM pg_stat_progress_create_index
                     WHERE pid = pg_backend_pid()
                 );
@@ -2889,10 +3131,10 @@ fn a_held_build_reports_its_heap_scan() {
     .expect("a size");
     // `emit_log_hook` sees only what passes `log_min_messages`.
     Spi::run("SET log_min_messages = notice").expect("set level");
-    for (never_hold, want) in [
-        (false, format!("scanned {blocks} of {blocks}")),
-        (true, "scanned 0 of 0".to_string()),
-    ] {
+    let want = format!(
+        "building index: counting rows, {blocks} of {blocks}"
+    );
+    for never_hold in [false, true] {
         crate::engine::build::TEST_NEVER_HOLD.set(never_hold);
         let create = format_sql(
             "CREATE INDEX %I ON %I USING cubelet (embedding \

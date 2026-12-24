@@ -3,7 +3,7 @@
 //! feature.
 
 #[cfg(feature = "pg_test")]
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 #[cfg(feature = "pg_test")]
 use pgrx::prelude::*;
@@ -59,6 +59,21 @@ thread_local! {
     /// page's entry count, as if the disk had changed it.
     pub(crate) static TEST_PAGE_ENTRIES: Cell<Option<(u32, u32)>> =
         const { Cell::new(None) };
+    /// TEST-ONLY: if set, takes the backend's progress report after
+    /// each change the build makes to it and at each phase's end.
+    pub(crate) static TEST_PROGRESS:
+        RefCell<Option<Vec<crate::pg::Progress>>> =
+        const { RefCell::new(None) };
+}
+
+/// TEST-ONLY: adds the progress report to [`TEST_PROGRESS`].
+pub(super) fn test_log_progress() {
+    #[cfg(feature = "pg_test")]
+    TEST_PROGRESS.with_borrow_mut(|log| {
+        if let Some(log) = log {
+            log.extend(crate::pg::Progress::now());
+        }
+    });
 }
 
 pub(super) fn never_hold() -> bool {
