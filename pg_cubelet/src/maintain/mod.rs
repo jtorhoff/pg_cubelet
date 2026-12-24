@@ -54,10 +54,14 @@
 //! ([`drop_copies`]).
 //!
 //! ## Trigger
-//! A clustered index is due once its searches have read as much in
-//! excess of a fresh index's as a rebuild costs ([`debt`]).
-//! [`index_drift`] is reported, not a trigger: writes alone cost
-//! nothing.
+//! A round rebuilds by size: a flat index as above, and one with
+//! lists as it grows past a size of `cubelet.auto_rebuild_at`
+//! ([`list_growth`]). It rebuilds none much larger than those
+//! ([`Grown::TooLarge`]), nor one that is due because its searches
+//! have read as much in excess of a fresh index's as a rebuild
+//! costs ([`debt`]): of both it warns (`table::warn_due`), and the
+//! owner picks the time. [`index_drift`] is reported, not a trigger:
+//! an update counts there as a new row.
 //!
 //! Between rebuilds a check measures the probe count anew as rows
 //! come in ([`recalibrate`]).
@@ -113,7 +117,9 @@ use crate::{
         metapage::{self, FlatRows},
         options,
     },
-    errors, pg,
+    errors,
+    gucs::RebuildSizes,
+    pg,
 };
 
 /// 42809: `idx` is not a pg_cubelet access-method index.
@@ -174,6 +180,27 @@ pub(crate) struct FlatGrowth {
     /// By the table's statistics, which can be stale: whether it
     /// holds the threshold's worth of vectors ([`holds_lists`]).
     counted: Option<bool>,
+    /// Whether the worker rebuilds an index of its size
+    /// ([`RebuildSizes::allow`]).
+    allowed: bool,
+}
+
+/// An index that grew to where a rebuild is due.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Grown {
+    Rebuild,
+    /// Larger than the worker rebuilds: the owner's to do.
+    TooLarge,
+}
+
+impl Grown {
+    fn of(allowed: bool) -> Self {
+        if allowed {
+            Grown::Rebuild
+        } else {
+            Grown::TooLarge
+        }
+    }
 }
 
 impl FlatGrowth {
@@ -183,12 +210,18 @@ impl FlatGrowth {
         self.outgrown && self.counted == Some(true)
     }
 
-    /// Whether a round rebuilds the index once it is scheduled and
-    /// due: not before the first count, which keeps rebuilds that
-    /// stay flat a threshold's worth of inserts apart whatever the
-    /// statistics say, nor against the second.
-    pub(crate) fn rebuilds(self) -> bool {
-        self.outgrown && self.counted != Some(false)
+    /// Whether the index is due for a rebuild once scheduled: not
+    /// before the first count, which keeps rebuilds that stay flat a
+    /// threshold's worth of inserts apart whatever the statistics
+    /// say, nor against the second.
+    pub(crate) fn grown(self) -> Option<Grown> {
+        (self.outgrown && self.counted != Some(false))
+            .then(|| Grown::of(self.allowed))
+    }
+
+    /// Whether a round schedules the index and rebuilds it too.
+    pub(crate) fn rebuilds_unasked(self) -> bool {
+        self.schedules() && self.allowed
     }
 }
 
@@ -220,16 +253,79 @@ fn growth_of(
     rows: FlatRows,
 ) -> FlatGrowth {
     let rebuilds_under = options::effective(index).small_n_threshold;
-    let table = index.table_oid();
+    let vectors = vectors_by_statistics(index);
+    let now = u64::from(rows.built) + u64::from(rows.inserted);
 
     FlatGrowth {
         outgrown: outgrew(rows, rebuilds_under),
-        counted: holds_lists(
-            pg::row_estimate(table),
-            pg::null_fraction(table, index.vector_attnum()),
-            rebuilds_under,
-        ),
+        counted: vectors.map(|v| holds_lists(v, rebuilds_under)),
+        allowed: RebuildSizes::current()
+            .allow(rows_held(now, vectors)),
     }
+}
+
+/// The rows of `index`'s table with a vector, by its statistics.
+/// `None` without a row count. A column without statistics (`SET
+/// STATISTICS 0` keeps none) counts as all vectors: the index's own
+/// count still spaces the rebuilds.
+fn vectors_by_statistics(index: Index) -> Option<f64> {
+    let table = index.table_oid();
+    let nulls = pg::null_fraction(table, index.vector_attnum());
+
+    pg::row_estimate(table)
+        .map(|rows| rows * (1.0 - nulls.unwrap_or(0.0)))
+}
+
+/// The rows an index holds: those it `counted`, among them rows
+/// deleted or rolled back since, or fewer by the statistics.
+fn rows_held(
+    counted: u64,
+    vectors: Option<f64>,
+) -> u64 {
+    vectors.map_or(counted, |vectors| counted.min(vectors as u64))
+}
+
+/// Whether `index`, built with lists, has grown past a size of
+/// `cubelet.auto_rebuild_at` since ([`RebuildSizes::passed`]).
+fn list_growth(
+    index: Index,
+    meta: &metapage::MetaPage,
+) -> Option<Grown> {
+    #[cfg(feature = "pg_test")]
+    if test_marked(index) {
+        return Some(Grown::Rebuild);
+    }
+    let sizes = RebuildSizes::current();
+    let built = u64::from(meta.total_vectors);
+    let inserted =
+        u64::from(metapage::read_inserted_count_fresh(index));
+    let rows =
+        rows_held(built + inserted, vectors_by_statistics(index));
+
+    sizes
+        .passed(built, rows)
+        .then(|| Grown::of(sizes.allow(rows)))
+}
+
+/// TEST-ONLY: whether `tests::owe` marked this file of `index` as one
+/// that grew past a size, which takes a large table.
+#[cfg(feature = "pg_test")]
+fn test_marked(index: Index) -> bool {
+    Spi::get_one_with_args::<bool>(
+        r#"
+            SELECT EXISTS (
+                SELECT 1
+                FROM cubelet.index_maintenance
+                WHERE
+                    index_relid::OID = $1
+                    AND ledger_file = $2
+                    AND debt = 1E18
+            )
+        "#,
+        &[index.oid().into(), index.relfilenode().into()],
+    )
+    .expect("the test's mark")
+    .unwrap()
 }
 
 /// Asks for a round now (`wake`) if one could schedule `index`, a
@@ -243,7 +339,7 @@ pub(crate) fn wake_for_outgrown(
 ) {
     if crate::gucs::AUTO_MAINTAIN.get()
         && !index.is_temporary()
-        && growth_of(index, rows).schedules()
+        && growth_of(index, rows).rebuilds_unasked()
     {
         crate::worker::wake::request_round();
     }
@@ -267,20 +363,14 @@ fn outgrew(
         && now >= u64::from(rebuilds_under)
 }
 
-/// Whether a table of about `rows` rows, the fraction `nulls` of
-/// them without a vector, which a build passes over, holds enough
-/// for a build under `small_n_threshold` to make lists
-/// (`build::plan_calibration`). `None` without a row count. A
-/// column without statistics (`SET STATISTICS 0` keeps none) counts
-/// as all vectors: the index's own count still spaces the rebuilds.
+/// Whether a table of about `vectors` rows with a vector (a build
+/// passes over the others) holds enough for a build under
+/// `small_n_threshold` to make lists (`build::plan_calibration`).
 fn holds_lists(
-    rows: Option<f64>,
-    nulls: Option<f64>,
+    vectors: f64,
     small_n_threshold: u32,
-) -> Option<bool> {
-    let vectors = rows? * (1.0 - nulls.unwrap_or(0.0));
-
-    Some(vectors >= 1.0 && vectors >= f64::from(small_n_threshold))
+) -> bool {
+    vectors >= 1.0 && vectors >= f64::from(small_n_threshold)
 }
 
 /// [`Drift`] with `total = total_vectors + inserted` and
@@ -325,25 +415,17 @@ pub(super) fn compute_drift(
 #[cfg(test)]
 mod tests {
     use super::{
-        Drift, FlatGrowth, FlatRows, drift_from_counts, holds_lists,
-        outgrew,
+        Drift, FlatGrowth, FlatRows, Grown, drift_from_counts,
+        holds_lists, outgrew, rows_held,
     };
 
     #[test]
     fn a_table_holds_lists_by_its_rows_with_a_vector() {
-        let holds = |rows, nulls| holds_lists(rows, nulls, 1_000);
-        assert_eq!(holds(Some(1_000.0), Some(0.0)), Some(true));
-        assert_eq!(holds(Some(999.0), Some(0.0)), Some(false));
-        assert_eq!(holds(Some(4_000.0), Some(0.75)), Some(true));
-        assert_eq!(holds(Some(5_000.0), Some(0.9)), Some(false));
-        // Never counted; a column that keeps no statistics.
-        assert_eq!(holds(None, None), None);
-        assert_eq!(holds(None, Some(0.0)), None);
-        assert_eq!(holds(Some(1_000.0), None), Some(true));
-        assert_eq!(holds(Some(999.0), None), Some(false));
+        assert!(holds_lists(1_000.0, 1_000));
+        assert!(!holds_lists(999.0, 1_000));
         // No rows build flat under any threshold.
-        assert_eq!(holds_lists(Some(1.0), Some(0.0), 0), Some(true));
-        assert_eq!(holds_lists(Some(0.0), Some(0.0), 0), Some(false));
+        assert!(holds_lists(1.0, 0));
+        assert!(!holds_lists(0.0, 0));
     }
 
     #[test]
@@ -370,17 +452,38 @@ mod tests {
 
     #[test]
     fn a_round_schedules_on_both_counts_and_rebuilds_on_the_first() {
-        let growth =
-            |outgrown, counted| FlatGrowth { outgrown, counted };
+        let growth = |outgrown, counted| FlatGrowth {
+            outgrown,
+            counted,
+            allowed: true,
+        };
+        let rebuild = Some(Grown::Rebuild);
         assert!(growth(true, Some(true)).schedules());
         assert!(!growth(true, None).schedules());
         assert!(!growth(true, Some(false)).schedules());
         assert!(!growth(false, Some(true)).schedules());
 
-        assert!(growth(true, Some(true)).rebuilds());
-        assert!(growth(true, None).rebuilds());
-        assert!(!growth(true, Some(false)).rebuilds());
-        assert!(!growth(false, Some(true)).rebuilds());
+        assert_eq!(growth(true, Some(true)).grown(), rebuild);
+        assert_eq!(growth(true, None).grown(), rebuild);
+        assert_eq!(growth(true, Some(false)).grown(), None);
+        assert_eq!(growth(false, Some(true)).grown(), None);
+
+        // Too large to rebuild, it is scheduled to be warned of.
+        let large = FlatGrowth {
+            allowed: false,
+            ..growth(true, Some(true))
+        };
+        assert_eq!(large.grown(), Some(Grown::TooLarge));
+        assert!(large.schedules() && !large.rebuilds_unasked());
+        assert!(growth(true, Some(true)).rebuilds_unasked());
+    }
+
+    /// Deleted rows are in the index's count until its next build.
+    #[test]
+    fn an_index_holds_no_more_rows_than_the_statistics_say() {
+        assert_eq!(rows_held(100, None), 100);
+        assert_eq!(rows_held(100, Some(40.5)), 40);
+        assert_eq!(rows_held(100, Some(400.0)), 100);
     }
 
     fn counted(

@@ -5,7 +5,12 @@
 
 use std::ffi::{CStr, CString};
 
-use pgrx::pg_sys;
+use pgrx::{
+    guc::{GucContext, GucFlags, GucRegistry, GucSetting},
+    pg_sys,
+};
+
+use crate::gucs::RebuildSizes;
 
 /// The calling role (`GetUserId`).
 pub(crate) fn current_user() -> pg_sys::Oid {
@@ -731,6 +736,72 @@ pub(crate) fn schema_name(namespace: pg_sys::Oid) -> Option<String> {
     // SAFETY: a syscache lookup by OID returning a palloc'd copy or
     // null.
     unsafe { take_cstring(pg_sys::get_namespace_name(namespace)) }
+}
+
+/// Registers `cubelet.auto_rebuild_at`, `Userset`, with a check of
+/// its value: Postgres refuses one that is no list of sizes (22023),
+/// in a configuration file too.
+pub(crate) fn define_rebuild_sizes_guc(
+    name: &'static CStr,
+    short: &'static CStr,
+    long: &'static CStr,
+    setting: &'static GucSetting<Option<CString>>,
+) {
+    // SAFETY: the hook is of the type Postgres calls.
+    unsafe {
+        GucRegistry::define_string_guc_with_hooks(
+            name,
+            short,
+            long,
+            setting,
+            GucContext::Userset,
+            GucFlags::default(),
+            Some(check_rebuild_sizes),
+            None,
+            None,
+        )
+    }
+}
+
+/// The check hook of [`define_rebuild_sizes_guc`].
+///
+/// # Safety
+/// Called by Postgres: `newval` points at the new value, null or
+/// NUL-terminated.
+#[pgrx::pg_guard]
+unsafe extern "C-unwind" fn check_rebuild_sizes(
+    newval: *mut *mut std::ffi::c_char,
+    _extra: *mut *mut std::ffi::c_void,
+    _source: pg_sys::GucSource::Type,
+) -> bool {
+    // SAFETY: the caller's.
+    let list = unsafe {
+        let list = *newval;
+        if list.is_null() {
+            return true;
+        }
+
+        CStr::from_ptr(list)
+    };
+    let valid = list
+        .to_str()
+        .is_ok_and(|list| RebuildSizes::parse(list).is_some());
+    if !valid {
+        // SAFETY: a backend global Postgres reads after a refusal,
+        // set to a copy in its error context, as GUC_check_errdetail
+        // does.
+        unsafe {
+            pg_sys::GUC_check_errdetail_string =
+                pg_sys::MemoryContextStrdup(
+                    pg_sys::ErrorContext,
+                    c"It takes row counts above 0, separated by \
+                      commas, or nothing."
+                        .as_ptr(),
+                );
+        }
+    }
+
+    valid
 }
 
 /// `relid`'s `(schema, name)`, `None` for a relation dropped

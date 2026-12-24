@@ -11,7 +11,7 @@ use crate::{
     gucs::{AUTO_MAINTAIN, WORKER_ENABLED},
     engine::{features::Feature, metapage},
     opclass::{VectorType, opclass_names},
-    maintain::{FlatGrowth, flat_growth},
+    maintain::{FlatGrowth, Grown, flat_growth},
     worker::{self, LeftOut},
 };
 
@@ -66,6 +66,14 @@ pub(crate) fn doctor() -> Vec<DoctorRow> {
     let outgrown: &[String] =
         indexes.as_ref().map_or(&[], |i| i.outgrown.as_slice());
     let auto_maintain = AUTO_MAINTAIN.get();
+    // The rebuilds the worker leaves to the owners.
+    let too_large: &[String] =
+        indexes.as_ref().map_or(&[], |i| i.too_large.as_slice());
+    let due = if auto_maintain {
+        rebuilds_due(too_large, &schedules.due)
+    } else {
+        Vec::new()
+    };
     // `None`: this role cannot see whether anything is scheduled.
     let needs_worker = if !auto_maintain {
         Some(false)
@@ -117,7 +125,7 @@ pub(crate) fn doctor() -> Vec<DoctorRow> {
             outgrown,
         ),
     });
-    rows.push(maintenance_check(&schedules, auto_maintain));
+    rows.push(maintenance_check(&schedules, auto_maintain, &due));
     rows.push(cpu_paths_check(&CpuPaths::read()));
 
     rows
@@ -593,6 +601,8 @@ struct Indexes {
     /// statistics: the worker schedules it, or rebuilds it if
     /// scheduled.
     outgrown: Vec<String>,
+    /// As those, but larger than the worker rebuilds.
+    too_large: Vec<String>,
 }
 
 /// An index [`Indexes::read`] lists: its oid, quoted
@@ -715,8 +725,14 @@ impl Indexes {
                     } => (readable, may_read, uncalibrated, outgrown),
                 };
             indexes.total += 1;
-            if outgrown {
-                indexes.outgrown.push(name.clone());
+            match outgrown {
+                Some(Grown::Rebuild) => {
+                    indexes.outgrown.push(name.clone())
+                }
+                Some(Grown::TooLarge) => {
+                    indexes.too_large.push(name.clone())
+                }
+                None => {}
             }
             if !readable {
                 indexes.unreadable.push(name)
@@ -749,7 +765,7 @@ enum Seen {
         may_read: bool,
         uncalibrated: bool,
         /// What the worker schedules.
-        outgrown: bool,
+        outgrown: Option<Grown>,
     },
 }
 
@@ -777,10 +793,20 @@ impl Seen {
         ) == Some(true);
         let uncalibrated =
             may_read && metapage::peek_too_few_live(open.index());
-        let outgrown = valid
-            && !open.index().is_temporary()
-            && flat_growth(open.index())
-                .is_some_and(FlatGrowth::schedules);
+        let outgrown = (valid && !open.index().is_temporary())
+            .then(|| flat_growth(open.index()))
+            .flatten()
+            .filter(|growth| growth.schedules())
+            .and_then(FlatGrowth::grown)
+            // Whether it is too large goes by the caller's own
+            // setting, which would tell them its rows.
+            .map(|grown| {
+                if may_read {
+                    grown
+                } else {
+                    Grown::Rebuild
+                }
+            });
 
         Seen::Read {
             readable,
@@ -903,7 +929,7 @@ fn calibration_check(indexes: Result<&Indexes, &str>) -> DoctorRow {
     warn("calibration", detail.join("; "), &hint.join("; "))
 }
 
-/// The worker runs scheduled maintenance and schedules the flat
+/// The worker runs scheduled maintenance and rebuilds the flat
 /// indexes that are `outgrown`, so a stopped launcher matters only
 /// while there is either and `cubelet.auto_maintain` is on (the
 /// default).
@@ -1016,6 +1042,9 @@ struct Schedules {
     /// `None`: the role cannot read the table.
     count: Option<i64>,
     parked: Vec<String>,
+    /// Those the worker warned are due and that were not rebuilt
+    /// since: quoted `schema.index`.
+    due: Vec<String>,
     /// Whether `track_counts` is off, here or by the setting of a
     /// database or role: searches run up no debt.
     uncounted: bool,
@@ -1057,6 +1086,36 @@ impl Schedules {
                         FROM cubelet.index_maintenance AS m
                         WHERE
                             m.queue_parked
+                        ORDER BY 1
+                    "#,
+                    None,
+                    &[],
+                )
+                .map(|rows| {
+                    rows.map(|row| crate::spi::col(&row, "name"))
+                        .collect()
+                })
+                .unwrap_or_default()
+        });
+
+        let due = Spi::connect(|client| {
+            client
+                .select(
+                    r#"
+                        SELECT
+                            pg_catalog.format(
+                                '%I.%I', n.nspname, c.relname
+                            ) AS name
+                        FROM
+                            cubelet.index_maintenance AS m
+                        JOIN
+                            pg_catalog.pg_class AS c
+                            ON c.oid = m.index_relid::OID
+                        JOIN
+                            pg_catalog.pg_namespace AS n
+                            ON n.oid = c.relnamespace
+                        WHERE
+                            m.warned_file = c.relfilenode
                         ORDER BY 1
                     "#,
                     None,
@@ -1116,12 +1175,56 @@ impl Schedules {
         Schedules {
             count,
             parked,
+            due,
             uncounted,
         }
     }
 }
 
+/// The indexes whose rebuild the worker leaves to the owners: the
+/// outgrown flat ones that are `too_large` and those it has `warned`
+/// of, each once.
+fn rebuilds_due(
+    too_large: &[String],
+    warned: &[String],
+) -> Vec<String> {
+    let mut due = [too_large, warned].concat();
+    due.sort_unstable();
+    due.dedup();
+
+    due
+}
+
+/// The state of the schedules, and beside it what is `due`:
+/// [`rebuilds_due`], where the worker leaves them.
 fn maintenance_check(
+    schedules: &Schedules,
+    auto_maintain: bool,
+    due: &[String],
+) -> DoctorRow {
+    let (check, status, mut detail, hint) =
+        schedules_check(schedules, auto_maintain);
+    if due.is_empty() {
+        return (check, status, detail, hint);
+    }
+    detail.push_str(
+        "; due for a rebuild, which the worker leaves to \
+                     you (cubelet.auto_rebuild_at): ",
+    );
+    detail.push_str(&due.join(", "));
+    let reindex = "REINDEX INDEX CONCURRENTLY each that is due";
+    let hint = hint.map_or_else(
+        || reindex.to_owned(),
+        |hint| format!("{hint}; {reindex}"),
+    );
+    if status == "ok" {
+        return warn("maintenance", detail, &hint);
+    }
+
+    (check, status, detail, Some(hint))
+}
+
+fn schedules_check(
     schedules: &Schedules,
     auto_maintain: bool,
 ) -> DoctorRow {
@@ -1151,7 +1254,7 @@ fn maintenance_check(
             format!(
                 "{count} index(es) scheduled, but track_counts is \
                  off, for all or for some role: searches it leaves \
-                 uncounted prompt no rebuild"
+                 uncounted prompt no warning of a rebuild that pays"
             ),
             "ALTER SYSTEM SET track_counts = on, then SELECT \
              pg_reload_conf(); where pg_db_role_setting has it off, \
@@ -1927,15 +2030,16 @@ mod tests {
         let parked = Schedules {
             count: Some(2),
             parked: vec!["public.idx".into()],
-            uncounted: false,
+            ..Schedules::default()
         };
-        let row = maintenance_check(&parked, true);
+        let row = maintenance_check(&parked, true, &[]);
         assert_eq!(status_of(&row), "fail");
         assert!(row.3.unwrap().contains("schedule_maintenance"));
         assert_eq!(
             status_of(&maintenance_check(
                 &Schedules::default(),
-                false
+                false,
+                &[]
             )),
             "warn"
         );
@@ -1944,7 +2048,7 @@ mod tests {
             ..Schedules::default()
         };
         assert!(
-            maintenance_check(&healthy, false)
+            maintenance_check(&healthy, false, &[])
                 .2
                 .contains("auto_maintain is off")
         );
@@ -1958,8 +2062,64 @@ mod tests {
                 uncounted: true,
                 ..Schedules::default()
             };
-            let row = maintenance_check(&schedules, true);
+            let row = maintenance_check(&schedules, true, &[]);
             assert_eq!(status_of(&row), status, "{row:?}");
+        }
+    }
+
+    #[test]
+    fn a_rebuild_left_to_the_owner_warns_once_an_index() {
+        let names = |names: &[&str]| -> Vec<String> {
+            names.iter().map(|n| (*n).to_owned()).collect()
+        };
+        let due = rebuilds_due(
+            &names(&["public.flat", "public.both"]),
+            &names(&["public.both", "public.debt"]),
+        );
+        assert_eq!(
+            due,
+            names(&["public.both", "public.debt", "public.flat"])
+        );
+        let schedules = Schedules {
+            count: Some(2),
+            ..Schedules::default()
+        };
+        let row = maintenance_check(&schedules, true, &due);
+        assert_eq!(status_of(&row), "warn");
+        assert!(row.2.contains("public.debt"), "{row:?}");
+        assert!(row.3.unwrap().contains("REINDEX INDEX"));
+        let row = maintenance_check(&schedules, true, &[]);
+        assert_eq!(status_of(&row), "ok");
+        // Beside what else there is to say.
+        for (schedules, status, said) in [
+            (Schedules::default(), "warn", "not visible"),
+            (
+                Schedules {
+                    count: Some(2),
+                    parked: vec!["public.idx".into()],
+                    ..Schedules::default()
+                },
+                "fail",
+                "parked",
+            ),
+            (
+                Schedules {
+                    count: Some(2),
+                    uncounted: true,
+                    ..Schedules::default()
+                },
+                "warn",
+                "track_counts",
+            ),
+        ] {
+            let row = maintenance_check(&schedules, true, &due);
+            assert_eq!(status_of(&row), status);
+            assert!(
+                row.2.contains(said)
+                    && row.2.contains("public.debt")
+                    && row.3.as_ref().unwrap().contains("REINDEX"),
+                "{row:?}"
+            );
         }
     }
 }

@@ -67,12 +67,12 @@ extension_sql!(
 
         COMMENT ON FUNCTION cubelet.schedule_maintenance (regclass,
             double precision) IS
-            'Registers a native index for automatic REINDEX by the '
-        'worker once its searches have read debt_threshold '
-        'rebuilds'' worth of records more than a fresh index''s '
-        '(needs cubelet.auto_maintain = on; an index built '
-        'flat only once it has grown to twice its '
-        'small_n_threshold). '
+            'Has the worker look after a native index: rebuild it as '
+        'it grows past a size of cubelet.auto_rebuild_at, '
+        'recalibrate it as rows come in, and warn that it is due '
+        'for a REINDEX once its searches have read '
+        'debt_threshold rebuilds'' worth of records more than a '
+        'fresh index''s (needs cubelet.auto_maintain = on). '
         'Example: SELECT cubelet.schedule_maintenance('
         '''items_embedding_cubelet_idx'')';
 

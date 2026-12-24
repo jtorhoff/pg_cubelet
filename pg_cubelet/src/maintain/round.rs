@@ -7,24 +7,24 @@
 #![forbid(unsafe_code)]
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
 
 use pgrx::{prelude::*, spi::Spi};
 
 use super::{
+    Grown,
     carry::kept_copy,
     debt::begin_tests,
     leftovers::{is_building, move_schedule, swapped_out},
     outgrown::{
-        FlatVerdict, Found, WAITS_PER_ROUND, schedule_outgrown,
-        verdict,
+        Found, Verdict, WAITS_PER_ROUND, schedule_outgrown, verdict,
     },
     table::{
-        Attempt, Failure, Outcome, Pause, attempt, candidates,
-        count_failure, held_by_another, is_put_off, log_failure,
-        move_to_copy, note_rebuild, purge_gone, record_failure,
-        record_success,
+        Attempt, Failure, Outcome, Pause, Why, attempt, candidates,
+        count_failure, held_by_another, is_exempt, is_put_off,
+        log_failure, move_to_copy, note_rebuild, purge_gone,
+        record_failure, record_success, warn_due,
     },
 };
 use crate::{guard, pg::DbText, spi::format_sql, worker::wake};
@@ -36,6 +36,10 @@ thread_local! {
     static HELD: RefCell<HashMap<Option<pg_sys::Oid>, u64>> =
         RefCell::new(HashMap::new());
     static TIMES: Cell<u64> = const { Cell::new(0) };
+    /// The indexes whose checks fail while their rebuild waits, each
+    /// said once ([`check`]).
+    static FAILING: RefCell<HashSet<pg_sys::Oid>> =
+        RefCell::new(HashSet::new());
 }
 
 /// Whether another transaction is in the way: the worker waits a
@@ -178,7 +182,7 @@ fn warn_uncounted() {
     }
     crate::errors::Notice::new(
         "pg_cubelet: track_counts is off: searches are not counted, \
-         so scheduled maintenance rebuilds no index for them",
+         so scheduled maintenance finds no index due by them",
     )
     .hint(format!(
         "{} Where a role's own setting has it off: ALTER ROLE ... \
@@ -207,8 +211,9 @@ pub(crate) enum Checked {
 }
 
 /// Checks one scheduled index and records how that went, a
-/// concurrent rebuild apart ([`settle`]). A plain REINDEX of a due
-/// one if `rebuild`.
+/// concurrent rebuild apart ([`settle`]). A plain REINDEX, if
+/// `rebuild`, of one that grew to be due; of any other that is due
+/// a WARNING ([`warn_due`]).
 pub(crate) fn check(
     index_relid: pg_sys::Oid,
     rebuild: bool,
@@ -218,11 +223,14 @@ pub(crate) fn check(
 
         return Checked::Nothing;
     }
-    let (flat, drift) = match verdict(index_relid) {
+    let Verdict { flat, grown, drift } = match verdict(index_relid) {
         Ok(Found::Read(read)) => read,
         // Passed over: a later round asks again.
         Ok(Found::Locked) => {
-            note_held(Some(index_relid), "the index is locked");
+            note_held(
+                Some(index_relid),
+                "the index or its table is locked",
+            );
 
             return Checked::Nothing;
         }
@@ -256,12 +264,32 @@ pub(crate) fn check(
             return Checked::Nothing;
         }
     };
+    let grown = grown.filter(|_| flat || !is_exempt(index_relid));
+    let rebuilds = grown == Some(Grown::Rebuild);
     let put_off = is_put_off(index_relid);
-    let rebuild = rebuild && !put_off;
+    let waits = rebuilds && put_off;
+    let rebuild = rebuild && rebuilds && !put_off;
     // A concurrent rebuild asks when its turn comes.
     let building = rebuild && is_building(index_relid);
-    match attempt(index_relid, rebuild && !building, flat) {
+    // One with lists keeps its ledger, and is recalibrated, until
+    // its rebuild comes.
+    let due_by_growth = if flat {
+        Some(grown.is_some())
+    } else {
+        (rebuilds && !put_off).then_some(true)
+    };
+    match attempt(index_relid, rebuild && !building, due_by_growth) {
         Attempt::Gone => purge_gone(index_relid),
+        // Not a failure of the rebuild that waits, which would park
+        // it: ten rounds take less than its pause.
+        Attempt::Failed(failure) if waits => {
+            let first = FAILING.with_borrow_mut(|failing| {
+                failing.insert(index_relid)
+            });
+            if first {
+                log_failure(index_relid, &failure.message);
+            }
+        }
         Attempt::Failed(failure) => {
             log_failure(index_relid, &failure.message);
             count_failure(index_relid, &failure);
@@ -275,8 +303,17 @@ pub(crate) fn check(
             return Checked::Nothing;
         }
         Attempt::Checked(outcome) => match outcome {
+            // Its failures stand, by which the pause doubles.
+            Outcome::NotDue | Outcome::Due if waits => {
+                FAILING.with_borrow_mut(|failing| {
+                    failing.remove(&index_relid)
+                });
+            }
             Outcome::NotDue => {
-                record_success(index_relid, false, drift)
+                record_success(index_relid, false, drift);
+                if grown.is_some() {
+                    warn_due(index_relid, Why::Size);
+                }
             }
             Outcome::Rebuilt => {
                 // Held by now: the rebuild stands, unrecorded, and
@@ -295,7 +332,15 @@ pub(crate) fn check(
 
                 return Checked::Rebuilt;
             }
-            Outcome::Due if put_off => {}
+            Outcome::Due if !rebuilds => {
+                record_success(index_relid, false, drift);
+                let why = if flat {
+                    Why::Flat
+                } else {
+                    Why::Debt
+                };
+                warn_due(index_relid, why);
+            }
             Outcome::Due if building => {
                 note_held(Some(index_relid), BUILDING);
 
@@ -355,10 +400,10 @@ pub(crate) struct Due {
     pub(super) table_relid: pg_sys::Oid,
     /// Its failures in a row.
     pub(super) attempts: i32,
-    /// Its file when it was found due, and whether by its debt (else
-    /// a flat index's growth): [`still_due`].
+    /// Its file when it was found due, and whether it was built
+    /// flat: [`still_due`].
     file: pg_sys::Oid,
-    by_debt: bool,
+    flat: bool,
     /// The table's invalid indexes before the rebuild: none of them
     /// is its leftover.
     pub(super) invalid_before: Vec<pg_sys::Oid>,
@@ -377,7 +422,7 @@ impl Due {
 /// Reads what [`Due`] needs of `index_relid`; `None` if it is gone.
 fn due(
     index_relid: pg_sys::Oid,
-    flat: FlatVerdict,
+    flat: bool,
 ) -> Option<Due> {
     Spi::connect(|client| {
         let row = client
@@ -437,7 +482,7 @@ fn due(
             table_relid: get("table_relid"),
             attempts: crate::spi::col(&row, "attempts"),
             file: get("relfilenode"),
-            by_debt: flat == FlatVerdict::Lists,
+            flat,
             qualified: crate::spi::col(&row, "qualified"),
             statement: crate::spi::col(&row, "statement"),
             name: crate::spi::col(&row, "name"),
@@ -448,8 +493,8 @@ fn due(
 
 /// Whether `due` is to be rebuilt still, when its turn comes: the
 /// rebuilds before it can take hours, in which its owner may have
-/// rebuilt it, raised the `debt_threshold` of one with lists or ended
-/// its schedule, or one on its table was put off. Not either while
+/// rebuilt it, opted one with lists out ([`is_exempt`]) or ended its
+/// schedule, or one on its table was put off. Not either while
 /// another transaction holds the schedule, in which the rebuild could
 /// not be recorded.
 pub(super) fn still_due(due: &Due) -> bool {
@@ -474,14 +519,10 @@ pub(super) fn still_due(due: &Due) -> bool {
                     AND NOT m.queue_parked
                     AND (m.retry_after IS NULL
                         OR m.retry_after <= NOW())
-                    AND (NOT $3 OR m.debt >= m.debt_threshold)
+                    AND ($3 OR m.debt_threshold < 'Infinity')
             )
         "#,
-        &[
-            due.index_relid.into(),
-            due.file.into(),
-            due.by_debt.into(),
-        ],
+        &[due.index_relid.into(), due.file.into(), due.flat.into()],
     )
     .expect("pg_cubelet: the due index's schedule lookup failed")
     .expect("pg_cubelet: EXISTS is NULL")

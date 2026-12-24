@@ -12,7 +12,7 @@ use std::{
 use pgrx::{prelude::*, spi::Spi};
 
 use super::{
-    ACCESS_SHARE, compute_drift, flat_growth,
+    ACCESS_SHARE, Grown, compute_drift, flat_growth, list_growth,
     round::{freed, is_contention, last_held, unless_held},
     table::schedule_by_worker,
 };
@@ -75,8 +75,9 @@ fn unscheduled() -> Vec<(pg_sys::Oid, pg_sys::Oid)> {
 
 /// What [`asked`] found of an index.
 pub(super) enum Found<T> {
-    /// A lock on it would make the read wait (a `REINDEX` holds its
-    /// to the end): the next round asks again.
+    /// Another transaction holds an `ACCESS EXCLUSIVE` lock on it
+    /// or its table, for which the read or a rebuild would wait (a
+    /// `REINDEX` holds its to the end): the next round asks again.
     Locked,
     /// Gone, or no pg_cubelet index.
     NotOurs,
@@ -84,8 +85,8 @@ pub(super) enum Found<T> {
 }
 
 /// What `ask` reads of the pg_cubelet index `index_relid`.
-/// The rollback gives the lock back, so a round holds one at a
-/// time, and an ERROR stays this index's.
+/// The rollback gives the locks back, so a round holds those of one
+/// index at a time, and an ERROR stays this index's.
 fn asked<T>(
     index_relid: pg_sys::Oid,
     raise: impl Fn(&guard::Caught) -> bool,
@@ -96,7 +97,12 @@ fn asked<T>(
 
     guard::rolled_back_caught_unless(
         move || {
-            if !pg::try_lock_relation(index_relid, ACCESS_SHARE) {
+            // The table first, as DDL locks them.
+            let free = pg::find_index_table(index_relid)
+                .into_iter()
+                .chain([index_relid])
+                .all(|rel| pg::try_lock_relation(rel, ACCESS_SHARE));
+            if !free {
                 return Found::Locked;
             }
 
@@ -232,58 +238,46 @@ pub(super) fn schedule_outgrown() {
                 "pg_cubelet: flat index {name} has grown to twice \
                  its small_n_threshold: scheduled for maintenance \
                  at the default threshold, as \
-                 cubelet.schedule_maintenance would, and rebuilt \
-                 into lists"
+                 cubelet.schedule_maintenance would"
             );
         }
     }
 }
 
-/// What a round tells an attempt of an index
-/// (`_maintenance_attempt`'s `p_flat_due`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum FlatVerdict {
-    /// It was built with lists: its search debt decides.
-    Lists,
-    /// Built flat, split since or not, and to be rebuilt
-    /// ([`super::FlatGrowth::rebuilds`]).
-    Rebuild,
-    /// A flat index left as it is: a rebuild that leaves it flat
-    /// changes nothing.
-    Leave,
+/// What a round reads of an index.
+#[derive(Clone, Copy)]
+pub(super) struct Verdict {
+    /// Built flat, split since or not: it runs up no search debt.
+    pub(super) flat: bool,
+    /// `None` too for a flat index that a rebuild leaves flat.
+    pub(super) grown: Option<Grown>,
+    /// The drift ([`compute_drift`]).
+    pub(super) drift: f64,
 }
 
-impl FlatVerdict {
-    /// As `p_flat_due` takes it: `NULL` for one built with lists.
-    pub(super) fn flat_due(self) -> Option<bool> {
-        match self {
-            FlatVerdict::Lists => None,
-            FlatVerdict::Rebuild => Some(true),
-            FlatVerdict::Leave => Some(false),
-        }
-    }
-}
-
-/// [`FlatVerdict`] of `index_relid` and its drift, read under one
-/// lock it does not wait for; or the message of a read that raised,
-/// for the round to record as a failed attempt. Raises it if another
-/// transaction was in the way ([`unless_held`]).
+/// The [`Verdict`] of `index_relid`, read under one lock it does not
+/// wait for; or the message of a read that raised, for the round to
+/// record as a failed attempt. Raises it if another transaction was
+/// in the way ([`unless_held`]).
 pub(super) fn verdict(
     index_relid: pg_sys::Oid
-) -> Result<Found<(FlatVerdict, f64)>, String> {
+) -> Result<Found<Verdict>, String> {
     let raise = |caught: &guard::Caught| {
         caught.ends_the_call() || is_contention(caught.code)
     };
 
     asked(index_relid, raise, |index| {
-        let drift = compute_drift(index, &metapage::read(index));
-        let verdict = match flat_growth(index) {
-            None => FlatVerdict::Lists,
-            Some(growth) if growth.rebuilds() => FlatVerdict::Rebuild,
-            Some(_) => FlatVerdict::Leave,
-        };
+        let meta = metapage::read(index);
+        let growth = flat_growth(index);
 
-        (verdict, drift.fraction)
+        Verdict {
+            flat: growth.is_some(),
+            grown: match growth {
+                Some(growth) => growth.grown(),
+                None => list_growth(index, &meta),
+            },
+            drift: compute_drift(index, &meta).fraction,
+        }
     })
     .map_err(|caught| caught.message)
 }

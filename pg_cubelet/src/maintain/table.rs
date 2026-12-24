@@ -5,10 +5,8 @@
 
 use pgrx::{prelude::*, spi::Spi};
 
-use super::{
-    concurrent::REBUILD_LOCK_WAIT_MS, leftovers::move_schedule,
-    outgrown::FlatVerdict,
-};
+use super::concurrent::REBUILD_LOCK_WAIT_MS;
+use super::leftovers::move_schedule;
 use crate::{
     guard,
     pg::{self, DbText},
@@ -18,7 +16,7 @@ extension_sql!(
     r#"
         CREATE TABLE cubelet.index_maintenance (
             index_relid REGCLASS PRIMARY KEY,
-            -- The search debt to rebuild at, in rebuilds
+            -- The search debt to warn at, in rebuilds
             -- (`maintain::debt`).
             debt_threshold DOUBLE PRECISION NOT NULL DEFAULT 1
                 CHECK (debt_threshold > 0),
@@ -81,7 +79,11 @@ extension_sql!(
             calibrate_after BIGINT,
             -- No rebuild before: one on this table, or this index's
             -- drop of an earlier copy, failed on what may pass.
-            retry_after TIMESTAMP WITH TIME ZONE
+            retry_after TIMESTAMP WITH TIME ZONE,
+            -- The index file the worker last warned is due for a
+            -- rebuild, and its debt then.
+            warned_file OID,
+            warned_debt DOUBLE PRECISION
         );
 
         REVOKE ALL ON cubelet.index_maintenance FROM PUBLIC;
@@ -114,9 +116,9 @@ extension_sql!(
             -- function cannot run REINDEX CONCURRENTLY: by default
             -- the worker does, after this has found the index due.
             p_rebuild boolean,
-            -- A flat index's verdict (`maintain`, "Flat indexes"),
-            -- NULL for one its search debt decides.
-            p_flat_due boolean,
+            -- Whether the index is due by its growth (`maintain`,
+            -- "Trigger"), NULL for one its search debt decides.
+            p_due boolean,
             -- How long the REINDEX waits for a lock where the
             -- database sets no lock_timeout, in ms.
             p_lock_wait integer,
@@ -172,8 +174,8 @@ extension_sql!(
                 gone := TRUE;
                 RETURN;
             END IF;
-            due := COALESCE(p_flat_due, cubelet._settle_debt
-                (p_index_relid, p_rebuild));
+            due := COALESCE(p_due, cubelet._settle_debt
+                (p_index_relid));
             IF due AND p_rebuild THEN
                 v_rebuilding := TRUE;
                 -- The rebuild has a limit of its own, not the
@@ -294,14 +296,14 @@ pub(super) enum Attempt {
     Checked(Outcome),
 }
 
-/// One `_maintenance_attempt`: brings the search ledger of
-/// `index_relid` up to date and finds it due once its debt reaches
-/// the threshold, or as `flat` says of a flat index; REINDEXes it
-/// then if `rebuild`.
+/// One `_maintenance_attempt`: finds `index_relid` due as `due`
+/// says, by its growth, or without it brings its search ledger up to
+/// date and finds it due once its debt reaches the threshold.
+/// REINDEXes a due one if `rebuild`.
 pub(super) fn attempt(
     index_relid: pg_sys::Oid,
     rebuild: bool,
-    flat: FlatVerdict,
+    due: Option<bool>,
 ) -> Attempt {
     Spi::connect(|client| {
         let mut rows = client
@@ -314,7 +316,7 @@ pub(super) fn attempt(
                 &[
                     index_relid.into(),
                     rebuild.into(),
-                    flat.flat_due().into(),
+                    due.into(),
                     REBUILD_LOCK_WAIT_MS.into(),
                 ],
             )
@@ -776,6 +778,112 @@ pub(super) fn record_success(
         &[index_relid.into(), drift.into(), reindexed.into()],
     )
     .expect("pg_cubelet: maintenance success record update failed");
+}
+
+/// Notes that the worker warns that `index_relid` is due, and
+/// returns its debt; `None` where it has: once a file of the index,
+/// and `by_debt` again each time the debt has doubled.
+fn note_warned(
+    index_relid: pg_sys::Oid,
+    by_debt: bool,
+) -> Option<f64> {
+    Spi::get_one_with_args::<f64>(
+        r#"
+            WITH warned AS (
+                UPDATE cubelet.index_maintenance AS m
+                SET
+                    warned_file = c.relfilenode,
+                    warned_debt = m.debt
+                FROM pg_catalog.pg_class AS c
+                WHERE
+                    m.index_relid::OID = $1
+                    AND c.oid = $1
+                    AND (
+                        m.warned_file IS DISTINCT FROM c.relfilenode
+                        OR ($2 AND m.debt >= 2 * m.warned_debt)
+                    )
+                RETURNING m.debt
+            )
+
+            SELECT (
+                SELECT debt
+                FROM warned
+            )
+        "#,
+        &[index_relid.into(), by_debt.into()],
+    )
+    .expect("pg_cubelet: noting a rebuild warning failed")
+}
+
+/// Why an index is due for a rebuild that the worker leaves to its
+/// owner.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Why {
+    /// Its search debt reached the threshold (`super::debt`).
+    Debt,
+    /// Built flat, it outgrew its `small_n_threshold`, and is larger
+    /// than the worker rebuilds (`cubelet.auto_rebuild_at`).
+    Flat,
+    /// With lists, it passed a size of that setting, and is larger.
+    Size,
+}
+
+/// Warns in the server log that `index_relid` is due for a rebuild
+/// ([`note_warned`]: not every round).
+pub(super) fn warn_due(
+    index_relid: pg_sys::Oid,
+    why: Why,
+) {
+    let Some((schema, name)) = pg::relation_name(index_relid) else {
+        return;
+    };
+    let Some(debt) = note_warned(index_relid, why == Why::Debt)
+    else {
+        return;
+    };
+    let reason = match why {
+        Why::Debt => format!(
+            "since its last build its searches have read {debt:.1} \
+             rebuilds' worth of records more than a fresh index's \
+             would"
+        ),
+        Why::Flat => "it was built flat and has grown to twice its \
+                      small_n_threshold; it is larger than \
+                      cubelet.auto_rebuild_at has the worker rebuild"
+            .to_string(),
+        Why::Size => "it has at least doubled since its last build; \
+                      it is larger than cubelet.auto_rebuild_at has \
+                      the worker rebuild"
+            .to_string(),
+    };
+    crate::errors::Notice::new(format!(
+        "pg_cubelet: index {} is due for a rebuild: {reason}",
+        crate::errors::qualified(Some(&schema), &name)
+    ))
+    .hint(crate::spi::format_sql(
+        "REINDEX INDEX CONCURRENTLY %I.%I;",
+        &[&schema, &name],
+    ))
+    .warning();
+}
+
+/// Whether `index_relid`'s threshold is infinite, which opts an
+/// index with lists out of every rebuild.
+pub(super) fn is_exempt(index_relid: pg_sys::Oid) -> bool {
+    Spi::get_one_with_args::<bool>(
+        r#"
+            SELECT EXISTS (
+                SELECT 1
+                FROM cubelet.index_maintenance
+                WHERE
+                    index_relid::OID = $1
+                    AND debt_threshold = 'Infinity'
+            )
+        "#,
+        &[index_relid.into()],
+    )
+    .expect("pg_cubelet: the schedule's threshold lookup failed")
+    .expect("pg_cubelet: EXISTS is NULL")
 }
 
 /// Schedules `index_relid` at the default threshold in the

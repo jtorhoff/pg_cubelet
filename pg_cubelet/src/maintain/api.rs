@@ -68,8 +68,8 @@ pub(crate) fn schedule_maintenance(
              above 0, got {debt_threshold}"
         ))
         .hint(format_sql(
-            "pass the search debt to rebuild at, in rebuilds, or \
-             'infinity' for never: SELECT \
+            "pass the search debt to warn at, in rebuilds, or \
+             'infinity' to leave the index alone: SELECT \
              cubelet.schedule_maintenance(%L, 1)",
             &[&format_sql("%I.%I", &[&idx.namespace(), &idx.name()])],
         ))
@@ -83,6 +83,7 @@ pub(crate) fn schedule_maintenance(
                 ($1::OID::REGCLASS, $2, CURRENT_USER::REGROLE)
             ON CONFLICT (index_relid) DO UPDATE SET debt_threshold
                 = EXCLUDED.debt_threshold,
+                warned_file = NULL,
                 scheduled_by = EXCLUDED.scheduled_by,
                 queue_parked = FALSE, parked_reason = NULL,
                 attempts = 0, last_error = NULL,

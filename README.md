@@ -22,8 +22,8 @@ network access.
   distance operators and operator classes of the same names: `vector_cosine_ops`, `vector_l2_ops` and
   `vector_ip_ops` (`halfvec_..._ops` for `halfvec`).
 - **Maintenance built in**: inserts join the nearest list, and `VACUUM` splits lists that have grown too
-  long. An optional background worker rebuilds a scheduled index once its searches have wasted a
-  rebuild's worth of work, and an index created on a small or empty table once the table has grown.
+  long. An optional background worker rebuilds a scheduled index, or one created on a small or empty
+  table, at a few sizes as it grows (`cubelet.auto_rebuild_at`), and warns when another rebuild would pay.
   `cubelet.index_overread()` tests how much more a search reads than it would after a rebuild.
 
 ## Quickstart
@@ -149,10 +149,11 @@ a match is not scored.
   again how many lists a search has to probe for the target recall, without a rebuild: the lists and the number
   of rows to rescore stay as they are. The optional background worker does the same for a scheduled index once
   a fifth of its rows are new.
-- **Rebuild**: the worker also rebuilds a scheduled index once the extra work of its searches adds up to the
-  cost of a rebuild (by default), a rent-or-buy rule [16]. It estimates that extra work by comparing the index
-  with a small, freshly clustered sample of the table. It also rebuilds a flat index that the table has
-  outgrown.
+- **Rebuild**: the worker also rebuilds an index as it grows: a flat one that the table has outgrown (at 2,000
+  rows by default), and a scheduled one that passes 100,000 or 1,000,000 rows (`cubelet.auto_rebuild_at`) and
+  has at least doubled since its last build. It only warns of one that is more than twice the largest size, and
+  of any once the extra work of its searches adds up to the cost of a rebuild (by default), a rent-or-buy rule
+  [16]. It estimates that extra work by comparing the index with a small, freshly clustered sample of the table.
 
 ### Papers
 

@@ -1620,22 +1620,11 @@ fn a_calibration_waits_its_turn_and_not_before_a_rebuild() {
 
     owe(&index);
     let due = Spi::get_one_with_args::<bool>(
-        "SELECT cubelet._settle_debt($1::REGCLASS, FALSE)",
+        "SELECT cubelet._settle_debt($1::REGCLASS)",
         &[index.as_str().into()],
     );
     assert_eq!(due, Ok(Some(true)));
-    assert_eq!(generation(), then, "a rebuild is due");
-
-    Spi::run(
-        r#"
-            UPDATE cubelet.index_maintenance
-            SET
-                debt = 0
-        "#,
-    )
-    .expect("forgive the debt");
-    crate::maintain::run_round();
-    assert_ne!(generation(), then, "its turn");
+    assert_ne!(generation(), then, "its turn, though it is due");
 }
 
 /// The worker measures on `calibration_queries` it can read. A

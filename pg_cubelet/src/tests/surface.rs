@@ -134,6 +134,28 @@ fn guc_defaults() {
             "cubelet.{guc}"
         );
     }
+    assert_eq!(
+        Spi::get_one::<String>("SHOW cubelet.auto_rebuild_at")
+            .expect("SHOW auto_rebuild_at"),
+        Some("100000, 1000000".to_string())
+    );
+}
+
+/// `cubelet.auto_rebuild_at` takes a list of row counts, or none.
+#[pg_test]
+fn auto_rebuild_at_takes_sizes_only() {
+    for list in ["50000", " 1 ,2", ""] {
+        run_sql(&format_sql(
+            "SET cubelet.auto_rebuild_at = %L",
+            &[&list],
+        ));
+    }
+    let error = sql_error("SET cubelet.auto_rebuild_at = '100k'");
+    assert_eq!(error.sqlstate, "22023", "{error:?}");
+    assert!(
+        error.detail.as_deref().is_some_and(|d| d.contains("row")),
+        "{error:?}"
+    );
 }
 
 /// Only the worker reads `cubelet.maintain_concurrently`: a

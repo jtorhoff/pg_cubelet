@@ -1,7 +1,10 @@
-//! When a rebuild pays: a scheduled index's search debt.
+//! When a rebuild pays: a scheduled index's search debt. The worker
+//! warns of it and leaves the rebuild to the owner, who knows when
+//! the server can take it; it rebuilds by size only
+//! ([`super::Grown`]).
 //!
 //! What a rebuild saves is the codes its scans no longer read, so
-//! that is what triggers it. Each round adds the searches since the
+//! that is what makes one due. Each round adds the searches since the
 //! last one times what each read in excess, and the index is due
 //! once that debt reaches `debt_threshold` times a rebuild's own
 //! work ([`rebuild_codes`]). An index nobody searches never is, nor
@@ -476,15 +479,7 @@ fn store(
 /// infinity, which nothing reaches. `None`, and nothing changed,
 /// while a lock on the table or the index would make it wait: a
 /// later round charges the searches.
-///
-/// `rebuild`: the caller REINDEXes a due index in this transaction.
-/// Its ledger ends there, and is not stored: the row's lock, held
-/// while the REINDEX waits for its own, could deadlock with
-/// `cubelet.schedule_maintenance`.
-pub(crate) fn settle_debt(
-    index_relid: pg_sys::Oid,
-    rebuild: bool,
-) -> Option<bool> {
+pub(crate) fn settle_debt(index_relid: pg_sys::Oid) -> Option<bool> {
     let Some(stored) = stored(index_relid) else {
         return Some(false);
     };
@@ -522,8 +517,7 @@ pub(crate) fn settle_debt(
         test_into(&mut ledger, &load, &table, index, &meta);
     }
     let due = ledger.debt >= stored.threshold;
-    // A rebuild calibrates.
-    if its_turn && calibrates && !due {
+    if its_turn && calibrates {
         calibrate_into(
             &mut ledger,
             &load,
@@ -533,9 +527,7 @@ pub(crate) fn settle_debt(
             outdated,
         );
     }
-    if !(due && rebuild) {
-        store(index_relid, file, &ledger);
-    }
+    store(index_relid, file, &ledger);
 
     Some(due)
 }

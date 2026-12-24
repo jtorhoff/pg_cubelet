@@ -287,9 +287,63 @@ fn doctor_flags_an_outgrown_flat_index_without_a_worker() {
     )
     .expect("its threshold");
 
+    // A role that may not read the table is not told, by a setting
+    // of its own, how large the index is.
+    run_sql(
+        r#"
+            CREATE ROLE doctor_prober;
+
+            GRANT USAGE ON SCHEMA cubelet TO doctor_prober;
+
+            GRANT SELECT ON cubelet.index_maintenance TO
+                doctor_prober;
+
+            SET cubelet.auto_rebuild_at = '9';
+
+            SET ROLE doctor_prober
+        "#,
+    );
+    let (_, detail, _) = doctor_check(&doctor_rows(), "maintenance");
+    run_sql("RESET ROLE");
+    assert!(!detail.contains("doctor_grown_idx"), "{detail}");
+    let (_, detail, _) = doctor_check(&doctor_rows(), "maintenance");
+    assert!(detail.contains("doctor_grown_idx"), "{detail}");
+
+    // Left to the owner, it needs no worker, and `maintenance`
+    // names it, and one the worker warned of until it is rebuilt.
+    am_format_native("doctor_owes", false);
+    run_sql("SET cubelet.auto_rebuild_at = ''");
+    let rows = doctor_rows();
+    let (status, detail, _) = doctor_check(&rows, "worker");
+    assert_eq!(status, "ok", "left to the owner: {detail}");
+    let (status, detail, hint) = doctor_check(&rows, "maintenance");
+    assert_eq!(status, "warn", "{detail}");
+    assert!(detail.contains("doctor_grown_idx"), "{detail}");
+    assert!(!detail.contains("doctor_owes_idx"), "{detail}");
+    let hint = hint.unwrap_or_default();
+    assert!(hint.contains("REINDEX INDEX CONCURRENTLY"), "{hint}");
+    run_sql("SELECT cubelet.schedule_maintenance('doctor_owes_idx')");
+    run_sql(
+        r#"
+            UPDATE cubelet.index_maintenance
+            SET
+                warned_file = pg_catalog.pg_relation_filenode(
+                    index_relid)
+        "#,
+    );
+    let (_, detail, _) = doctor_check(&doctor_rows(), "maintenance");
+    assert!(detail.contains("doctor_owes_idx"), "{detail}");
+    run_sql("REINDEX INDEX doctor_owes_idx");
+    let (_, detail, _) = doctor_check(&doctor_rows(), "maintenance");
+    assert!(!detail.contains("doctor_owes_idx"), "{detail}");
+    run_sql("DELETE FROM cubelet.index_maintenance");
+
     Spi::run("SET cubelet.auto_maintain = off").expect("off");
-    let (status, detail, _) = doctor_check(&doctor_rows(), "worker");
-    assert_eq!(status, "ok", "off: {detail}");
+    let rows = doctor_rows();
+    for check in ["worker", "maintenance"] {
+        let (status, detail, _) = doctor_check(&rows, check);
+        assert_eq!(status, "ok", "off: {detail}");
+    }
 }
 
 /// With `cubelet.auto_maintain` on and an index scheduled, a

@@ -780,6 +780,278 @@ fn a_round_schedules_and_rebuilds_an_outgrown_flat_index() {
     assert_eq!(schedules(), 1);
 }
 
+/// The WARNINGs of a round, of either kind of rebuild, that say an
+/// index is due, each with its HINT. The round rebuilds none.
+fn due_warnings(concurrently: bool) -> Vec<(String, String)> {
+    let ((), reports) = capture_reports(|| {
+        if concurrently {
+            assert!(due_statements().is_empty());
+        } else {
+            assert_eq!(crate::maintain::run_round(), 0);
+        }
+    });
+
+    reports
+        .into_iter()
+        .filter(|r| {
+            r.elevel == pg_sys::WARNING as i32
+                && r.message.contains("is due for a rebuild")
+        })
+        .map(|r| (r.message, r.hint))
+        .collect()
+}
+
+/// Sets the debt of `index`'s schedule: one searches could run up.
+fn set_debt(
+    index: &str,
+    debt: f64,
+) {
+    owe(index);
+    Spi::run_with_args(
+        r#"
+            UPDATE cubelet.index_maintenance
+            SET
+                debt = $2
+            WHERE
+                index_relid = $1::REGCLASS
+        "#,
+        &[index.into(), debt.into()],
+    )
+    .expect("set the debt");
+}
+
+/// A round leaves an index whose searches ran up a debt as it is
+/// and warns: once, and again when the debt has doubled, the index
+/// is scheduled anew or its next file is due. It is still
+/// recalibrated, as no rebuild does that.
+#[pg_test]
+fn an_index_in_debt_is_warned_of_and_not_rebuilt() {
+    install_am_opclasses();
+    let index = "warn_due_idx";
+    build_index_with_drift("warn_due", 2, 1000, 300);
+    let schedule = format_sql(
+        "SELECT cubelet.schedule_maintenance(%L)",
+        &[&index],
+    );
+    run_sql(&schedule);
+    assert!(due_warnings(true).is_empty(), "no debt yet");
+    set_debt(index, 5.0);
+
+    let warned = due_warnings(true);
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    let (message, hint) = &warned[0];
+    assert!(message.contains(index), "{message}");
+    assert!(message.contains("read 5.0 rebuilds'"), "{message}");
+    assert!(
+        hint.contains("REINDEX INDEX CONCURRENTLY")
+            && hint.contains(index),
+        "{hint}"
+    );
+    assert_eq!(drift_of(index).0, 300, "not rebuilt");
+    assert_eq!(
+        schedules_where("calibrated_inserted = 300"),
+        1,
+        "300 of 1,300 rows are new"
+    );
+    assert!(due_warnings(true).is_empty(), "said");
+    assert!(due_warnings(false).is_empty(), "said");
+
+    set_debt(index, 9.9);
+    assert!(due_warnings(false).is_empty(), "not twice the debt");
+    set_debt(index, 10.0);
+    assert_eq!(due_warnings(false).len(), 1, "twice the debt");
+    assert!(due_warnings(false).is_empty(), "said");
+    run_sql(&schedule);
+    assert_eq!(due_warnings(false).len(), 1, "scheduled anew");
+
+    run_sql(&format_sql("REINDEX INDEX %I", &[&index]));
+    assert!(due_warnings(false).is_empty(), "rebuilt");
+    set_debt(index, 5.0);
+    assert_eq!(due_warnings(false).len(), 1, "its next file");
+}
+
+/// A flat index larger than `cubelet.auto_rebuild_at` has the worker
+/// rebuild is scheduled as ever, and warned of once.
+#[pg_test]
+fn an_outgrown_flat_index_past_the_sizes_is_warned_of() {
+    install_am_opclasses();
+    outgrown_flat_index("warn_grown", false);
+    run_sql("ANALYZE warn_grown");
+    // 20 rows: more than twice 9.
+    run_sql("SET cubelet.auto_rebuild_at = '5, 9'");
+
+    let warned = due_warnings(true);
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    assert!(warned[0].0.contains("warn_grown_idx"), "{warned:?}");
+    assert!(index_meta("warn_grown_idx").is_flat());
+    assert_eq!(
+        schedules_where("index_relid = 'warn_grown_idx'::REGCLASS"),
+        1
+    );
+    for concurrently in [true, false] {
+        assert!(due_warnings(concurrently).is_empty(), "said");
+    }
+
+    run_sql("SET cubelet.auto_rebuild_at = '10'");
+    assert_eq!(crate::maintain::run_round(), 1);
+    assert!(!index_meta("warn_grown_idx").is_flat());
+}
+
+/// A round rebuilds an index with lists once it has passed a size
+/// and doubled, by the statistics too, searched or not: once a
+/// size. One that passed the largest size by far it warns of.
+#[pg_test]
+fn a_round_rebuilds_an_index_that_grew_past_a_size() {
+    install_am_opclasses();
+    let index = "sized_idx";
+    build_index_with_drift("sized", 71, 1000, 999);
+    run_sql(&format_sql(
+        "SELECT cubelet.schedule_maintenance(%L); ANALYZE sized",
+        &[&index],
+    ));
+    run_sql("SET cubelet.auto_rebuild_at = '1500, 3000'");
+    assert_eq!(crate::maintain::run_round(), 0, "1,999 of 1,000");
+
+    insert_rows("sized", 2_000, 2_001);
+    assert_eq!(crate::maintain::run_round(), 0, "not in the stats");
+    run_sql("ANALYZE sized; SET cubelet.auto_rebuild_at = '900'");
+    assert_eq!(crate::maintain::run_round(), 0, "past no size");
+    run_sql("SET cubelet.auto_rebuild_at = '1500, 3000'");
+    let due = due_statements();
+    assert_eq!(due.len(), 1, "{due:?}");
+    assert!(due[0].contains(index), "{due:?}");
+    assert_eq!(crate::maintain::run_round(), 1, "past 1,500");
+    assert_eq!(drift_of(index).0, 0);
+    assert_eq!(crate::maintain::run_round(), 0, "once");
+
+    // Past 3,000, and more than twice that.
+    insert_rows("sized", 2_002, 6_050);
+    run_sql(
+        r#"
+            ANALYZE sized;
+
+            UPDATE cubelet.index_maintenance
+            SET
+                ledger_file = NULL
+        "#,
+    );
+    let warned = due_warnings(true);
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    assert!(
+        warned[0].0.contains("doubled since its last build"),
+        "{warned:?}"
+    );
+    assert!(due_warnings(false).is_empty(), "said");
+    assert_eq!(
+        schedules_where("ledger_file IS NOT NULL"),
+        1,
+        "still tested"
+    );
+
+    // An infinite threshold opts out.
+    run_sql("SET cubelet.auto_rebuild_at = '4000'");
+    run_sql(&format_sql(
+        "SELECT cubelet.schedule_maintenance(%L, 'infinity')",
+        &[&index],
+    ));
+    assert_eq!(crate::maintain::run_round(), 0, "opted out");
+    run_sql(&format_sql(
+        "SELECT cubelet.schedule_maintenance(%L)",
+        &[&index],
+    ));
+    assert_eq!(crate::maintain::run_round(), 1, "6,050 of 8,000");
+}
+
+/// An infinite threshold opts no outgrown flat index out.
+#[pg_test]
+fn an_outgrown_flat_index_is_rebuilt_at_an_infinite_threshold() {
+    install_am_opclasses();
+    outgrown_flat_index("flat_never", false);
+    run_sql(
+        "ANALYZE flat_never; SELECT \
+         cubelet.schedule_maintenance('flat_never_idx', 'infinity')",
+    );
+    assert_eq!(due_statements().len(), 1);
+    assert_eq!(crate::maintain::run_round(), 1);
+    assert!(!index_meta("flat_never_idx").is_flat());
+}
+
+/// Whether a flat index is too large goes by its rows, not by the
+/// deleted ones it still counts.
+#[pg_test]
+fn deleted_rows_make_no_flat_index_too_large() {
+    install_am_opclasses();
+    outgrown_flat_index("flat_swept", false);
+    insert_rows("flat_swept", 21, 30);
+    run_sql("SET cubelet.auto_rebuild_at = '10'");
+    run_sql("DELETE FROM flat_swept WHERE id > 18");
+    run_sql("ANALYZE flat_swept");
+    assert_eq!(crate::maintain::run_round(), 1, "18 of 30 rows");
+}
+
+/// While the rebuild of an index that grew waits after a failure,
+/// the index is recalibrated, and the failures, by which the pause
+/// grows, stand.
+#[pg_test]
+fn an_index_whose_rebuild_waits_is_still_looked_after() {
+    install_am_opclasses();
+    let index = "put_off_idx";
+    build_index_with_drift("put_off", 73, 1000, 300);
+    run_sql("SELECT cubelet.schedule_maintenance('put_off_idx')");
+    owe(index);
+    run_sql(
+        r#"
+            UPDATE cubelet.index_maintenance
+            SET
+                attempts = 3,
+                last_error = 'earlier',
+                retry_after = NOW() + INTERVAL '1 hour'
+        "#,
+    );
+
+    for concurrently in [true, false] {
+        let warned = due_warnings(concurrently);
+        assert!(warned.is_empty(), "to be rebuilt: {warned:?}");
+    }
+
+    assert_eq!(
+        schedules_where(
+            "calibrated_inserted = 300 AND attempts = 3 AND \
+             last_error = 'earlier'"
+        ),
+        1
+    );
+
+    // Nor does a check that fails meanwhile count against it. A new
+    // ledger has it test the index, which cannot be read.
+    run_sql(
+        r#"
+            UPDATE cubelet.index_maintenance
+            SET
+                tested_inserted = NULL
+        "#,
+    );
+    split_with(am_format_oid(index), |index, meta| {
+        crate::engine::split::test_set_entry_chain_id(
+            index, meta, 0, 999_999,
+        )
+    });
+    let (_, logged) = capture_level(pg_sys::LOG, || {
+        for _ in 0..3 {
+            assert_eq!(crate::maintain::run_round(), 0);
+        }
+    });
+    let failed = logged
+        .iter()
+        .filter(|m| m.contains(index) && m.contains("failed: "))
+        .count();
+    assert_eq!(failed, 1, "said once: {logged:?}");
+    assert_eq!(
+        schedules_where("attempts = 3 AND last_error = 'earlier'"),
+        1
+    );
+}
+
 /// The insert counter also counts rows deleted since, and a rebuild
 /// of a small table leaves its index flat. A round schedules a flat
 /// index only once its table holds, by its statistics, the
@@ -2006,7 +2278,7 @@ fn a_check_that_deadlocks_is_passed_over() {
         run_sql(&format_sql(
             r#"
                 CREATE OR REPLACE FUNCTION cubelet._settle_debt(
-                    index OID, rebuild BOOLEAN) RETURNS BOOLEAN
+                    index OID) RETURNS BOOLEAN
                     LANGUAGE plpgsql
                     AS $$
                 BEGIN
@@ -2258,20 +2530,13 @@ fn a_debt_is_due_at_the_schedules_threshold() {
     let index = "debt_own_idx";
     build_index_with_drift("debt_own", 57, 1000, 0);
     run_sql("SELECT cubelet.schedule_maintenance('debt_own_idx', 3)");
-    owe(index);
-    run_sql(
-        r#"
-            UPDATE cubelet.index_maintenance
-            SET
-                debt = 2
-        "#,
-    );
-    assert_eq!(crate::maintain::run_round(), 0, "2 of 3");
+    set_debt(index, 2.0);
+    assert!(due_warnings(false).is_empty(), "2 of 3");
 
     run_sql(
         "SELECT cubelet.schedule_maintenance('debt_own_idx', 1.5)",
     );
-    assert_eq!(crate::maintain::run_round(), 1, "2 of 1.5");
+    assert_eq!(due_warnings(false).len(), 1, "2 of 1.5");
 }
 
 /// Queries that cannot be read for once cost the ledger a reading,
@@ -2874,9 +3139,8 @@ fn a_cancel_in_a_rebuild_is_a_failed_attempt() {
     assert_eq!(attempts.as_deref(), Some("1"));
 }
 
-/// A round that leaves the rebuild to the worker stores the debt it
-/// found due: what the rebuild is checked against when its turn
-/// comes, and what the next round goes on from if it fails.
+/// A round stores the debt it warns of, for the next one to go on
+/// from.
 #[pg_test]
 fn a_due_round_stores_the_debt() {
     install_am_opclasses();
@@ -2896,7 +3160,7 @@ fn a_due_round_stores_the_debt() {
     );
 
     searched(100_000_000);
-    assert_eq!(crate::maintain::due_round().len(), 1);
+    assert_eq!(due_warnings(true).len(), 1);
 
     let column = |name| schedule_column(index, name);
     let debt = || -> f64 { column("debt").unwrap().parse().unwrap() };
@@ -3036,8 +3300,8 @@ fn a_round_warns_that_searches_are_not_counted() {
 
 /// The life of a schedule: a first round takes the zero, writes
 /// alone owe nothing, searches of the shifted index run up a debt,
-/// and the round that finds it past a rebuild's cost rebuilds, which
-/// opens another ledger.
+/// and the round that finds it past a rebuild's cost warns. The
+/// rebuild opens another ledger.
 #[pg_test]
 fn searches_of_a_shifted_index_make_it_due() {
     install_am_opclasses();
@@ -3094,15 +3358,12 @@ fn searches_of_a_shifted_index_make_it_due() {
     assert!((debt / owed - 1.0).abs() < 1e-6, "{debt} for {owed}");
 
     searched(20_000_000);
-    assert_eq!(crate::maintain::run_round(), 1, "due");
-    assert_eq!(drift_of(&index).0, 0, "rebuilt");
-    assert_eq!(number("debt"), 0.0);
-    assert_eq!(number("overread"), 0.0);
-    // Not written before the REINDEX, whose locks it could then
-    // deadlock with.
+    assert_eq!(due_warnings(false).len(), 1, "due");
+    assert!(number("debt") >= 1.0);
     assert_eq!(column("ledger_file"), file);
-    assert_eq!(number("searches"), 10_000_100.0);
+    run_sql(&format_sql("REINDEX INDEX %I", &[&index]));
     assert_eq!(crate::maintain::run_round(), 0, "a new zero");
+    assert_eq!(number("debt"), 0.0);
     assert_ne!(column("ledger_file"), file);
     assert!(number("zero_reading") < 0.05);
     crate::maintain::TEST_SEARCHES.set(None);
@@ -3123,9 +3384,8 @@ fn a_reindex_by_hand_clears_the_debt() {
     assert_eq!(schedule_column(index, "debt").as_deref(), Some("0"));
 }
 
-/// `'infinity'`: a round neither tests nor rebuilds, whatever the
-/// debt. Scheduling again keeps the debt, which a threshold in reach
-/// then finds.
+/// `'infinity'`: a round neither tests nor rebuilds an index, however
+/// it grew. Scheduled again within reach, it is rebuilt.
 #[pg_test]
 fn an_infinite_threshold_never_rebuilds() {
     install_am_opclasses();
@@ -3142,7 +3402,11 @@ fn an_infinite_threshold_never_rebuilds() {
     assert_eq!(crate::maintain::run_round(), 0, "never");
 
     run_sql("SELECT cubelet.schedule_maintenance('debt_never_idx')");
-    assert_eq!(crate::maintain::run_round(), 1, "the debt stood");
+    assert_eq!(
+        crate::maintain::run_round(),
+        1,
+        "no longer opted out"
+    );
 }
 
 /// An error of the test is the attempt's: recorded, and the other
