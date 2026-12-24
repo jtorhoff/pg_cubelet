@@ -1,7 +1,8 @@
 //! The scan phase of one query, record-major (the page layout before
 //! blocks: one `estimate_bits` call and one candidate push per
 //! record) against the blocked scan (`pg_cubelet/src/engine/`'s
-//! `pages/`, `blockscan`, `kernel`, `rabitq`, included verbatim): ns
+//! `pages/`, `blockscan`, `kernel`, `rabitq`, included verbatim), and
+//! the keys alone, as calibration takes them (`page_keys`): ns
 //! per record over a probed set of lists. `cargo run --release --bin
 //! block_scan -- [--cpu N] [--quick]` prints Markdown.
 
@@ -45,7 +46,7 @@ mod engine {
 }
 
 use engine::blockscan::{
-    CandBuf, Candidate, ScanCounters, Scoring, scan_page,
+    CandBuf, Candidate, ScanCounters, Scoring, page_keys, scan_page,
 };
 use engine::kernel::{Isa, Kernel};
 use engine::metapage::Format;
@@ -286,16 +287,18 @@ fn main() {
          blocked scan with the early stop's bound on and off, a \
          bounded buffer of 300 candidates; the record-major path \
          pushes every record's candidate and partitions the best \
-         300 at the end, as the page layout before blocks did.\n",
+         300 at the end, as the page layout before blocks did. Keys \
+         alone is `page_keys`, as calibration takes them: no bound, \
+         no buffer.\n",
         cpu_model(),
         kernel.isa()
     );
     println!(
         "| D | record-major ns/record | blocked, no bound | \
-         blocked, with bound | speed-up (with bound) | lanes | \
-         records/page |"
+         blocked, with bound | keys alone | \
+         speed-up (with bound) | lanes | records/page |"
     );
-    println!("|---|---|---|---|---|---|---|");
+    println!("|---|---|---|---|---|---|---|---|");
     let mut rng = Rng(7);
     for dim in [128usize, 768, 1536] {
         let metric = Metric::L2;
@@ -364,9 +367,33 @@ fn main() {
             })
         };
         let (no_bound, with_bound) = (blocked(false), blocked(true));
+        let mut out = Vec::new();
+        let keys = measure(&cfg, n, || {
+            let scoring = Scoring {
+                kernel,
+                prep: &prep,
+                metric,
+                dp,
+                with_lo: false,
+            };
+            let mut sum = 0u64;
+            for page in &pages {
+                let parsed = ListPage::parse(
+                    page,
+                    Format::CURRENT,
+                    code_bytes,
+                    false,
+                )
+                .expect("a page");
+                page_keys(&parsed, &scoring, &mut out);
+                sum += u64::from(out[0].to_bits());
+            }
+
+            sum
+        });
         println!(
             "| {dp} | {record_major:.1} | {no_bound:.1} | \
-             {with_bound:.1} | {:.1}x | {} | {} |",
+             {with_bound:.1} | {keys:.1} | {:.1}x | {} | {} |",
             record_major / with_bound,
             geo.lanes,
             geo.capacity
