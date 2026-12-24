@@ -223,15 +223,61 @@ fn decode(
     (u32_at(0), record)
 }
 
+/// One bytea to put in a sort, filled anew for each.
+struct Bytea {
+    /// `u32`s for the varlena header's alignment.
+    buf: Vec<u32>,
+    /// Its bytes, header included.
+    len: usize,
+}
+
+impl Bytea {
+    /// Of `data` bytes past the header.
+    fn new(data: usize) -> Bytea {
+        let len = HEADER + data;
+
+        Bytea {
+            buf: vec![0; len.div_ceil(4)],
+            len,
+        }
+    }
+
+    fn data_len(&self) -> usize {
+        self.len - HEADER
+    }
+
+    fn data_mut(&mut self) -> &mut [u8] {
+        let n = self.buf.len() * size_of::<u32>();
+        // SAFETY: `u32`s seen as their own bytes.
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(
+                self.buf.as_mut_ptr().cast::<u8>(),
+                n,
+            )
+        };
+
+        &mut bytes[HEADER..self.len]
+    }
+
+    /// Points into `self`: for a put, which copies it.
+    fn as_datum(&mut self) -> pg_sys::Datum {
+        let ptr = self.buf.as_mut_ptr().cast::<pg_sys::varlena>();
+        // SAFETY: `buf` holds `len` bytes, 4-aligned: a varlena of a
+        // 4-byte header and its data.
+        unsafe {
+            pg_sys::SET_VARSIZE!(ptr, self.len as i32);
+        }
+
+        pg_sys::Datum::from(ptr)
+    }
+}
+
 /// Index records sorted by (list, TID), for the page writer.
 pub(crate) struct Records {
     sort: Sort,
     code_bytes: usize,
     has_filter: bool,
-    /// One datum; `u32`s for the varlena header's alignment.
-    buf: Vec<u32>,
-    /// The datum's bytes, header included.
-    len: usize,
+    datum: Bytea,
     /// Records put.
     count: u64,
 }
@@ -242,8 +288,7 @@ impl Records {
         has_filter: bool,
         memory: u64,
     ) -> Records {
-        let len = HEADER
-            + FIXED_BYTES
+        let data = FIXED_BYTES
             + code_bytes
             + if has_filter {
                 FILTER_BYTES
@@ -260,8 +305,7 @@ impl Records {
             ),
             code_bytes,
             has_filter,
-            buf: vec![0; len.div_ceil(4)],
-            len,
+            datum: Bytea::new(data),
             count: 0,
         }
     }
@@ -278,28 +322,13 @@ impl Records {
                     self.code_bytes,
                     "pg_cubelet: a record's code length"
                 );
-                let n = self.buf.len() * size_of::<u32>();
-                // SAFETY: `u32`s seen as their own bytes.
-                let bytes = unsafe {
-                    std::slice::from_raw_parts_mut(
-                        self.buf.as_mut_ptr().cast::<u8>(),
-                        n,
-                    )
-                };
                 encode(
                     list,
                     &record,
                     self.has_filter,
-                    &mut bytes[HEADER..self.len],
+                    self.datum.data_mut(),
                 );
-                let ptr =
-                    self.buf.as_mut_ptr().cast::<pg_sys::varlena>();
-                // SAFETY: `buf` holds `len` bytes, 4-aligned: a
-                // varlena of a 4-byte header and its data.
-                unsafe {
-                    pg_sys::SET_VARSIZE!(ptr, self.len as i32);
-                }
-                self.sort.put(pg_sys::Datum::from(ptr));
+                self.sort.put(self.datum.as_datum());
                 self.count += 1;
             }
         });
@@ -325,7 +354,7 @@ impl Records {
     /// borrows the sort's memory until the next call.
     pub(crate) fn next(&mut self) -> Option<(u32, ListRecord<'_>)> {
         let datum = self.sort.next()?;
-        let data = self.len - HEADER;
+        let data = self.datum.data_len();
         // SAFETY: a datum `put` made: a 4-byte header, then `data`
         // bytes, alive until the next call, which `&mut self`
         // orders after this borrow.
@@ -348,10 +377,7 @@ pub(crate) struct SampleRows {
     /// A sample of no rows, held as the rows are and about their
     /// center: every row put and batch read is like it.
     form: Sample,
-    /// One datum; `u32`s for the varlena header's alignment.
-    buf: Vec<u32>,
-    /// The datum's bytes, header included.
-    len: usize,
+    datum: Bytea,
     /// The place last read.
     last: Option<u32>,
 }
@@ -365,7 +391,7 @@ impl SampleRows {
         form: &Sample,
         memory: u64,
     ) -> SampleRows {
-        let len = HEADER + PLACE_BYTES + form.row_bytes();
+        let data = PLACE_BYTES + form.row_bytes();
 
         SampleRows {
             form: form.like(0),
@@ -375,15 +401,14 @@ impl SampleRows {
                 memory,
                 User::Build,
             ),
-            buf: vec![0; len.div_ceil(4)],
-            len,
+            datum: Bytea::new(data),
             last: None,
         }
     }
 
     /// Bytes of a row.
     fn row_bytes(&self) -> usize {
-        self.len - HEADER - PLACE_BYTES
+        self.datum.data_len() - PLACE_BYTES
     }
 
     /// Panics unless `sample` holds its rows as these are held.
@@ -413,30 +438,16 @@ impl SampleRows {
     ) {
         self.check_form(row);
         // Big-endian: bytea's `<` is byte order.
-        let mut datum = place.to_be_bytes().to_vec();
-        row.write_row(0, &mut datum);
+        let mut data = place.to_be_bytes().to_vec();
+        row.write_row(0, &mut data);
         assert_eq!(
-            datum.len(),
-            self.len - HEADER,
+            data.len(),
+            self.datum.data_len(),
             "pg_cubelet: a sample row's length"
         );
         guarded(User::Build, || {
-            let n = self.buf.len() * size_of::<u32>();
-            // SAFETY: `u32`s seen as their own bytes.
-            let bytes = unsafe {
-                std::slice::from_raw_parts_mut(
-                    self.buf.as_mut_ptr().cast::<u8>(),
-                    n,
-                )
-            };
-            bytes[HEADER..self.len].copy_from_slice(&datum);
-            let ptr = self.buf.as_mut_ptr().cast::<pg_sys::varlena>();
-            // SAFETY: `buf` holds `len` bytes, 4-aligned: a
-            // varlena of a 4-byte header and its data.
-            unsafe {
-                pg_sys::SET_VARSIZE!(ptr, self.len as i32);
-            }
-            self.sort.put(pg_sys::Datum::from(ptr));
+            self.datum.data_mut().copy_from_slice(&data);
+            self.sort.put(self.datum.as_datum());
         });
     }
 

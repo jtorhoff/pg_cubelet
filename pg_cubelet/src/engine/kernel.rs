@@ -1693,7 +1693,7 @@ mod hot_path_tests {
 #[cfg(test)]
 mod block_tests {
     use super::*;
-    use crate::engine::testkit::Rng;
+    use crate::engine::testkit::{Rng, interleave};
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
     const ALL: [Isa; 4] =
@@ -1756,24 +1756,6 @@ mod block_tests {
         let counts = scalar::and_popcount_4(code, views);
 
         counts[0] + 2 * counts[1] + 4 * counts[2] + 8 * counts[3]
-    }
-
-    /// `rows[j * lanes + r]` = byte `j` of record `r`; lanes past
-    /// `codes.len()` are zero.
-    fn interleave(
-        codes: &[Vec<u64>],
-        lanes: usize,
-        code_bytes: usize,
-    ) -> Vec<u8> {
-        let mut rows = vec![0u8; code_bytes * lanes];
-        for (r, code) in codes.iter().enumerate() {
-            for j in 0..code_bytes {
-                rows[j * lanes + r] =
-                    code[j / 8].to_le_bytes()[j % 8];
-            }
-        }
-
-        rows
     }
 
     fn supported_paths() -> Vec<Isa> {
@@ -1861,7 +1843,7 @@ mod block_tests {
         let mut rng = Rng::new(0xB10C);
 
         for d in [256usize, 512, 768, 832, 1536, 2048] {
-            let (words, code_bytes) = (d / 64, d / 8);
+            let words = d / 64;
             for lanes in [16usize, 32, 64] {
                 for live in [1, lanes / 2 + 1, lanes] {
                     let levels = levels(&mut rng, d);
@@ -1872,7 +1854,7 @@ mod block_tests {
                             (0..words).map(|_| rng.u64()).collect()
                         })
                         .collect();
-                    let rows = interleave(&codes, lanes, code_bytes);
+                    let rows = interleave(&codes, lanes);
                     let want: Vec<u32> = codes
                         .iter()
                         .map(|c| plane_acc(c, &planes))

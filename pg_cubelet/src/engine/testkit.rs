@@ -122,6 +122,54 @@ pub(crate) fn unit_f32(v: &[f32]) -> Vec<f32> {
     v.iter().map(|x| (*x as f64 / n) as f32).collect()
 }
 
+/// `n` rows of components uniform in [-1, 1) about `offset`.
+pub(crate) fn random_rows(
+    seed: u64,
+    n: usize,
+    dim: usize,
+    offset: f32,
+) -> Vec<Vec<f32>> {
+    random_rows_from(&mut SplitMix64::new(seed), n, dim, offset)
+}
+
+/// [`random_rows`] off `rng`.
+pub(crate) fn random_rows_from(
+    rng: &mut SplitMix64,
+    n: usize,
+    dim: usize,
+    offset: f32,
+) -> Vec<Vec<f32>> {
+    (0..n)
+        .map(|_| {
+            (0..dim)
+                .map(|_| rng.next_f32() * 2.0 - 1.0 + offset)
+                .collect()
+        })
+        .collect()
+}
+
+pub(crate) fn refs(rows: &[Vec<f32>]) -> Vec<&[f32]> {
+    rows.iter().map(Vec::as_slice).collect()
+}
+
+/// `rows[j * lanes + r]` = byte `j` of code `r`; lanes past
+/// `codes.len()` are zero.
+pub(crate) fn interleave(
+    codes: &[impl AsRef<[u64]>],
+    lanes: usize,
+) -> Vec<u8> {
+    let code_bytes = codes[0].as_ref().len() * 8;
+    let mut rows = vec![0u8; code_bytes * lanes];
+    for (r, code) in codes.iter().enumerate() {
+        for j in 0..code_bytes {
+            rows[j * lanes + r] =
+                code.as_ref()[j / 8].to_le_bytes()[j % 8];
+        }
+    }
+
+    rows
+}
+
 pub(crate) fn mean(v: &[f64]) -> f64 {
     v.iter().sum::<f64>() / v.len() as f64
 }

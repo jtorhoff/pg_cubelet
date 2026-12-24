@@ -50,7 +50,16 @@ const TOAST_FETCH_PAGES: f64 = 3.0;
 /// Postgres's `TOAST_TUPLE_THRESHOLD` is ~2KB: a `vector(d)` datum
 /// (`8 + 4d` bytes) past 500 dimensions, a `halfvec(d)` (`8 + 2d`)
 /// past 1,000. A wider datum's rescore fetch pays the TOAST path.
-pub(crate) const TOASTED_DATUM_BYTES: usize = 8 + 4 * 500;
+pub(crate) const TOASTED_DATUM_BYTES: usize = datum_bytes(500, 4);
+
+/// A `vector(dim)` or `halfvec(dim)` datum's bytes: a varlena
+/// header, the dimension and the components.
+pub(crate) const fn datum_bytes(
+    dim: usize,
+    component_bytes: usize,
+) -> usize {
+    8 + component_bytes * dim
+}
 
 /// The planner cost GUCs, captured once so the math is pure and
 /// testable without a backend.
@@ -125,9 +134,9 @@ fn records_per_page(inputs: &CostInputs) -> f64 {
     .max(1) as f64
 }
 
-/// The indexed column's datum: a varlena header and `dim` components.
-fn datum_bytes(inputs: &CostInputs) -> usize {
-    8 + (inputs.component_bytes * inputs.dim) as usize
+/// The indexed column's [`datum_bytes`].
+fn column_datum_bytes(inputs: &CostInputs) -> usize {
+    datum_bytes(inputs.dim as usize, inputs.component_bytes as usize)
 }
 
 /// What the planner charges a seqscan of the heap: its pages, and a
@@ -156,7 +165,7 @@ fn seqscan_priced_share(
     inputs: &CostInputs,
     costs: &PlannerCosts,
 ) -> f64 {
-    let datum_bytes = datum_bytes(inputs);
+    let datum_bytes = column_datum_bytes(inputs);
     if datum_bytes <= TOASTED_DATUM_BYTES {
         return 1.0;
     }
@@ -210,11 +219,12 @@ fn before_scaling(
         (probed_tuples / records_per_page(inputs)).ceil();
 
     let pool = rescore_pool(inputs.pool, inputs.rows);
-    let toast_mult = if datum_bytes(inputs) > TOASTED_DATUM_BYTES {
-        TOAST_FETCH_PAGES
-    } else {
-        1.0
-    };
+    let toast_mult =
+        if column_datum_bytes(inputs) > TOASTED_DATUM_BYTES {
+            TOAST_FETCH_PAGES
+        } else {
+            1.0
+        };
 
     let startup = dir_pages * costs.seq_page
         + probed_list_pages * costs.seq_page

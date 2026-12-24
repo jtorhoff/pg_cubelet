@@ -131,9 +131,7 @@ pub(crate) fn isolated<T>(
     body: impl FnOnce() -> T + UnwindSafe
 ) -> Result<T, Caught> {
     let frame = begin();
-    let result = PgTryBuilder::new(|| Ok(body()))
-        .catch_others(|caught| Err(Caught::new(&caught)))
-        .execute();
+    let result = caught(body);
     end(frame, result.is_ok());
 
     result
@@ -148,9 +146,7 @@ pub(crate) fn rolled_back_caught<T>(
     body: impl FnOnce() -> T + UnwindSafe
 ) -> Result<T, Caught> {
     let frame = begin();
-    let result = PgTryBuilder::new(|| Ok(body()))
-        .catch_others(|caught| Err(Caught::new(&caught)))
-        .execute();
+    let result = caught(body);
     end(frame, false);
 
     result

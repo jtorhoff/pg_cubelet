@@ -2,7 +2,7 @@ use super::*;
 use crate::engine::{
     kernel::Isa,
     rotation::{Rotation, padded_dim},
-    testkit::{Rng, norm64, to_f32, to_f64},
+    testkit::{Rng, interleave, norm64, to_f32, to_f64},
 };
 
 const SEED: u64 = 0x5EED_0003;
@@ -402,24 +402,6 @@ fn key_from_parts_is_key_without_the_code() {
     }
 }
 
-/// `rows[j * lanes + r]` = byte `j` of record `r`'s code; dead
-/// lanes stay zero.
-fn interleave(
-    codes: &[&Code],
-    lanes: usize,
-) -> Vec<u8> {
-    let code_bytes = codes[0].bits.len() * 8;
-    let mut rows = vec![0u8; code_bytes * lanes];
-    for (r, code) in codes.iter().enumerate() {
-        for j in 0..code_bytes {
-            rows[j * lanes + r] =
-                code.bits[j / 8].to_le_bytes()[j % 8];
-        }
-    }
-
-    rows
-}
-
 struct Fixture {
     rot: Rotation,
     c: Vec<f32>,
@@ -491,7 +473,10 @@ fn the_tables_give_the_plane_counts_for_every_metric_width_and_query()
                 let [p0, p1, p2, p3] = &prep.planes;
                 for lanes in [16usize, 32, 64] {
                     for chunk in f.codes.chunks(lanes) {
-                        let refs: Vec<&Code> = chunk.iter().collect();
+                        let refs: Vec<&[u64]> = chunk
+                            .iter()
+                            .map(|c| c.bits.as_slice())
+                            .collect();
                         let rows = interleave(&refs, lanes);
                         let mut acc = [0u32; 64];
                         kernel.acc_block(
@@ -539,7 +524,11 @@ fn score_block_is_bit_identical_to_the_record_major_path() {
                     4,
                 );
                 let lanes = 64;
-                let refs: Vec<&Code> = f.codes.iter().collect();
+                let refs: Vec<&[u64]> = f
+                    .codes
+                    .iter()
+                    .map(|c| c.bits.as_slice())
+                    .collect();
                 let rows = interleave(&refs, lanes);
                 let mut acc = [0u32; 64];
                 kernel.acc_block(&prep.lut, &rows, lanes, &mut acc);
