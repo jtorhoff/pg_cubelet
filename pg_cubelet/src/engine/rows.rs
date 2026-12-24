@@ -883,10 +883,10 @@ mod tests {
         assert!(fit(true, 128 * mb).own < 100_000);
         let tight = fit(false, 64 * mb);
         assert_eq!(Held::FP8E3M4.row_bytes(dim), 772);
-        assert_eq!((tight.own, tight.e3m4), (19_666, Some(76_198)));
-        assert_eq!(tight.most(), 76_198);
-        assert_eq!(tight.rows(Held::FP8E3M4), 76_198);
-        assert_eq!(tight.rows(Held::FP32), 19_666);
+        assert_eq!((tight.own, tight.e3m4), (15_607, Some(60_469)));
+        assert_eq!(tight.most(), 60_469);
+        assert_eq!(tight.rows(Held::FP8E3M4), 60_469);
+        assert_eq!(tight.rows(Held::FP32), 15_607);
         // A table smaller than the sample is held whole.
         let small = Fit::of(false, 5_000, 71, dim, 64 * mb);
         assert_eq!((small.own, small.e3m4), (5_000, Some(5_000)));
@@ -938,11 +938,11 @@ mod tests {
             Fit::of(half, full, 1_000, dim, megabytes * mb)
         };
         for (dim, vector, halfvec, e3m4) in [
-            (384, 153, 79, 43),
-            (768, 302, 156, 83),
-            (1_024, 402, 206, 109),
-            (1_536, 601, 308, 162),
-            (2_000, 781, 400, 210),
+            (384, 159, 85, 49),
+            (768, 314, 168, 95),
+            (1_024, 418, 222, 125),
+            (1_536, 625, 332, 186),
+            (2_000, 813, 431, 241),
         ] {
             for (half, own) in [(false, vector), (true, halfvec)] {
                 assert_eq!(fit(half, dim, own).own, full, "{dim}");

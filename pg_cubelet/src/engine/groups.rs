@@ -19,11 +19,13 @@ use super::{
 };
 
 /// Fewest lists assigned by groups: below, every centroid is
-/// compared. The automatic count of 16M rows. Measured (M1, 4
-/// threads; SIFT 128-d, MiniLM 384-d, wiki_dpr 768-d): 4 times
-/// faster at 4,000 lists, 2.5 times at 2,000, where the pass is
-/// short.
-pub(crate) const MIN_LISTS: usize = 4_000;
+/// compared. The automatic count of a million rows. Measured
+/// (`bench/vector/kernels`' `groups`, M1, 4 threads, three seeds;
+/// SIFT 128-d and wiki_dpr 768-d): no faster at 500 lists, 1.6
+/// times at 1,000, 2.1 at 1,500 and 2.5 at 2,000, where the pass
+/// was most of a build of 4M rows. A scan read at most 0.3% more
+/// rows at recall@10 0.95 at 1,000 lists and 1.1% at 2,000.
+pub(crate) const MIN_LISTS: usize = 1_000;
 
 /// Groups whose lists a row is compared with. Measured
 /// (`bench/vector/kernels`' `groups`: 1M rows of MiniLM 384-d in
