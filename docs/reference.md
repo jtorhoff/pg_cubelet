@@ -169,6 +169,13 @@ An empty cell stays 0. Each phase counts from 0 again. A `tuples_total` the coun
 
 A column of 32 dimensions or more holds its sample as E3M4, so the E3M4 value is the one to set; the `vector` and `halfvec` values are what its own values would take. The default, `256MB`, covers a sample of several batches at these 1,000 lists up to about 1,800 dimensions, and 2,000 take `282MB`; the minimum, `64MB`, covers 384. Memory past a full batch goes to the build's sort and to holding a small table, not to k-means.
 
+**When to raise `cubelet.build_work_mem`.** Mostly for wide vectors or past about 100M rows; it seldom makes a build faster. More memory keeps the sort of the codes off disk, which saves little, as they are small: 3M rows of `halfvec(384)` built in 67 s at `256MB` (229 MB of that sort on disk) and in 64 s at `2GB` (all of it in memory), one run each on a busy M1. For a faster build raise `cubelet.build_parallelism`. At the automatic list count and up to 2,000 dimensions, `512MB` holds full batches and the whole sample's draw up to 100M rows, and `1GB` up to 500M (computed, not measured). Raise it:
+
+- when a NOTICE names a setting (a WARNING in the server log for the worker's build): the build took more than the setting, or drew fewer than 250 sample rows a list. At `256MB` that is from about 75M rows at 1,024 dimensions, 35M at 1,536, 20M at 2,000, and 125M at fewer;
+- for full batches, which no NOTICE asks for: at `256MB` they get smaller from about 60M rows at 1,024 dimensions, 8M at 1,536 and 1M at 2,000;
+- when temporary files are slow or `temp_file_limit` is tight: for 100M rows at 768 dimensions the sort of the codes writes about 12.6 GB, and takes more than that to stay in memory. The k-means sample's sort has at most 64 MB at any setting, so its files (about 1.9 GB there) stay;
+- when reading the table is slow and it would fit in half the setting (a `halfvec` table counts twice): the build then reads it once.
+
 ### Iterative scan
 
 A `pg_cubelet`-AM index scan hands the executor one batch: at most the rescore pool of exact-rescored
