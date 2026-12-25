@@ -20,10 +20,10 @@ use crate::engine::{
 };
 
 use super::{
-    BuildCtx, Encoded, RowCount,
+    BuildCtx, Encoded, RowCount, Trained,
     calibration::Calibration,
     check_rows,
-    hooks::{grouped_from, test_sort_memory},
+    hooks::test_sort_memory,
     phases::{Phase, Phases},
 };
 
@@ -33,7 +33,7 @@ use super::{
 pub(super) fn encode<'q>(
     ctx: &BuildCtx,
     rows: u64,
-    km: &KMeans,
+    trained: &Trained,
     held: Option<(HeldRows, f64)>,
     calibration: &'q Calibration<'q>,
     phases: &mut Phases,
@@ -42,17 +42,12 @@ pub(super) fn encode<'q>(
     let (dim_n, code_bytes, has_filter) =
         (ctx.dim_n, ctx.code_bytes, ctx.has_filter());
     let (metric, parallelism) = (ctx.metric, ctx.parallelism);
+    let Trained { km, grouping, .. } = trained;
     let n_lists = km.centroids.len();
     let calibrating = matches!(calibration, Calibration::Run(_));
     let rotation = Rotation::new(ctx.seed, dim_n);
-    let groups = (n_lists >= grouped_from()).then(|| {
-        let groups = Groups::new(
-            &km.centroids,
-            groups::default_groups(n_lists),
-            metric,
-            ctx.seed,
-            parallelism,
-        );
+    let groups = (grouping.sizes.len() > 1).then(|| {
+        let groups = Groups::of(grouping, &km.centroids, metric);
         debug1!(
             "pg_cubelet: rows are assigned by their {} nearest of \
              {} groups of lists",

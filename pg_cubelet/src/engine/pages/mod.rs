@@ -14,7 +14,8 @@
 //! groups, a chain of pages each. The **center pages**, the chain
 //! the metapage names, hold an entry a group: its center, its
 //! chain's first page and its chain's id. Every entry of a group is
-//! a list's. A build writes one group.
+//! a list's. A build of few lists writes one group
+//! (`crate::engine::groups`).
 //!
 //! **List page** (one list's records, chained): `ListPageHeader`
 //! (`next_block: u32`, `n_in_page: u32`, `chain_id: u32`, `flags:

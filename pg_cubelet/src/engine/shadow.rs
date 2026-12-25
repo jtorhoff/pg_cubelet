@@ -36,7 +36,7 @@ use pgrx::prelude::*;
 
 use super::{
     buffer::Index,
-    cache::Directory,
+    cache::{Directory, Ranking},
     calibrate::{MIN_ROWS, MIN_SAMPLES, RESCORE_COST, TOP_K},
     chain::Walker,
     heap::{Heap, tid_of},
@@ -532,13 +532,19 @@ fn neighbours(
     let mut fetch = heap.fetch();
     for query in queries {
         check_for_interrupts();
+        let probed = directory.ranked_first(
+            Ranking::Every,
+            meta.metric,
+            &query.vector,
+            probes,
+        );
         let near = nearest(
             index,
             heap,
             meta,
             directory,
             &query.vector,
-            probes,
+            &probed,
             pool,
         );
         let (lists, vectors) = near
@@ -562,8 +568,8 @@ fn neighbours(
     found
 }
 
-/// Every query's lists of `directory`, in the order a scan probes
-/// them: one query's at a time, as an index can have a million.
+/// Every query's lists of `directory`, nearest first, every one
+/// compared: one query's at a time, as an index can have a million.
 fn ranked(
     directory: &Directory,
     metric: Metric,
@@ -583,7 +589,7 @@ fn ranked(
 /// The sample clustered as a build would cluster the table.
 struct Shadow {
     km: KMeans,
-    /// The centroids again, to be ranked as an index's are.
+    /// The centroids again, to be ranked as the index's are.
     directory: Directory,
     /// The rows of the table each list stands for.
     sizes: Vec<f64>,

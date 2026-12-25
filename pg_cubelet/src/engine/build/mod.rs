@@ -62,6 +62,7 @@ use super::{
     calibrate,
     calibration_queries::Drawn,
     filter::FilterKind,
+    groups::Grouping,
     heap::{IndexRow, ScanRange},
     kmeans::KMeans,
     metapage::{MetaPage, QueriesSource},
@@ -361,6 +362,8 @@ struct Plan {
 struct Trained {
     /// A flat index gets one zero centroid.
     km: KMeans,
+    /// The groups its lists lie in.
+    grouping: Grouping,
     /// The rows the sampler kept for calibration.
     found: Vec<(calibrate::Tid, Vec<f32>)>,
     /// Planned flat, or the counted rows were gone by the sample.
@@ -463,7 +466,7 @@ pub(crate) unsafe fn build_index(
     let (encoded, pass) = encode(
         &ctx,
         counted.rows,
-        &trained.km,
+        &trained,
         held,
         &calibration,
         &mut phases,
@@ -482,7 +485,7 @@ pub(crate) unsafe fn build_index(
             &ctx,
             written,
             pass,
-            &trained.km,
+            &trained,
             queries,
             &plan,
             &mut phases,

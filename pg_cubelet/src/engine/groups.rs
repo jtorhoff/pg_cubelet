@@ -8,14 +8,20 @@
 //! Neighbor Algorithms for High Dimensional Data", PAMI 2014). A
 //! row whose nearest centroid lies in none of its groups goes to
 //! the nearest one that does.
+//!
+//! From [`MIN_LISTS`] lists on an index keeps the build's groups in
+//! its directory ([`Grouping`]), where inserts and scans use them
+//! (`engine::cache`).
 //! Clean-room from the papers: no code from any proprietary or
 //! third-party implementation.
 
 #![forbid(unsafe_code)]
 
+use std::ops::Range;
+
 use super::{
     kmeans::{KMeans, Keyed, draw_sample},
-    metric::Metric,
+    metric::{Metric, in_index_space},
 };
 
 /// Fewest lists assigned by groups: below, every centroid is
@@ -35,6 +41,13 @@ pub(crate) const MIN_LISTS: usize = 1_000;
 /// 0.95; 8 groups 4.8% more, 32 1.1%.
 pub(crate) const SEARCHED: usize = 16;
 
+/// Groups whose lists a scan ranks before any other's
+/// (`engine::cache`'s `Ranking`). Of `2 sqrt(lists)` groups, on
+/// SIFT1M and wiki_dpr 768-d at 10,000 and 40,000 lists, 64 read at
+/// most 0.3% more codes for recall@10 0.95 than ranking every list;
+/// 32 read 1% to 13% more.
+pub(crate) const RANKED: usize = 64;
+
 /// Rows bucketed by group at a time: enough that a group's share
 /// fills whole tiles, and little memory a worker.
 const BUCKET_ROWS: usize = 8_192;
@@ -42,6 +55,129 @@ const BUCKET_ROWS: usize = 8_192;
 /// `2 sqrt(lists)` groups, of about `sqrt(lists) / 2` lists.
 pub(crate) fn default_groups(n_lists: usize) -> u32 {
     (2.0 * (n_lists as f64).sqrt()).ceil() as u32
+}
+
+/// How an index's lists lie in groups: the lists of one after those
+/// of another, none empty.
+pub(crate) struct Grouping {
+    /// One a group.
+    pub(crate) centers: Vec<Vec<f32>>,
+    /// How many lists each group has.
+    pub(crate) sizes: Vec<usize>,
+}
+
+impl Grouping {
+    /// `centroids` clustered in about `n_groups` groups, as
+    /// [`Groups::new`] does, and put in their order.
+    pub(crate) fn cluster(
+        centroids: &mut Vec<Vec<f32>>,
+        n_groups: u32,
+        metric: Metric,
+        seed: u64,
+        parallelism: usize,
+    ) -> Grouping {
+        let (centers, lists) =
+            clusters(centroids, n_groups, metric, seed, parallelism);
+        let sizes = lists.iter().map(Vec::len).collect();
+        *centroids = lists
+            .into_iter()
+            .flatten()
+            .map(|list| std::mem::take(&mut centroids[list]))
+            .collect();
+
+        Grouping { centers, sizes }
+    }
+
+    /// `centroids` as they come, in groups of `sizes`: each center
+    /// the mean of its lists' centroids, unit for cosine as they
+    /// are.
+    pub(crate) fn cut(
+        centroids: &[Vec<f32>],
+        sizes: Vec<usize>,
+        metric: Metric,
+    ) -> Grouping {
+        let mut rest = centroids;
+        let centers = sizes
+            .iter()
+            .map(|&size| {
+                let (group, others) = rest.split_at(size);
+                rest = others;
+
+                in_index_space(metric, mean(group))
+            })
+            .collect();
+
+        Grouping { centers, sizes }
+    }
+
+    /// Each group's lists.
+    // The lifetime is for `bench/vector/kernels`, of edition 2021.
+    pub(crate) fn lists(
+        &self
+    ) -> impl Iterator<Item = Range<usize>> + '_ {
+        let mut end = 0;
+
+        self.sizes.iter().map(move |size| {
+            let start = end;
+            end += size;
+
+            start..end
+        })
+    }
+}
+
+fn mean(vectors: &[Vec<f32>]) -> Vec<f32> {
+    let n = vectors.len() as f64;
+
+    (0..vectors[0].len())
+        .map(|j| {
+            let sum: f64 =
+                vectors.iter().map(|v| f64::from(v[j])).sum();
+
+            (sum / n) as f32
+        })
+        .collect()
+}
+
+/// `centroids` clustered in about `n_groups` groups: the centers,
+/// and each one's lists, ascending. `parallelism` changes no group
+/// ([`KMeans::train_sample`]).
+fn clusters(
+    centroids: &[Vec<f32>],
+    n_groups: u32,
+    metric: Metric,
+    seed: u64,
+    parallelism: usize,
+) -> (Vec<Vec<f32>>, Vec<Vec<usize>>) {
+    let metric = metric.partition();
+    let k = centroids.len();
+    let (places, rng) = draw_sample(k, k, seed);
+    let sample: Vec<&[f32]> =
+        places.iter().map(|&c| centroids[c].as_slice()).collect();
+    let top = KMeans::train_sample(
+        sample.as_slice(),
+        centroids[0].len(),
+        n_groups,
+        metric,
+        rng,
+        parallelism,
+    );
+    let all: Vec<&[f32]> =
+        centroids.iter().map(Vec::as_slice).collect();
+    let mut group_of = vec![0usize; k];
+    top.assign_rows(&all, metric, &mut group_of);
+    let mut lists = vec![Vec::new(); top.centroids.len()];
+    for (list, &group) in group_of.iter().enumerate() {
+        lists[group].push(list);
+    }
+
+    // An empty group has nothing to compare a row with, and would
+    // take a place among its nearest.
+    top.centroids
+        .into_iter()
+        .zip(lists)
+        .filter(|(_, lists)| !lists.is_empty())
+        .unzip()
 }
 
 /// The lists whose centroids lie nearest one center.
@@ -60,7 +196,7 @@ pub(crate) struct Groups<'a> {
 
 impl<'a> Groups<'a> {
     /// `centroids` in about `n_groups` groups. `parallelism`
-    /// changes no group ([`KMeans::train_sample`]).
+    /// changes no group.
     pub(crate) fn new(
         centroids: &'a [Vec<f32>],
         n_groups: u32,
@@ -68,43 +204,48 @@ impl<'a> Groups<'a> {
         seed: u64,
         parallelism: usize,
     ) -> Self {
-        let metric = metric.partition();
-        let k = centroids.len();
-        let (places, rng) = draw_sample(k, k, seed);
-        let sample: Vec<&[f32]> =
-            places.iter().map(|&c| centroids[c].as_slice()).collect();
-        let top = KMeans::train_sample(
-            sample.as_slice(),
-            centroids[0].len(),
-            n_groups,
+        let (centers, lists) =
+            clusters(centroids, n_groups, metric, seed, parallelism);
+
+        Groups::with(centers, lists, centroids, metric)
+    }
+
+    /// The groups of `grouping`, whose lists `centroids` are.
+    pub(crate) fn of(
+        grouping: &Grouping,
+        centroids: &'a [Vec<f32>],
+        metric: Metric,
+    ) -> Self {
+        let lists = grouping.lists().map(Iterator::collect).collect();
+
+        Groups::with(
+            grouping.centers.clone(),
+            lists,
+            centroids,
             metric,
-            rng,
-            parallelism,
-        );
-        let all: Vec<&[f32]> =
-            centroids.iter().map(Vec::as_slice).collect();
-        let mut group_of = vec![0usize; k];
-        top.assign_rows(&all, metric, &mut group_of);
-        let mut lists = vec![Vec::new(); top.centroids.len()];
-        for (list, &group) in group_of.iter().enumerate() {
-            lists[group].push(list);
-        }
-        // An empty group has nothing to compare a row with, and
-        // would take a place among its nearest.
-        let (centers, groups): (Vec<_>, Vec<_>) = top
-            .centroids
+        )
+    }
+
+    fn with(
+        centers: Vec<Vec<f32>>,
+        lists: Vec<Vec<usize>>,
+        centroids: &'a [Vec<f32>],
+        metric: Metric,
+    ) -> Self {
+        let groups = lists
             .into_iter()
-            .zip(lists)
-            .filter(|(_, lists)| !lists.is_empty())
-            .map(|(center, lists)| {
+            .map(|lists| {
                 let centroids = Keyed::new(
-                    lists.iter().map(|&l| all[l]).collect(),
+                    lists
+                        .iter()
+                        .map(|&l| centroids[l].as_slice())
+                        .collect(),
                     metric,
                 );
 
-                (center, Group { lists, centroids })
+                Group { lists, centroids }
             })
-            .unzip();
+            .collect();
 
         Groups {
             centers: Keyed::new(centers, metric),
@@ -257,6 +398,38 @@ mod tests {
                 }
                 assert_eq!(found, 90, "{metric:?} {offset}");
             }
+        }
+    }
+
+    /// A grouping has the groups [`Groups::new`] makes, their lists
+    /// put one group after another, and assigns rows the same.
+    #[test]
+    fn a_grouping_puts_its_lists_group_by_group() {
+        let rows = random_rows(12, 300, 20, 0.0);
+        let before = random_rows(13, 90, 20, 0.0);
+        for metric in METRICS {
+            let groups = Groups::new(&before, 12, metric, 3, 1);
+            let order = lists_of(&groups).concat();
+            assert!(!order.is_sorted(), "premise, {metric:?}");
+            let mut after = before.clone();
+            let grouping =
+                Grouping::cluster(&mut after, 12, metric, 3, 1);
+
+            assert_eq!(grouping.centers, centers_of(&groups));
+            assert!(
+                after.iter().eq(order.iter().map(|&l| &before[l]))
+            );
+            let lists: Vec<Vec<usize>> =
+                grouping.lists().map(Iterator::collect).collect();
+            assert_eq!(lists.concat(), (0..90).collect::<Vec<_>>());
+            let of = Groups::of(&grouping, &after, metric);
+            let (mut old, mut new) = (vec![0; 300], vec![0; 300]);
+            groups.assign_rows(&refs(&rows), 4, &mut old);
+            of.assign_rows(&refs(&rows), 4, &mut new);
+            assert!(
+                old.iter().eq(new.iter().map(|&l| &order[l])),
+                "{metric:?}"
+            );
         }
     }
 

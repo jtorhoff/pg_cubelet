@@ -58,6 +58,18 @@ impl<'a> DirPage<'a> {
         &self.entries[i * self.entry_size..(i + 1) * self.entry_size]
     }
 
+    /// Entry `i`'s centroid.
+    pub(crate) fn centroid(
+        &self,
+        i: usize,
+    ) -> impl Iterator<Item = f32> + use<'a> {
+        self.entry(i)[..self.dim * 4]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&f| f32::from_le_bytes(f))
+    }
+
     /// The first block of entry `i`'s list,
     /// [`metapage::INVALID_BLOCK`] when it is empty.
     pub(crate) fn list_head(

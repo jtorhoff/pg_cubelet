@@ -155,7 +155,7 @@ SELECT queries_source, queries_count, calib_nprobe, calib_recall FROM cubelet.in
 
 **When centroids change.** The IVF centroids (and the calibrated pool) are computed at `CREATE INDEX` and
 recomputed only by a REINDEX; the calibrated probe count also by `cubelet.recalibrate` and the worker. `aminsert` never moves them: it assigns each new
-row to the nearest existing centroid. **VACUUM splits a list that has grown** past 1.5 times the average list
+row to the nearest existing centroid, in an index of more than 16 groups the nearest of the 16 closest groups. **VACUUM splits a list that has grown** past 1.5 times the average list
 at the build, times the square root of the table's growth since (4x the rows: 3 times), by 2-means on that
 list's rows; no other list's rows move. With the automatic list count that is 1.5 times the list a fresh build
 of the current rows would have; an index built with `n_lists` set gains lists past that count at the same pace.

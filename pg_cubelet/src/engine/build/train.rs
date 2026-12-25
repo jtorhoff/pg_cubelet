@@ -5,6 +5,7 @@ use pgrx::prelude::*;
 
 use crate::engine::{
     calibrate,
+    groups::{self, Grouping},
     heap::{IndexRow, ScanRange},
     kmeans::{self, KMeans},
     metric::Metric,
@@ -18,7 +19,7 @@ use super::{
     BuildCtx, Counted, Plan, Trained,
     hooks::{
         grouped_from, test_batch_rows, test_cancel_batches,
-        test_keep_rows, test_own_sample,
+        test_directory_groups, test_keep_rows, test_own_sample,
     },
     phases::{Phase, Phases, SCAN_SAMPLE_ROWS},
     report::{
@@ -41,11 +42,40 @@ pub(super) fn train(
         sample_and_train(ctx, counted, plan, held, phases)
     };
     let is_flat = km.is_none();
-    let km = km.unwrap_or_else(|| KMeans {
+    let mut km = km.unwrap_or_else(|| KMeans {
         centroids: vec![vec![0.0; ctx.dim_n]],
     });
+    let grouping = group_lists(ctx, &mut km);
 
-    Trained { km, found, is_flat }
+    Trained {
+        km,
+        grouping,
+        found,
+        is_flat,
+    }
+}
+
+/// The groups the directory keeps the lists in, and `km`'s lists put
+/// in their order: one where rows are not assigned by groups.
+fn group_lists(
+    ctx: &BuildCtx,
+    km: &mut KMeans,
+) -> Grouping {
+    let n_lists = km.centroids.len();
+    let sizes = test_directory_groups(n_lists).or_else(|| {
+        (n_lists < grouped_from()).then(|| vec![n_lists])
+    });
+    if let Some(sizes) = sizes {
+        return Grouping::cut(&km.centroids, sizes, ctx.metric);
+    }
+
+    Grouping::cluster(
+        &mut km.centroids,
+        groups::default_groups(n_lists),
+        ctx.metric,
+        ctx.seed,
+        ctx.parallelism,
+    )
 }
 
 /// The clustered half of [`train`]: `None` for the centroids if the

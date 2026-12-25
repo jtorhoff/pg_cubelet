@@ -159,13 +159,8 @@ impl<'rel> Walker<'rel> {
         hops: &mut Hops<'_>,
     ) -> Result<Vec<ChainRef>, Misread> {
         let n_groups = meta.n_groups as usize;
-        let centers = ChainRef {
-            head: meta.centers_start,
-            id: meta.centers_chain,
-            generation: meta.generation,
-        };
         let mut groups = Vec::with_capacity(n_groups);
-        self.dir_chain(centers, meta, hops, |_, page| {
+        self.dir_chain(centers(meta), meta, hops, |_, page| {
             if groups.len() + page.n_entries > n_groups {
                 return Err(Misread::MoreGroups);
             }
@@ -183,6 +178,33 @@ impl<'rel> Walker<'rel> {
         }
 
         Ok(groups)
+    }
+
+    /// Each group's center, in the center pages' order. `Err` as
+    /// [`dir_pages`](Self::dir_pages)'.
+    pub(crate) fn centers(
+        &self,
+        meta: &MetaPage,
+        mut visit: impl FnMut(&DirPage<'_>, usize),
+    ) -> Result<(), Misread> {
+        let mut left = meta.n_groups as usize;
+        let mut hops = self.hops(Chain::Directory);
+        self.dir_chain(centers(meta), meta, &mut hops, |_, page| {
+            left = left
+                .checked_sub(page.n_entries)
+                .ok_or(Misread::MoreGroups)?;
+            for i in 0..page.n_entries {
+                visit(page, i);
+            }
+
+            Ok(())
+        })?;
+
+        if left > 0 {
+            return Err(Misread::FewerGroups);
+        }
+
+        Ok(())
     }
 
     /// Visits one chain of directory pages in order, share-locked.
@@ -247,6 +269,9 @@ impl<'rel> Walker<'rel> {
         // One guard for them all: no page is on two chains.
         let mut hops = self.hops(Chain::Directory);
         for group in self.groups(meta, &mut hops)? {
+            if group.head == INVALID_BLOCK {
+                return Err(Misread::EmptyGroup { chain: group.id });
+            }
             self.dir_chain(group, meta, &mut hops, |block, page| {
                 if seen + page.n_entries > n_lists {
                     return Err(Misread::MoreLists);
@@ -299,6 +324,15 @@ impl<'rel> Walker<'rel> {
         .unwrap_or_else(|misread| misread.raise(self.index, meta));
 
         blocks
+    }
+}
+
+/// The chain of the center pages.
+fn centers(meta: &MetaPage) -> ChainRef {
+    ChainRef {
+        head: meta.centers_start,
+        id: meta.centers_chain,
+        generation: meta.generation,
     }
 }
 
@@ -374,6 +408,10 @@ pub(crate) enum Misread {
     FewerLists,
     MoreGroups,
     FewerGroups,
+    /// The group of directory chain `chain` has no page.
+    EmptyGroup {
+        chain: u32,
+    },
     /// Page `block` carries chain id `found`, not the one named.
     OtherChain {
         block: pg_sys::BlockNumber,
@@ -407,6 +445,9 @@ impl Misread {
                 "fewer entries across its center pages than the \
                  metapage's n_groups ({n_groups})"
             ),
+            Misread::EmptyGroup { chain } => {
+                format!("the group of chain id {chain} has no page")
+            }
             Misread::OtherChain {
                 block,
                 found,
