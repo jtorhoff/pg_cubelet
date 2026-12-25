@@ -1253,6 +1253,19 @@ pub(crate) fn test_write_u32(
     test_write_bytes(index, offset, &value.to_ne_bytes())
 }
 
+/// TEST-ONLY: moves the generation, as a change of the directory
+/// does, and changes nothing else.
+#[cfg(feature = "pg_test")]
+pub(crate) fn test_bump_generation(index: Index) {
+    let generation = read(index).generation;
+
+    test_write_u32(
+        index,
+        std::mem::offset_of!(MetaPageRaw, generation),
+        generation + 1,
+    )
+}
+
 /// TEST-ONLY: stores `code` as the metric byte.
 #[cfg(feature = "pg_test")]
 pub(crate) fn test_write_metric(

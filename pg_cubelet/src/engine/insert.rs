@@ -584,7 +584,9 @@ pub(crate) fn test_set_pd_lower(
 mod tests {
     use super::{flat_outgrown, should_warn_flat_growth};
     use crate::engine::{
-        cache::Directory, metapage::INVALID_BLOCK, metric::Metric,
+        cache::{Directory, Shape},
+        metapage::INVALID_BLOCK,
+        metric::Metric,
     };
 
     /// A NaN list never wins over a number, whatever its sign (x86
@@ -594,9 +596,16 @@ mod tests {
     fn the_nearest_list_is_not_a_nan_or_an_empty_one() {
         for metric in [Metric::L2, Metric::Cosine, Metric::Ip] {
             for nan in [f32::NAN, -f32::NAN] {
-                let mut directory =
-                    Directory::try_with_capacity(2, 64, 5, 0)
-                        .unwrap();
+                let mut directory = Directory::private(
+                    Shape {
+                        dim: 2,
+                        padded: 64,
+                        lists: 5,
+                        groups: 0,
+                    },
+                    0,
+                )
+                .unwrap();
                 for (centroid, head) in [
                     ([nan; 2], 10),
                     ([1.0, 0.0], INVALID_BLOCK),

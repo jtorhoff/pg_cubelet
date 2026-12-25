@@ -36,7 +36,7 @@ use pgrx::prelude::*;
 
 use super::{
     buffer::Index,
-    cache::{Directory, Ranking},
+    cache::{Directory, Ranking, Shape},
     calibrate::{MIN_ROWS, MIN_SAMPLES, RESCORE_COST, TOP_K},
     chain::Walker,
     heap::{Heap, tid_of},
@@ -632,12 +632,19 @@ impl Shadow {
         for &list in &list_of {
             sizes[list] += share;
         }
-        let mut directory =
-            Directory::try_with_capacity(dim, 0, sizes.len(), 0)
-                .expect(
-                    "pg_cubelet: the shadow's centroids are fewer \
+        let mut directory = Directory::private(
+            Shape {
+                dim,
+                padded: 0,
+                lists: sizes.len(),
+                groups: 0,
+            },
+            0,
+        )
+        .expect(
+            "pg_cubelet: the shadow's centroids are fewer \
                      than its sample",
-                ); // internal
+        ); // internal
         for centroid in &km.centroids {
             directory.push(centroid.iter().copied(), 0, 0, |_, _| {});
         }

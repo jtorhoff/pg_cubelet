@@ -509,6 +509,7 @@ mod tests {
     include!("tests/split.rs");
     include!("tests/directory.rs");
     include!("tests/regroup.rs");
+    include!("tests/shared.rs");
 }
 
 /// This module is required by `cargo pgrx test` invocations.

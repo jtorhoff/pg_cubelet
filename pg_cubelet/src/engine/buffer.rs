@@ -292,6 +292,33 @@ impl<'rel> Index<'rel> {
         unsafe { (*self.rel).rd_locator.relNumber }
     }
 
+    /// The tablespace, database and relfilenode of the index's file,
+    /// which no other index of the server has.
+    pub(crate) fn file(self) -> [u32; 3] {
+        // SAFETY: an open relation (`from_raw`).
+        let file = unsafe { (*self.rel).rd_locator };
+
+        [
+            file.spcOid.to_u32(),
+            file.dbOid.to_u32(),
+            file.relNumber.to_u32(),
+        ]
+    }
+
+    /// Waits until no other session reads the centroid directory to
+    /// share it (`scan::directory`), and keeps others waiting. The
+    /// heavyweight lock of block 0, which nothing else takes and no
+    /// reader or writer of the page waits for: it can be cancelled,
+    /// and an error gives it back. Not under a page's lock.
+    pub(crate) fn lock_directory_load(self) -> LoadLock<'rel> {
+        // SAFETY: an open relation (`from_raw`).
+        unsafe {
+            pg_sys::LockPage(self.rel, 0, LoadLock::MODE);
+        }
+
+        LoadLock(self)
+    }
+
     /// The index's schema name; `None` for a schema dropped
     /// meanwhile.
     pub(crate) fn schema(self) -> Option<String> {
@@ -647,6 +674,26 @@ impl Drop for OpenIndex {
 
         // SAFETY: opened by `open`.
         unsafe { pg_sys::relation_close(self.rel, self.lock) }
+    }
+}
+
+/// [`Index::lock_directory_load`]'s lock, released on drop.
+pub(crate) struct LoadLock<'rel>(Index<'rel>);
+
+impl LoadLock<'_> {
+    const MODE: pg_sys::LOCKMODE =
+        pg_sys::ExclusiveLock as pg_sys::LOCKMODE;
+}
+
+impl Drop for LoadLock<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            // The abort releases it.
+            return;
+        }
+
+        // SAFETY: taken by `lock_directory_load`.
+        unsafe { pg_sys::UnlockPage(self.0.rel, 0, Self::MODE) }
     }
 }
 
