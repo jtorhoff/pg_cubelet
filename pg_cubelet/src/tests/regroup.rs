@@ -196,23 +196,30 @@ fn vacuum_groups_an_index_again_as_splits_crowd_it() {
     let past = crate::am::test_vacuum_cleanup(oid, true);
     assert_eq!(past.freed as usize, first.len(), "{past:?}");
 
-    // One list's place takes most of the rows.
+    // One list takes most of the rows, so one group most lists.
     let center = split_centroid(oid, 0);
     let near = uniform_random_vectors(443, 3_000, 8);
     vectors.extend(near.into_iter().map(|noise| -> Vec<f32> {
-        center.iter().zip(noise).map(|(c, x)| c + x - 0.5).collect()
+        center
+            .iter()
+            .zip(noise)
+            .map(|(c, x)| c + (x - 0.5) * 0.1)
+            .collect()
     }));
     case.insert(&vectors, 1_200, vectors.len());
     let (before, _) = directory_groups(oid);
     let split = crate::am::test_vacuum_cleanup(oid, false);
     assert!(split.splits > 20, "premise: {split:?}");
     assert!(split.failed.is_empty(), "{split:?}");
+    assert_eq!(split.unsplit, Default::default(), "{split:?}");
     assert_eq!(split_rows(oid), vectors.len());
     let (after, _) = directory_groups(oid);
-    assert_eq!(after.len(), before.len());
-    assert!(
-        (0..after.len()).any(|g| after[g].len() > before[g].len())
-    );
+    let sizes =
+        |groups: &[Vec<u32>]| groups.iter().map(Vec::len).collect();
+    let (before, after): (Vec<_>, Vec<_>) =
+        (sizes(&before), sizes(&after));
+    assert_eq!(after[1..], before[1..], "the first group's lists");
+    assert_eq!(after[0], before[0] + split.splits as usize);
     let freed = crate::am::test_vacuum_cleanup(oid, true).freed;
 
     let old = index_meta(&case.index());
