@@ -1383,7 +1383,7 @@ fn a_build_in_batches_trains_as_its_batches_do() {
         build::{TEST_BATCH_ROWS, TEST_GROUPED_LISTS},
         distance,
         groups::{Grouping, MIN_LISTS, default_groups},
-        kmeans::{KMeans, MAX_ITERATIONS, draw_sample},
+        kmeans::{KMeans, MAX_ITERATIONS, TrainConfig, draw_sample},
         metric::Metric,
         rows::{Held, MIN_E3M4_DIM, Sample},
     };
@@ -1466,13 +1466,16 @@ fn a_build_in_batches_trains_as_its_batches_do() {
             let mut first = batches.next().expect("a batch");
             KMeans::train_batches(
                 &mut first,
-                dim,
-                lists as u32,
-                metric,
+                TrainConfig {
+                    dim,
+                    n_lists: lists as u32,
+                    metric,
+                    parallelism: 1,
+                    iterations: MAX_ITERATIONS,
+                    grouped_from,
+                },
                 rng,
-                1,
-                0..MAX_ITERATIONS,
-                grouped_from,
+                || {},
                 |batch| match batches.next() {
                     Some(next) => {
                         *batch = next;
@@ -1697,7 +1700,11 @@ fn an_e3m4_build_trains_as_its_rounded_sample_does() {
     use crate::engine::{
         build::TEST_NEVER_HOLD,
         distance,
-        kmeans::{KMeans, default_n_lists, draw_sample},
+        groups::MIN_LISTS,
+        kmeans::{
+            KMeans, MAX_ITERATIONS, TrainConfig, default_n_lists,
+            draw_sample,
+        },
         metric::Metric,
         rows::Sample,
         source::Reservoir,
@@ -1750,11 +1757,15 @@ fn an_e3m4_build_trains_as_its_rounded_sample_does() {
         }
         let want = KMeans::train_sample(
             &sample,
-            dim,
-            default_n_lists(n),
-            metric,
+            TrainConfig {
+                dim,
+                n_lists: default_n_lists(n),
+                metric,
+                parallelism: 1,
+                iterations: MAX_ITERATIONS,
+                grouped_from: MIN_LISTS,
+            },
             draw_sample(n, n, seed).1,
-            1,
         );
         for never_hold in [false, true] {
             TEST_NEVER_HOLD.set(never_hold);

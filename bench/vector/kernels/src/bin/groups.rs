@@ -50,7 +50,7 @@ mod rng;
 mod recall;
 
 use groups::{Groups, default_groups};
-use kmeans::{KMeans, MAX_ITERATIONS, draw_sample};
+use kmeans::{KMeans, MAX_ITERATIONS, TrainConfig, draw_sample};
 use metric::Metric;
 use recall::{Curve, TOP, assign, assign_by, list, read_rows, truth};
 use std::time::Instant;
@@ -120,13 +120,16 @@ fn main() {
         batches.next().expect("a batch").to_vec();
     let km = KMeans::train_batches(
         &mut held,
-        dim,
-        n_lists as u32,
-        metric,
+        TrainConfig {
+            dim,
+            n_lists: n_lists as u32,
+            metric,
+            parallelism: threads,
+            iterations: MAX_ITERATIONS,
+            grouped_from: groups::MIN_LISTS,
+        },
         rng,
-        threads,
-        0..MAX_ITERATIONS,
-        groups::MIN_LISTS,
+        || {},
         |held| batches.next().map(|b| *held = b.to_vec()).is_some(),
     );
 

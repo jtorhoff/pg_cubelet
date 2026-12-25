@@ -17,6 +17,15 @@ const BATCH_BYTES: u64 = 64 << 20;
 /// place and its row number, both ways (`Sampler`).
 pub(super) const DRAW_BYTES: u64 = 3 * size_of::<usize>() as u64;
 
+/// How the k-means sample is trained on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Batches {
+    /// At once.
+    One,
+    /// The first batch, then those a sort holds meanwhile.
+    Several,
+}
+
 /// Most a build holds, `cubelet.build_work_mem`, and how its parts
 /// divide it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,27 +119,27 @@ impl Budget {
     pub(super) fn batch(
         self,
         full: usize,
-        one_batch: bool,
+        batches: Batches,
     ) -> u64 {
-        if one_batch {
-            return self.0;
+        match batches {
+            Batches::One => self.0,
+            Batches::Several => self
+                .0
+                .saturating_sub(self.spill())
+                .saturating_sub(full as u64 * DRAW_BYTES),
         }
-
-        self.0
-            .saturating_sub(self.spill())
-            .saturating_sub(full as u64 * DRAW_BYTES)
     }
 }
 
 /// The least memory whose batch ([`Budget::batch`]) is `batch`
-/// bytes, beside the draw of `full` rows where the sample is
-/// `in_batches`.
+/// bytes, beside the draw of `full` rows where the sample is in
+/// several batches.
 pub(super) fn memory_for(
     batch: u64,
     full: usize,
-    in_batches: bool,
+    batches: Batches,
 ) -> u64 {
-    if !in_batches {
+    if batches == Batches::One {
         return batch;
     }
     let rest = batch + full as u64 * DRAW_BYTES;
@@ -183,16 +192,16 @@ mod tests {
     #[test]
     fn a_batch_leaves_room_for_the_later_batches() {
         let (mb, gb) = (1u64 << 20, 1u64 << 30);
-        assert_eq!(Budget(gb).batch(100_000, true), gb);
+        assert_eq!(Budget(gb).batch(100_000, Batches::One), gb);
         assert_eq!(
-            Budget(gb).batch(2_500_000, false),
+            Budget(gb).batch(2_500_000, Batches::Several),
             gb - 64 * mb - 60_000_000
         );
         assert_eq!(
-            Budget(128 * mb).batch(250_000, false),
+            Budget(128 * mb).batch(250_000, Batches::Several),
             112 * mb - 6_000_000
         );
-        assert_eq!(Budget(mb).batch(1_000_000, false), 0);
+        assert_eq!(Budget(mb).batch(1_000_000, Batches::Several), 0);
     }
 
     /// The draw takes at most a quarter of the memory, so a batch
@@ -204,8 +213,10 @@ mod tests {
         assert_eq!(Budget(256 * mb).most_sample(), 2_796_202);
         assert_eq!(Budget(mb).most_sample(), MAX_BATCH_ROWS);
         for memory in [64 * mb, 256 * mb, 1 << 41] {
-            let left = Budget(memory)
-                .batch(Budget(memory).most_sample(), false);
+            let left = Budget(memory).batch(
+                Budget(memory).most_sample(),
+                Batches::Several,
+            );
             assert!(left >= memory / 8 * 5);
         }
     }
@@ -214,13 +225,21 @@ mod tests {
     #[test]
     fn the_memory_hinted_holds_the_batch() {
         let mb = 1u64 << 20;
-        assert_eq!(memory_for(100 * mb, 250_000, false), 100 * mb);
+        assert_eq!(
+            memory_for(100 * mb, 250_000, Batches::One),
+            100 * mb
+        );
         for (batch, full) in
             [(10 * mb, 150_000), (800 * mb, 2_500_000)]
         {
-            let need = memory_for(batch, full, true);
-            assert!(Budget(need).batch(full, false) >= batch);
-            assert!(Budget(need - mb).batch(full, false) < batch);
+            let need = memory_for(batch, full, Batches::Several);
+            assert!(
+                Budget(need).batch(full, Batches::Several) >= batch
+            );
+            assert!(
+                Budget(need - mb).batch(full, Batches::Several)
+                    < batch
+            );
         }
     }
 

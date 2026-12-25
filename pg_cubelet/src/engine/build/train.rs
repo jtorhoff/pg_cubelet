@@ -7,12 +7,12 @@ use crate::engine::{
     calibrate,
     groups::{self, Grouping},
     heap::{IndexRow, ScanRange},
-    kmeans::{self, KMeans},
+    kmeans::{self, KMeans, TrainConfig},
     metric::Metric,
     rebuild::Rebuild,
     rows::{Fit, Held, Sample},
     sorter::SampleRows,
-    source::{HeldRows, Sampler, Spill},
+    source::{HeldRows, Sampler, SpillSink},
 };
 
 use super::{
@@ -21,9 +21,11 @@ use super::{
         grouped_from, test_batch_rows, test_cancel_batches,
         test_directory_groups, test_keep_rows, test_own_sample,
     },
+    memory::Batches,
     phases::{Phase, Phases, SCAN_SAMPLE_ROWS},
     report::{
-        report_fallback, report_short_count, report_short_memory,
+        Shortfall, report_fallback, report_short_count,
+        report_short_memory,
     },
 };
 
@@ -116,14 +118,12 @@ fn sample_and_train(
     let mut sampler =
         Sampler::new(places, query_rows, fit, empty, unit);
     let mut later = LaterBatches::new(ctx.memory.spill());
-    let mut spill =
-        |place: usize, one: &Sample| later.put(place, one);
     fill_sampler(
         ctx,
         counted,
         held,
         &mut sampler,
-        &mut spill,
+        &mut later,
         phases,
     );
     let (mut sample, found) = sampler.finish();
@@ -139,7 +139,7 @@ fn sample_and_train(
     phases.end();
     // The batches past the first, each read in the first's place.
     let batch_rows = fit.rows(held_as).max(1);
-    let in_batches = later.any();
+    let batches = later.batches();
     let mut next = |batch: &mut Sample| later.next(batch, batch_rows);
     // A first batch that lost its every row leaves the next first.
     if sample.rows() == 0 && !next(&mut sample) {
@@ -169,11 +169,6 @@ fn sample_and_train(
     if seen < want {
         report_short_count(seen, want, live, n_lists);
     }
-    let available = if in_batches {
-        ctx.memory.batch(full, false)
-    } else {
-        ctx.memory.bytes()
-    };
     let batch_bytes = kmeans::batch_bytes(
         seen,
         n_lists,
@@ -183,21 +178,27 @@ fn sample_and_train(
     );
     report_short_memory(
         ctx,
-        (full, planned),
-        (batch_bytes, available),
-        in_batches,
+        &Shortfall {
+            drawn: full,
+            planned,
+            batch_bytes,
+            batches,
+        },
     );
     phases.begin(Phase::Kmeans, full as u64);
     let mut trained = sample.rows();
     let km = KMeans::train_batches(
         &mut sample,
-        dim_n,
-        n_lists,
-        ctx.metric,
+        TrainConfig {
+            dim: dim_n,
+            n_lists,
+            metric: ctx.metric,
+            parallelism: ctx.parallelism,
+            iterations: kmeans::MAX_ITERATIONS,
+            grouped_from: grouped_from(),
+        },
         rng,
-        ctx.parallelism,
-        0..kmeans::MAX_ITERATIONS,
-        grouped_from(),
+        || {},
         |batch| {
             phases.sample();
             phases.report_rows(trained as u64);
@@ -209,7 +210,7 @@ fn sample_and_train(
             more
         },
     );
-    if in_batches {
+    if batches == Batches::Several {
         debug1!(
             "pg_cubelet: k-means trained on {trained} rows in \
              batches of {batch_rows}"
@@ -238,25 +239,13 @@ impl LaterBatches {
         LaterBatches { rows: None, memory }
     }
 
-    /// Puts `one`, the sample's row at `place`.
-    fn put(
-        &mut self,
-        place: usize,
-        one: &Sample,
-    ) {
-        let rows = self
-            .rows
-            .get_or_insert_with(|| SampleRows::new(one, self.memory));
-        // Below `ROWS_PER_LIST` rows for each of `MAX_BATCH_ROWS`
-        // lists.
-        let place =
-            u32::try_from(place).expect("a sample row's place");
-        rows.put(place, one);
-    }
-
-    /// Whether the sample has rows past its first batch.
-    fn any(&self) -> bool {
-        self.rows.is_some()
+    /// `Several` once a row is put: one past the first batch.
+    fn batches(&self) -> Batches {
+        if self.rows.is_some() {
+            Batches::Several
+        } else {
+            Batches::One
+        }
     }
 
     /// Ends the puts: the rows read back from here.
@@ -289,6 +278,23 @@ impl LaterBatches {
     }
 }
 
+impl SpillSink for LaterBatches {
+    fn put(
+        &mut self,
+        place: usize,
+        row: &Sample,
+    ) {
+        let rows = self
+            .rows
+            .get_or_insert_with(|| SampleRows::new(row, self.memory));
+        // Below `ROWS_PER_LIST` rows for each of `MAX_BATCH_ROWS`
+        // lists.
+        let place =
+            u32::try_from(place).expect("a sample row's place");
+        rows.put(place, row);
+    }
+}
+
 /// The rows of a batch of the k-means sample of `full` rows that
 /// the build's memory holds ([`Budget::batch`]).
 ///
@@ -304,7 +310,12 @@ fn batch_fit(
     let half = ctx.half && ctx.metric != Metric::Cosine;
     let of = |memory| Fit::of(half, seen, n_lists, ctx.dim_n, memory);
     let whole = of(ctx.memory.bytes());
-    let mut fit = of(ctx.memory.batch(full, full <= whole.own()));
+    let batches = if full <= whole.own() {
+        Batches::One
+    } else {
+        Batches::Several
+    };
+    let mut fit = of(ctx.memory.batch(full, batches));
     // One batch as E3M4 too, where that holds the sample.
     if whole.holds_as_e3m4(full) {
         fit = fit.with_e3m4_of(whole);
@@ -323,7 +334,7 @@ fn fill_sampler(
     counted: &Counted,
     held: Option<&HeldRows>,
     sampler: &mut Sampler,
-    spill: Spill,
+    later: &mut LaterBatches,
     phases: &Phases,
 ) {
     let keep = test_keep_rows().unwrap_or(usize::MAX);
@@ -333,7 +344,7 @@ fn fill_sampler(
             for (row, v) in batch.rows().iter().zip(batch.vectors()) {
                 if row.alive && offered < keep {
                     offered += 1;
-                    sampler.offer(row.tid, || v.to_vec(), spill);
+                    sampler.offer(row.tid, || v.to_vec(), later);
                 }
             }
             phases.report_rows(offered as u64);
@@ -354,7 +365,7 @@ fn fill_sampler(
         sampler.offer(
             tid,
             || ctx.read(&row, true).expect("a row with a vector").1,
-            spill,
+            later,
         );
     };
 
