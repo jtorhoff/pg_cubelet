@@ -92,7 +92,8 @@ refer to the [papers](#papers); the [SQL reference](docs/reference.md) has the s
   column.
 - **Centroid directory**: the lists in groups of close ones, on two levels of pages: each group's center, then the
   centroid and first page of each of its lists. An index built with fewer than 1,000 lists has a single group.
-  Sessions share one copy of the directory in memory if it takes 1 MB or more.
+  In memory, sessions share one copy of a directory of 1 MB or more, where
+  [shared memory allows](docs/reference.md#memory-of-the-centroid-directory).
 - **List pages**: a record for each row, with its code, four correction terms, its location in the table and its
   filter value, if any. At 768 dimensions a record is 116 bytes (125 with a filter column), against about 3 KB
   for the `vector` itself.
@@ -102,10 +103,10 @@ refer to the [papers](#papers); the [SQL reference](docs/reference.md) has the s
 1. **Sample.** K-means trains on a random sample [3, 4] of 250 rows per list, but at least 100,000 (every row of a
    smaller table). From 32 dimensions on, the sample is held in memory as 8-bit floats, a variant of [5].
 2. **Cluster.** By default there are `sqrt(rows)` lists (`n_lists`). Up to ten Lloyd iterations [6] run on the first
-   100,000 sample rows (fewer if memory is short), then mini-batch steps on the others [7]. An iteration compares a
-   row only with the centroids that moved far enough to have become its nearest: the triangle inequality rules out
-   the rest [8, 9]. Cosine indexes use spherical k-means [10]. Inner-product indexes cluster by L2, a simpler
-   variant of [11], as the centroid with the largest norm would otherwise attract most rows.
+   100,000 sample rows (fewer if `cubelet.build_work_mem` is too small), then mini-batch steps on the others [7]. An
+   iteration compares a row only with the centroids that moved far enough to have become its nearest: the triangle
+   inequality rules out the rest [8, 9]. Cosine indexes use spherical k-means [10]. Inner-product indexes cluster by
+   L2, a simpler variant of [11], as the centroid with the largest norm would otherwise attract most rows.
 3. **Assign.** Each row joins the list of its nearest centroid. From 1,000 lists on, the centroids are themselves
    clustered into about `2 * sqrt(lists)` groups, and a row is compared only with those in its 16 nearest groups
    [12, 13]. This is much faster, but can miss the nearest centroid. The index keeps the groups for inserts and
@@ -167,7 +168,8 @@ default):
 - It rebuilds an outgrown flat index, and any other that passes 100,000 or 1,000,000 rows
   (`cubelet.auto_rebuild_at`) and has at least doubled since its last build. If the index holds more than twice the
   largest of those sizes, it only warns.
-- It also warns once the extra work of an index's searches adds up to the cost of a rebuild, a rent-or-buy rule [23].
+- It also warns of an index not built flat once the extra work of its searches adds up to the cost of a rebuild (by
+  default), a rent-or-buy rule [23].
 
 The [runbook](docs/runbook.md#index-maintenance) has the details.
 
