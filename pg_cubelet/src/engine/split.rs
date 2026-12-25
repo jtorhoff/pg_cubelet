@@ -1647,7 +1647,7 @@ pub(super) fn set_running(
     edit_meta(index, |fields| fields.set_split_running(running));
 }
 
-fn edit_meta(
+pub(super) fn edit_meta(
     index: Index,
     edit: impl FnOnce(&mut SplitFields<'_>),
 ) {

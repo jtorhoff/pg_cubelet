@@ -38,8 +38,9 @@ pub(crate) fn cached_rotation(
 ///
 /// A split (`engine::split`) or new groups (`engine::regroup`)
 /// change the directory and bump the generation in one WAL record,
-/// but a walk locks one page at a time: a walk is kept only if the generation it started at is
-/// still the one after it, else it starts again.
+/// but a walk locks one page at a time: a walk is kept only if the
+/// generation it started at is still the one after it, else it
+/// starts again.
 pub(crate) fn cached_directory(
     index: Index,
     meta: &MetaPage,

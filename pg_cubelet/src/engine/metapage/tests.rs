@@ -900,8 +900,13 @@ fn the_stamp_only_moves_forward_until_it_is_cleared() {
 
     let first = SplitFields(&mut raw).reserve_chain_ids(2).unwrap();
     assert_eq!((first, raw.next_chain_id), (13, 15));
+    SplitFields(&mut raw).set_split_running(true);
+    SplitFields(&mut raw).keep_groups();
+    assert!(split_state_of(&raw).keeps_groups);
     SplitFields(&mut raw).publish(10, first, 90).unwrap();
     assert_eq!((raw.n_lists, raw.generation), (11, 4));
+    let state = split_state_of(&raw);
+    assert!(state.interrupted && !state.keeps_groups);
     assert_eq!(stamp(&raw), Some(90));
     SplitFields(&mut raw).stamp(95);
     assert_eq!(stamp(&raw), Some(95));

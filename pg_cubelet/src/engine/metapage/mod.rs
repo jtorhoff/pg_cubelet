@@ -302,9 +302,12 @@ pub(crate) struct SplitState {
     /// The stamp every snapshot must pass before the pages no list
     /// names are reused. `None` when none wait.
     pub(crate) recycle: Option<std::num::NonZeroU64>,
-    /// A VACUUM began to split and did not finish (a crash, a cancel,
-    /// pages it could not stamp).
+    /// A VACUUM began to split lists or to group them anew and did
+    /// not finish (a crash, a cancel, pages it could not stamp).
     pub(crate) interrupted: bool,
+    /// New groups of the lists there are were not worth writing
+    /// (`engine::regroup`).
+    pub(crate) keeps_groups: bool,
 }
 
 impl MetaPage {
@@ -740,6 +743,7 @@ fn split_state_of(raw: &MetaPageRaw) -> SplitState {
         next_chain_id: raw.next_chain_id,
         recycle: std::num::NonZeroU64::new(raw.recycle_xid),
         interrupted: raw.split_state & SPLIT_RUNNING != 0,
+        keeps_groups: raw.split_state & KEEPS_GROUPS != 0,
     }
 }
 
@@ -757,8 +761,11 @@ pub(crate) fn read_split_state(index: Index) -> SplitState {
     }
 }
 
-/// `split_state`'s bit for a split that began and has not finished.
+/// `split_state`'s bit for splits or new groups that a VACUUM began
+/// and has not finished.
 const SPLIT_RUNNING: u32 = 1;
+/// `split_state`'s bit for lists that keep the groups they have.
+const KEEPS_GROUPS: u32 = 2;
 
 /// Raises a corrupt index for a field outside what a build writes
 /// (see the call site).
@@ -1400,6 +1407,8 @@ impl SplitFields<'_> {
             ));
         }
         self.0.n_lists += 1;
+        // New centroids may part better.
+        self.0.split_state &= !KEEPS_GROUPS;
         self.0.generation = self.0.generation.wrapping_add(1);
         self.stamp(recycle_xid);
 
@@ -1452,6 +1461,12 @@ impl SplitFields<'_> {
     /// No page waits any more.
     pub(crate) fn clear_recycle(&mut self) {
         self.0.recycle_xid = 0;
+    }
+
+    /// New groups came to nothing: none are tried before the next
+    /// split.
+    pub(crate) fn keep_groups(&mut self) {
+        self.0.split_state |= KEEPS_GROUPS;
     }
 
     pub(crate) fn set_split_running(

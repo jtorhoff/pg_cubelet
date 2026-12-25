@@ -212,8 +212,8 @@ impl<'scan> Heap<'scan> {
 
     /// Whether no snapshot that can still read the table is older
     /// than the full transaction id `fxid`
-    /// (`GlobalVisCheckRemovableFullXid`): pages a split retired at
-    /// `fxid` are no longer read by any scan (`engine::split`).
+    /// (`GlobalVisCheckRemovableFullXid`): pages retired at `fxid`
+    /// are no longer read by any scan (`engine::split`).
     pub(crate) fn xid_removable(
         self,
         fxid: u64,

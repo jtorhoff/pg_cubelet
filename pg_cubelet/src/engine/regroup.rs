@@ -9,7 +9,8 @@
 //!
 //! ## How
 //! 1. Cluster the directory's centroids. Groups hardly better than
-//!    the old ones are dropped (`groups::worthwhile`).
+//!    the old ones are dropped (`groups::worthwhile`), and none are
+//!    tried again until a split changes the centroids.
 //! 2. Take a chain id for each group and one for the center pages,
 //!    then write their pages: the entries as they are, each group's
 //!    together, on pages nothing names.
@@ -40,7 +41,7 @@ use super::{
     metapage::{self, INVALID_BLOCK},
     pages,
     scan::cached_directory,
-    split::{edit_meta_result, set_running},
+    split::{edit_meta, edit_meta_result, set_running},
 };
 
 /// Groups the lists of `index` anew if they have outgrown their
@@ -51,11 +52,15 @@ pub(super) fn regroup(index: Index) -> Option<u32> {
     let meta = metapage::read(index);
     let directory = cached_directory(index, &meta);
     let old = directory.group_sizes();
-    if !groups::outgrown(&old, build::grouped_from()) {
+    if metapage::read_split_state(index).keeps_groups
+        || !groups::outgrown(&old, build::grouped_from())
+    {
         return None;
     }
 
     // 1.
+    #[cfg(feature = "pg_test")]
+    TEST_TRIES.set(TEST_TRIES.get() + 1);
     let n_lists = directory.n_entries();
     let centroids: Vec<&[f32]> =
         (0..n_lists).map(|list| directory.centroid(list)).collect();
@@ -69,6 +74,8 @@ pub(super) fn regroup(index: Index) -> Option<u32> {
     );
     let new: Vec<usize> = groups.iter().map(Vec::len).collect();
     if !groups::worthwhile(&new, &old) {
+        edit_meta(index, |fields| fields.keep_groups());
+
         return None;
     }
 
@@ -158,6 +165,9 @@ thread_local! {
     pub(crate) static TEST_AFTER_GROUP:
         std::cell::Cell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::Cell::new(None) };
+    /// TEST-ONLY: how often centroids were clustered.
+    pub(crate) static TEST_TRIES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }
 
 #[cfg(feature = "pg_test")]

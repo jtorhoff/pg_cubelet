@@ -152,6 +152,7 @@ fn vacuum_groups_the_lists_of_an_outgrown_index() {
         let new = index_meta(&case.index());
         assert_eq!(done.regrouped, Some(new.n_groups), "{done:?}");
         assert_eq!((old.n_groups, done.splits), (1, 0));
+        assert!(!done.is_empty(), "it is logged");
         assert!((8..=16).contains(&new.n_groups), "{new:?}");
         assert_ne!(new.generation, old.generation);
         assert_eq!(lists(oid), old_lists, "{table}: no list changed");
@@ -173,19 +174,94 @@ fn vacuum_groups_the_lists_of_an_outgrown_index() {
     }
 }
 
+/// An index of several groups gets new ones, has lists of theirs
+/// split as a build's, and, one group crowded by the splits, new ones
+/// again: on pages freed before, by which the index does not grow.
+/// The old directory is freed whole each time.
+#[pg_test]
+fn vacuum_groups_an_index_again_as_splits_crowd_it() {
+    install_am_opclasses();
+    let mut vectors = gaussian_mixture(439, 1_200, 8, 30, 2.0);
+    let case = SplitCase {
+        built: vectors.len(),
+        options: "n_lists = 60, seed = 7",
+        ..SplitCase::new("regroup_again")
+    };
+    let oid = build_in_groups(&case, &vectors, 2);
+    let first = directory_blocks(oid);
+    let done = regroup_from(60, oid, false);
+    let made = index_meta(&case.index()).n_groups;
+    assert_eq!(done.regrouped, Some(made), "{done:?}");
+    assert!(made > 2);
+    let past = crate::am::test_vacuum_cleanup(oid, true);
+    assert_eq!(past.freed as usize, first.len(), "{past:?}");
+
+    // One list's place takes most of the rows.
+    let center = split_centroid(oid, 0);
+    let near = uniform_random_vectors(443, 3_000, 8);
+    vectors.extend(near.into_iter().map(|noise| -> Vec<f32> {
+        center.iter().zip(noise).map(|(c, x)| c + x - 0.5).collect()
+    }));
+    case.insert(&vectors, 1_200, vectors.len());
+    let (before, _) = directory_groups(oid);
+    let split = crate::am::test_vacuum_cleanup(oid, false);
+    assert!(split.splits > 20, "premise: {split:?}");
+    assert!(split.failed.is_empty(), "{split:?}");
+    assert_eq!(split_rows(oid), vectors.len());
+    let (after, _) = directory_groups(oid);
+    assert_eq!(after.len(), before.len());
+    let grown = |g: &usize| after[*g].len() > before[*g].len();
+    assert!((0..after.len()).any(|g| grown(&g)));
+    let freed = crate::am::test_vacuum_cleanup(oid, true).freed;
+
+    let old = index_meta(&case.index());
+    let old_blocks = directory_blocks(oid);
+    let blocks = split_with(oid, |index, _| index.n_blocks());
+    let done = regroup_from(60, oid, false);
+
+    assert_eq!(done.splits, 0, "premise: {done:?}");
+    let new = index_meta(&case.index());
+    assert_eq!(done.regrouped, Some(new.n_groups), "{done:?}");
+    assert!(new.n_groups > made);
+    assert_lists_are_with_their_centers(&case.index());
+    let new_blocks = directory_blocks(oid);
+    assert!(freed as usize > new_blocks.len(), "premise: {freed}");
+    let grown = split_with(oid, |index, _| index.n_blocks());
+    assert_eq!(grown, blocks, "the pages freed before are reused");
+    assert!(new_blocks.is_disjoint(&old_blocks));
+    let past = crate::am::test_vacuum_cleanup(oid, true);
+    assert_eq!(past.freed as usize, old_blocks.len(), "{past:?}");
+    assert_eq!(split_rows(oid), vectors.len());
+
+    // A reader that knew only the old directory finds the new.
+    let sizes = split_with(oid, |index, _| {
+        crate::engine::cache::put_meta(index, old);
+
+        crate::engine::scan::cached_directory(index, &old)
+            .group_sizes()
+    });
+    assert_eq!(sizes.len(), new.n_groups as usize);
+    let recall = split_recall(
+        case.table,
+        "<->",
+        &vectors,
+        (0..vectors.len()).step_by(97),
+    );
+    assert!(recall >= 0.9, "recall@10 {recall}");
+}
+
 /// The limit a build groups lists from is VACUUM's: 1,000 lists.
 #[pg_test]
 fn vacuum_groups_a_thousand_lists() {
     install_am_opclasses();
     let vectors = uniform_random_vectors(409, 4_000, 8);
-    for (table, lists, n_groups) in [
-        ("regroup_999", 999, None),
-        ("regroup_1000", 1_000, Some(64)),
+    for (table, options, n_groups) in [
+        ("regroup_999", "n_lists = 999, seed = 7", None),
+        ("regroup_1000", "n_lists = 1000, seed = 7", Some(64)),
     ] {
-        let options = format!("n_lists = {lists}, seed = 7");
         let case = SplitCase {
             built: vectors.len(),
-            options: &options,
+            options,
             ..SplitCase::new(table)
         };
         let oid = build_in_groups(&case, &vectors, 1);
@@ -286,8 +362,8 @@ fn inserts_go_on_while_the_lists_are_grouped() {
     }
 }
 
-/// A walk of the old directory as the new one is published, and its
-/// pages reused, reads the new.
+/// A walk of the old directory as the new one is published, and one
+/// that finds its pages freed, reads the new.
 #[pg_test]
 fn a_walk_of_the_directory_across_new_groups_starts_again() {
     install_am_opclasses();
@@ -427,26 +503,41 @@ fn a_stopped_grouping_is_left_to_the_next_vacuum() {
 }
 
 /// Lists no grouping parts, all their centroids alike, keep the
-/// group they have, and nothing is written.
+/// group they have: no page is written, and no VACUUM clusters them
+/// again until a list is split.
 #[pg_test]
 fn lists_that_do_not_part_are_not_grouped_again() {
+    use crate::engine::regroup::TEST_TRIES;
+
     install_am_opclasses();
-    let vectors = vec![vec![1.0; 8]; 200];
+    let mut vectors = vec![vec![1.0; 8]; 200];
+    vectors.extend(deterministic_clustered_vectors(449, 600, 8, 6));
     let case = SplitCase {
         built: 200,
         options: "n_lists = 40, small_n_threshold = 100, seed = 7",
         ..SplitCase::new("regroup_alike")
     };
-    let oid = case.build(&vectors);
+    let oid = case.build(&vectors[..200]);
     // The one list with rows is not split: the rows are alike.
     crate::am::test_vacuum_cleanup(oid, false);
     let old = index_meta(&case.index());
-    let state = split_state(oid);
     assert_eq!((old.n_lists, old.n_groups), (40, 1));
+    let blocks = || split_with(oid, |index, _| index.n_blocks());
+    let old_blocks = blocks();
+    TEST_TRIES.set(0);
 
-    let done = regroup_from(40, oid, false);
+    for _ in 0..2 {
+        let done = regroup_from(40, oid, false);
 
-    assert_eq!(done.regrouped, None, "{done:?}");
+        assert_eq!(done.regrouped, None, "{done:?}");
+        assert_eq!(TEST_TRIES.get(), 1);
+        assert!(split_state(oid).keeps_groups);
+    }
     assert_eq!(index_meta(&case.index()).generation, old.generation);
-    assert_eq!(split_state(oid), state);
+    assert_eq!(blocks(), old_blocks);
+
+    case.insert(&vectors, 200, vectors.len());
+    let done = regroup_from(40, oid, false);
+    assert!(done.splits > 0, "premise: {done:?}");
+    assert_eq!(TEST_TRIES.get(), 2, "tried again");
 }

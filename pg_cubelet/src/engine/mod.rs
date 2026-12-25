@@ -51,6 +51,7 @@
 //!   index's growth warning, stats-staleness counter).
 //! - [`split`]: `amvacuumcleanup`'s list splits and the reuse of
 //!   the pages they retire.
+//! - [`regroup`]: the lists' groups made anew after the splits.
 //! - [`shadow`]: how much more a scan reads than after a rebuild,
 //!   by a small sample clustered as a build would.
 //! - [`cost`]: `amcostestimate` math.

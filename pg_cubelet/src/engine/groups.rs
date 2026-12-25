@@ -51,7 +51,7 @@ pub(crate) const RANKED: usize = 64;
 
 /// How many times a new grouping's even [`company`] an index's own
 /// may reach before VACUUM makes new groups ([`outgrown`]). Simulated
-/// (SIFT1M and wiki_dpr 768-d in 2,500 to 9,300 lists, 1.3 to 7
+/// (SIFT1M and wiki_dpr 768-d in 2,500 to 9,500 lists, 1.3 to 7
 /// times the built rows, of old topics and new): old groups cost no
 /// recall, a search reads as many codes as with new ones within 2%,
 /// but compares more lists, at 2 about 1.2 (SIFT1M) to 1.5

@@ -168,8 +168,8 @@ pg_pinecone's history.
   - An error in one list's split is a WARNING; the other lists split and the VACUUM goes on. A list whose
     split came to nothing is tried again once it has grown a quarter, or at the next VACUUM after an error that
     is not the list's (a full disk).
-  - A VACUUM that split a list, or left one past the bound, logs a line: INFO under `VERBOSE`, else LOG. A
-    split's sample stays within half of the memory a VACUUM may use (`maintenance_work_mem`, or
+  - A VACUUM that split a list, left one past the bound or grouped the lists anew logs a line: INFO under
+    `VERBOSE`, else LOG. A split's sample stays within half of the memory a VACUUM may use (`maintenance_work_mem`, or
     `autovacuum_work_mem`); where that holds fewer than 256 rows, the limit is 256.
   - The metapage and list pages (layout 4) changed: an index a development build wrote needs a
     REINDEX.
