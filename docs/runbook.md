@@ -159,11 +159,13 @@ row to the nearest existing centroid, in an index of more than 16 groups the nea
 at the build, times the square root of the table's growth since (4x the rows: 3 times), by 2-means on that
 list's rows; no other list's rows move. With the automatic list count that is 1.5 times the list a fresh build
 of the current rows would have; an index built with `n_lists` set gains lists past that count at the same pace.
-Autovacuum's insert threshold sets the pace; a manual `VACUUM` splits at once (`VACUUM (VERBOSE)` reports the
-splits at INFO, other VACUUMs in the server log). In an index of 1,000 lists or more it then groups the lists
-anew if the splits have crowded their groups ([ranking by groups](reference.md#ranking-by-groups)). The default probe count grows with the square root of the
-list count. Simulated on SIFT1M and wiki_dpr up to 4x growth, and with topics the build never saw, the split
-index scanned within -4..+10% of a fresh build at the same recall, the unsplit one +6..+50%. `cubelet.schedule_maintenance` has
+Autovacuum's insert threshold sets the pace; a manual `VACUUM` splits at once. Both report the splits in a line
+of the server log, which `VACUUM (VERBOSE)` does not print; `SET client_min_messages = log` before a manual
+`VACUUM` shows it in the session too. In an index of 1,000 lists or more `VACUUM` then groups the lists anew if
+the splits have crowded their groups ([ranking by groups](reference.md#ranking-by-groups)). The default probe
+count grows with the square root of the list count. Simulated on SIFT1M and wiki_dpr up to 4x growth, and with
+topics the build never saw, the split index scanned within -4..+10% of a fresh build at the same recall, the
+unsplit one +6..+50%. `cubelet.schedule_maintenance` has
 the worker rebuild the index as it grows, and say when another REINDEX pays (below).
 
 **What makes a rebuild pay.** A rebuild costs the work of reading and encoding every row, and saves what

@@ -2187,17 +2187,11 @@ fn the_report_names_the_error_and_counts_the_work() {
         for failure in &done.failed {
             failure.warn(open.index());
         }
-        crate::am::report_maintenance(
-            open.index(),
-            &done,
-            None,
-            true,
-        );
+        crate::am::report_maintenance(open.index(), &done, None);
         crate::am::report_maintenance(
             open.index(),
             &Default::default(),
             None,
-            true,
         );
     });
     drop(open);
@@ -2221,6 +2215,48 @@ fn the_report_names_the_error_and_counts_the_work() {
         assert!(said.contains(part), "lacks {part}: {said}");
     }
     assert_eq!(said.matches("lists split").count(), 1, "{said}");
+}
+
+/// A real `VACUUM (VERBOSE)` reports the splits at LOG, for the
+/// server log: its client sees the line only if it asks for that
+/// level.
+#[pg_test]
+fn vacuum_verbose_reports_splits_in_the_server_log() {
+    let conninfo = split_db("cubelet_split_verbose", 500);
+    let logging_conninfo =
+        format!("{conninfo} options='-c client_min_messages=log'");
+    // What the client is sent, as `dblink` passes it on.
+    let vacuum = |conninfo: &str| {
+        let before = split_lists(conninfo);
+        let ((), sent) = capture_reports(|| {
+            dblink_exec(conninfo, "VACUUM (VERBOSE) grown")
+        });
+        let after = split_lists(conninfo);
+        assert!(after > before, "{before} lists, none split");
+
+        sent.into_iter().map(|r| r.message).collect::<Vec<_>>()
+    };
+
+    dblink_exec(&conninfo, &split_rows_sql(501, 4_000));
+    let sent = vacuum(&conninfo);
+    assert!(
+        sent.iter().any(|m| m.contains("INFO:  ")),
+        "no line of VERBOSE's own: {sent:?}"
+    );
+    assert!(
+        !sent.iter().any(|m| m.contains("lists split")),
+        "{sent:?}"
+    );
+
+    dblink_exec(&conninfo, &split_rows_sql(4_001, 16_000));
+    let sent = vacuum(&logging_conninfo);
+    let line = "LOG:  pg_cubelet: index public.grown_idx: ";
+    assert!(
+        sent.iter()
+            .any(|m| m.contains(line) && m.contains("lists split")),
+        "{sent:?}"
+    );
+    split_drop_db("cubelet_split_verbose");
 }
 
 /// The free space map may name a page in use, as after a crash: no

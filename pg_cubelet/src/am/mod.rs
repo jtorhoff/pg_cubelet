@@ -349,22 +349,21 @@ unsafe extern "C-unwind" fn amvacuumcleanup(
             |caught| caught.ends_the_call(),
         )
         .err();
-        let verbose = (*info).message_level >= pg_sys::INFO as i32;
-        report_maintenance(index, &done, stopped.as_ref(), verbose);
+        report_maintenance(index, &done, stopped.as_ref());
 
         stats
     }
 }
 
-/// The WARNING of the error that `stopped` a cleanup, and the log
-/// line of one that did something: INFO under `VACUUM (VERBOSE)`,
-/// else LOG, so the server log shows autovacuum's. The errors it went
-/// on after have had their WARNINGs (`Failure::warn`).
+/// The WARNING of the error that `stopped` a cleanup, and the LOG
+/// line of one that did something, `VACUUM (VERBOSE)` or not:
+/// Postgres does not tell an index which (`message_level` is always
+/// DEBUG2). The errors it went on after have had their WARNINGs
+/// (`Failure::warn`).
 pub(crate) fn report_maintenance(
     index: Index,
     done: &Outcome,
     stopped: Option<&Caught>,
-    verbose: bool,
 ) {
     if let Some(caught) = stopped {
         let next = "the next VACUUM tries again";
@@ -381,7 +380,7 @@ pub(crate) fn report_maintenance(
     let left = &done.unsplit;
     let errors =
         done.failed.iter().filter(|f| f.step == Step::Split).count();
-    let line = format!(
+    log!(
         "pg_cubelet: index {}: {} lists split, {} dead rows \
          dropped, {} pages freed; {} halves nearly as long as their \
          list; left unsplit: {} with too few rows, {} whose rows \
@@ -413,11 +412,6 @@ pub(crate) fn report_maintenance(
             ""
         }
     );
-    if verbose {
-        info!("{line}");
-    } else {
-        log!("{line}");
-    }
 }
 
 /// TEST-ONLY: `amvacuumcleanup`'s body on index `oid`, in the
