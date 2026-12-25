@@ -400,15 +400,15 @@ pub(crate) fn maintain_with(
         // The build's counts say nothing: better one exact list.
         queue.clear();
     }
-    let splits = !queue.is_empty();
-    if splits {
+    let splitting = !queue.is_empty();
+    if splitting {
         set_running(index, true);
         if !split_all(index, heap, queue, bound, outcome) {
             // The flag stays: the next VACUUM repairs.
             return;
         }
     }
-    if splits || state.interrupted {
+    if splitting || state.interrupted {
         set_running(index, false);
     }
     outcome.regrouped = regroup_lists(index);

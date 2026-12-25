@@ -51,9 +51,9 @@ use super::{
 pub(super) fn regroup(index: Index) -> Option<u32> {
     let meta = metapage::read(index);
     let directory = cached_directory(index, &meta);
-    let old = directory.group_sizes();
+    let old_sizes = directory.group_sizes();
     if metapage::read_split_state(index).keeps_groups
-        || !groups::outgrown(&old, build::grouped_from())
+        || !groups::outgrown(&old_sizes, build::grouped_from())
     {
         return None;
     }
@@ -64,7 +64,7 @@ pub(super) fn regroup(index: Index) -> Option<u32> {
     let n_lists = directory.n_entries();
     let centroids: Vec<&[f32]> =
         (0..n_lists).map(|list| directory.centroid(list)).collect();
-    let (centers, groups) = clusters(
+    let (centers, members) = clusters(
         &centroids,
         default_groups(n_lists),
         meta.metric,
@@ -72,8 +72,9 @@ pub(super) fn regroup(index: Index) -> Option<u32> {
         0,
         check_for_interrupts,
     );
-    let new: Vec<usize> = groups.iter().map(Vec::len).collect();
-    if !groups::worthwhile(&new, &old) {
+    let new_sizes: Vec<usize> =
+        members.iter().map(Vec::len).collect();
+    if !groups::worthwhile(&new_sizes, &old_sizes) {
         edit_meta(index, |fields| fields.keep_groups());
 
         return None;
@@ -81,14 +82,14 @@ pub(super) fn regroup(index: Index) -> Option<u32> {
 
     // 2.
     set_running(index, true);
-    let n_groups = groups.len() as u32;
+    let n_groups = members.len() as u32;
     let first = edit_meta_result(index, |fields| {
         fields.reserve_chain_ids(n_groups + 1)
     });
     let dim = meta.dim as usize;
-    let chains: Vec<Vec<u8>> = centers
+    let center_entries: Vec<Vec<u8>> = centers
         .iter()
-        .zip(&groups)
+        .zip(&members)
         .zip(first..)
         .map(|((center, lists), id)| {
             let entries = lists.iter().map(|&list| {
@@ -108,8 +109,12 @@ pub(super) fn regroup(index: Index) -> Option<u32> {
         })
         .collect();
     let centers_chain = first + n_groups;
-    let centers_start =
-        write_chain(index, dim, centers_chain, chains.into_iter());
+    let centers_start = write_chain(
+        index,
+        dim,
+        centers_chain,
+        center_entries.into_iter(),
+    );
 
     // 3.
     edit_meta_result(index, |fields| {

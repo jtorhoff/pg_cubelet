@@ -20,7 +20,7 @@ fn regroup_from(
 fn directory_blocks(
     oid: pg_sys::Oid
 ) -> std::collections::HashSet<pg_sys::BlockNumber> {
-    let (chains, blocks) = split_with(oid, |index, meta| {
+    let (centers_chain, blocks) = split_with(oid, |index, meta| {
         let blocks =
             crate::engine::chain::Walker::new(index).dir_blocks(meta);
 
@@ -45,7 +45,7 @@ fn directory_blocks(
         let at = |at: usize| {
             u32::from_le_bytes(page[at..at + 4].try_into().unwrap())
         };
-        assert_eq!(at(24 + 8), chains, "a center page");
+        assert_eq!(at(24 + 8), centers_chain, "a center page");
         assert!(out.insert(block));
         block = at(24);
     }
@@ -210,8 +210,9 @@ fn vacuum_groups_an_index_again_as_splits_crowd_it() {
     assert_eq!(split_rows(oid), vectors.len());
     let (after, _) = directory_groups(oid);
     assert_eq!(after.len(), before.len());
-    let grown = |g: &usize| after[*g].len() > before[*g].len();
-    assert!((0..after.len()).any(|g| grown(&g)));
+    assert!(
+        (0..after.len()).any(|g| after[g].len() > before[g].len())
+    );
     let freed = crate::am::test_vacuum_cleanup(oid, true).freed;
 
     let old = index_meta(&case.index());
@@ -226,8 +227,11 @@ fn vacuum_groups_an_index_again_as_splits_crowd_it() {
     assert_lists_are_with_their_centers(&case.index());
     let new_blocks = directory_blocks(oid);
     assert!(freed as usize > new_blocks.len(), "premise: {freed}");
-    let grown = split_with(oid, |index, _| index.n_blocks());
-    assert_eq!(grown, blocks, "the pages freed before are reused");
+    let blocks_now = split_with(oid, |index, _| index.n_blocks());
+    assert_eq!(
+        blocks_now, blocks,
+        "the pages freed before are reused"
+    );
     assert!(new_blocks.is_disjoint(&old_blocks));
     let past = crate::am::test_vacuum_cleanup(oid, true);
     assert_eq!(past.freed as usize, old_blocks.len(), "{past:?}");
