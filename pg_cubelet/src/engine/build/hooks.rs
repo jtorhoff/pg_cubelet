@@ -145,8 +145,8 @@ pub(super) fn test_batch_rows() -> Option<usize> {
 }
 
 /// The fewest lists whose rows, the sample's later batches' and the
-/// table's, are assigned by groups.
-pub(super) fn grouped_from() -> usize {
+/// table's, are assigned by groups, and that VACUUM groups anew.
+pub(in crate::engine) fn grouped_from() -> usize {
     #[cfg(feature = "pg_test")]
     if let Some(lists) = TEST_GROUPED_LISTS.with(Cell::get) {
         return lists;

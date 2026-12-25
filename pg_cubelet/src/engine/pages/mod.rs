@@ -15,7 +15,8 @@
 //! the metapage names, hold an entry a group: its center, its
 //! chain's first page and its chain's id. Every entry of a group is
 //! a list's. A build of few lists writes one group
-//! (`crate::engine::groups`).
+//! (`crate::engine::groups`), and VACUUM makes the groups anew as
+//! splits crowd them (`crate::engine::regroup`).
 //!
 //! **List page** (one list's records, chained): `ListPageHeader`
 //! (`next_block: u32`, `n_in_page: u32`, `chain_id: u32`, `flags:

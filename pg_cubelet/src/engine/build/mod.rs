@@ -97,6 +97,7 @@ mod train;
 mod write;
 
 pub(crate) use self::{phases::subphase_name, write::empty_index};
+pub(super) use self::hooks::grouped_from;
 #[cfg(feature = "pg_test")]
 pub(crate) use self::hooks::{
     TEST_BATCH_ROWS, TEST_CANCEL_BATCHES, TEST_COUNT_BLOCKS,

@@ -923,6 +923,45 @@ fn a_publish_that_does_not_match_changes_nothing() {
     assert_eq!(raw.next_chain_id, u32::MAX);
 }
 
+/// New groups replace the center pages, move the generation and
+/// stamp the old; a directory of another length, no group or more
+/// than lists, and a chain id never reserved change nothing.
+#[test]
+fn new_groups_are_published_only_for_the_lists_there_are() {
+    let mut raw = MetaPageRaw::decode(&payload_of(&meta(128)));
+    let first = SplitFields(&mut raw).reserve_chain_ids(4).unwrap();
+    let before = raw;
+    for (lists, groups, chain) in [
+        (9, 3, first),
+        (10, 0, first),
+        (10, 11, first),
+        (10, 3, first + 4),
+    ] {
+        let published = SplitFields(&mut raw).publish_groups(
+            lists,
+            groups,
+            (77, chain),
+            90,
+        );
+        assert!(published.is_err(), "{lists} {groups} {chain}");
+        assert_eq!(raw, before);
+    }
+
+    SplitFields(&mut raw)
+        .publish_groups(10, 3, (77, first + 3), 90)
+        .unwrap();
+
+    let want = MetaPageRaw {
+        centers_start: 77,
+        centers_chain: first + 3,
+        n_groups: 3,
+        generation: before.generation + 1,
+        recycle_xid: 90,
+        ..before
+    };
+    assert_eq!(raw, want);
+}
+
 /// The count stored for a measured one gives it back, or a probe or
 /// two more, at the lists it was measured with.
 #[test]

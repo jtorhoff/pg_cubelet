@@ -36,9 +36,9 @@ pub(crate) fn cached_rotation(
 /// cached ([`crate::engine::cache`]): at 1M x 768d it is ~3MB of
 /// locked page reads. Of `meta`'s generation or a later one.
 ///
-/// A split (`engine::split`) changes the directory and bumps the
-/// generation in one WAL record, but a walk locks one page at a
-/// time: a walk is kept only if the generation it started at is
+/// A split (`engine::split`) or new groups (`engine::regroup`)
+/// change the directory and bump the generation in one WAL record,
+/// but a walk locks one page at a time: a walk is kept only if the generation it started at is
 /// still the one after it, else it starts again.
 pub(crate) fn cached_directory(
     index: Index,

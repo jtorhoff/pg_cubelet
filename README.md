@@ -149,7 +149,8 @@ a match is not scored.
 - **`VACUUM`**: dead rows are removed, and a list that has grown well past its expected length is split in
   two, by 2-means with k-means++ seeding [14]. This is the split step of SPFresh [15], without its
   reassignment of rows in neighboring lists. The default number of lists to probe grows with the square root
-  of the number of lists.
+  of the number of lists. In an index of 1,000 lists or more, `VACUUM` also clusters the centroids into groups
+  again once the splits have crowded the old ones.
 - **Recalibration**: rows unlike those the index was built on lower its recall. `cubelet.recalibrate()` measures
   again how many lists a search has to probe for the target recall, without a rebuild: the lists and the number
   of rows to rescore stay as they are. The optional background worker does the same for a scheduled index once

@@ -155,6 +155,8 @@ impl KMeans {
 
     /// [`train_batches`](Self::train_batches) on a sample of one
     /// batch.
+    // tests and `bench/vector/kernels`
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn train_sample<S: Sample + ?Sized>(
         sample: &S,
         dim: usize,

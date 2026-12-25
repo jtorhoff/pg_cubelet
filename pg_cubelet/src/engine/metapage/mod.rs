@@ -281,8 +281,8 @@ pub(crate) struct MetaPage {
     /// [`bump_inserted_on_page`]'s return value.
     pub(crate) inserted_since_build: u32,
     /// Bumped by each directory change since the build (a split's
-    /// publish) and by [`set_calibration`]: [`read`] reloads a
-    /// cached copy of another.
+    /// publish, new groups') and by [`set_calibration`]: [`read`]
+    /// reloads a cached copy of another.
     pub(crate) generation: u32,
     /// The lists the build trained, 0 for one too small to cluster
     /// ([`MetaPage::built_flat`]): the base
@@ -627,9 +627,9 @@ pub(crate) fn native_codec(dim: u32) -> (u32, u32, u32) {
 }
 
 /// Reads and validates block 0 (module docs). Cached per relcache
-/// lifetime ([`super::cache`]) and generation: a split or a new
-/// calibration bumps [`MetaPage::generation`], so each call reads
-/// that word fresh (one share-locked page) and decodes the page
+/// lifetime ([`super::cache`]) and generation: a split, new groups
+/// or a new calibration bump [`MetaPage::generation`], so each call
+/// reads that word fresh (one share-locked page) and decodes the page
 /// again only when it moved. A format or page layout other than this
 /// build's raises 55000.
 pub(crate) fn read(index: Index) -> MetaPage {
@@ -1351,10 +1351,11 @@ pub(crate) fn bump_inserted_on_page(
     count
 }
 
-/// The fields of a metapage image's payload a split
-/// (`engine::split`) changes in place, through [`edit_on_page`]. Only
-/// [`publish`](Self::publish) moves the generation: the others leave
-/// the directory as it was.
+/// The fields of a metapage image's payload VACUUM (`engine::split`,
+/// `engine::regroup`) changes in place, through [`edit_on_page`].
+/// Only [`publish`](Self::publish) and
+/// [`publish_groups`](Self::publish_groups) move the generation: the
+/// others leave the directory as it was.
 pub(crate) struct SplitFields<'a>(&'a mut MetaPageRaw);
 
 impl SplitFields<'_> {
@@ -1399,6 +1400,40 @@ impl SplitFields<'_> {
             ));
         }
         self.0.n_lists += 1;
+        self.0.generation = self.0.generation.wrapping_add(1);
+        self.stamp(recycle_xid);
+
+        Ok(())
+    }
+
+    /// The publish of new groups (`engine::regroup`): the center
+    /// pages, `centers`' first block and chain id, a new generation,
+    /// and `recycle_xid` the old directory's stamp. `Err` (nothing
+    /// changed) where they are not groups of this many lists or
+    /// their chain id was never reserved.
+    pub(crate) fn publish_groups(
+        &mut self,
+        n_lists: usize,
+        n_groups: u32,
+        centers: (u32, u32),
+        recycle_xid: u64,
+    ) -> Result<(), String> {
+        let lists = self.0.n_lists;
+        let (start, chain) = centers;
+        if lists as usize != n_lists
+            || !(1..=lists).contains(&n_groups)
+            || chain >= self.0.next_chain_id
+        {
+            return Err(format!(
+                "n_lists {lists} and next_chain_id {} for a \
+                 directory of {n_lists} entries in {n_groups} \
+                 groups and center chain {chain}",
+                self.0.next_chain_id
+            ));
+        }
+        self.0.centers_start = start;
+        self.0.centers_chain = chain;
+        self.0.n_groups = n_groups;
         self.0.generation = self.0.generation.wrapping_add(1);
         self.stamp(recycle_xid);
 

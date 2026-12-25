@@ -13,11 +13,11 @@
 //!
 //! Staleness: the metapage and the directory change through a
 //! rebuild, which swaps the relfilenode, and a split
-//! (`engine::split`), which bumps the metapage's generation in the
-//! record that changes the directory, as a new calibration does
-//! (`engine::recalibrate`): `metapage::read` checks that
-//! word on every call and replaces the entry, directory and all, when
-//! it moved. VACUUM rewrites list records in place, and `aminsert`
+//! (`engine::split`) or new groups (`engine::regroup`), which bump
+//! the metapage's generation in the record that changes the
+//! directory, as a new calibration does (`engine::recalibrate`):
+//! `metapage::read` checks that word on every call and replaces the
+//! entry, directory and all, when it moved. VACUUM rewrites list records in place, and `aminsert`
 //! appends to list chains and never touches the directory on disk; in
 //! the cached one it keeps where each list ended, a hint it checks
 //! ([`Directory::tail_hint`]). The rotation is a function of the
@@ -28,6 +28,7 @@
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
+    ops::Range,
     rc::Rc,
 };
 
@@ -283,6 +284,23 @@ impl Directory {
         self.heads.len()
     }
 
+    /// How many entries each group has.
+    pub(crate) fn group_sizes(&self) -> Vec<usize> {
+        (0..self.starts.len())
+            .map(|group| self.entries_of(group).len())
+            .collect()
+    }
+
+    /// Group `group`'s entries.
+    fn entries_of(
+        &self,
+        group: usize,
+    ) -> Range<usize> {
+        let end = self.starts.get(group + 1).copied();
+
+        self.starts[group]..end.unwrap_or(self.n_entries())
+    }
+
     pub(crate) fn centroid(
         &self,
         i: usize,
@@ -450,14 +468,7 @@ impl Directory {
         &self,
         groups: &[usize],
     ) -> Vec<usize> {
-        let end = |group: usize| {
-            self.starts
-                .get(group + 1)
-                .copied()
-                .unwrap_or(self.n_entries())
-        };
-
-        self.live(groups.iter().flat_map(|&g| self.starts[g]..end(g)))
+        self.live(groups.iter().flat_map(|&g| self.entries_of(g)))
     }
 
     /// The list a row goes to: the nearest

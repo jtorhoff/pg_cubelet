@@ -20,7 +20,9 @@ pg_pinecone's history.
     with a key on the filter column, `relaxed_order`, `strict_order` and what `auto` goes on with after its first
     batch rank every list.
   - About 1.5% of the inserted rows go to another list than their nearest, as a build's rows do.
-  - An index built with fewer lists has one group, and ranks them all until a `REINDEX`.
+  - An index built with fewer lists has one group, until `VACUUM` has split them into 1,000 or more. It then
+    groups the lists, and does so again whenever its splits have crowded the groups. No row moves, and searches
+    and inserts go on meanwhile.
   - An index names its lists through one more level of pages, the groups'. It is at least a page (8 kB) larger, and
     takes at most 2,037 dimensions, not 2,038. The metapage changed (tag 7): an index a development build wrote
     needs a `REINDEX`.
