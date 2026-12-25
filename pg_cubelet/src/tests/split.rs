@@ -2151,6 +2151,7 @@ fn the_report_names_the_error_and_counts_the_work() {
     .expect_err("a division by zero");
     let mut done = crate::engine::split::Outcome {
         splits: 3,
+        regrouped: Some(41),
         ..Default::default()
     };
     done.unsplit.waiting = 2;
@@ -2215,7 +2216,7 @@ fn the_report_names_the_error_and_counts_the_work() {
         "marking list 9 to wait stopped",
         "SQLSTATE 22003",
         "may try to split the list again",
-        "1 by an error",
+        "1 by an error; the lists put in 41 new groups",
     ] {
         assert!(said.contains(part), "lacks {part}: {said}");
     }

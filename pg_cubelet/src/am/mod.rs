@@ -314,7 +314,7 @@ pub(crate) unsafe fn guarded_callback(
     }
 }
 
-/// List splits and the reuse of retired pages
+/// List splits, new groups and the reuse of retired pages
 /// (`engine::split::maintain`); nothing under `ANALYZE` alone. NULL
 /// `stats` (no bulk-delete ran) keeps the index's statistics.
 #[pg_guard]
@@ -387,7 +387,7 @@ pub(crate) fn report_maintenance(
          list; left unsplit: {} with too few rows, {} whose rows \
          2-means cannot part, {} not grown a quarter since a split \
          came to nothing, {} that inserts kept ahead of, {} at the \
-         list ceiling, {} by an error{}{}",
+         list ceiling, {} by an error{}{}{}",
         index.qualified_name(),
         done.splits,
         done.dead,
@@ -399,6 +399,9 @@ pub(crate) fn report_maintenance(
         left.busy,
         left.full,
         errors,
+        done.regrouped.map_or(String::new(), |groups| {
+            format!("; the lists put in {groups} new groups")
+        }),
         if done.repaired {
             "; cleaned up after an interrupted VACUUM"
         } else {

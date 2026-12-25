@@ -51,6 +51,7 @@
 //!   index's growth warning, stats-staleness counter).
 //! - [`split`]: `amvacuumcleanup`'s list splits and the reuse of
 //!   the pages they retire.
+//! - [`regroup`]: the lists' groups made anew after the splits.
 //! - [`shadow`]: how much more a scan reads than after a rebuild,
 //!   by a small sample clustered as a build would.
 //! - [`cost`]: `amcostestimate` math.
@@ -88,6 +89,7 @@ pub(crate) mod pages;
 pub(crate) mod rabitq;
 pub(crate) mod rebuild;
 pub(crate) mod recalibrate;
+pub(crate) mod regroup;
 pub(crate) mod rng;
 pub(crate) mod rotation;
 pub(crate) mod rows;

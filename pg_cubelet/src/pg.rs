@@ -80,8 +80,8 @@ pub(crate) fn set_latch(pid: i32) {
     }
 }
 
-/// The next full transaction id, as a `u64`: what a split stamps
-/// retired pages with (`engine::split`).
+/// The next full transaction id, as a `u64`: what VACUUM stamps
+/// retired pages with (`engine::split`, `engine::regroup`).
 pub(crate) fn next_full_xid() -> u64 {
     // SAFETY: reads shared state under its own lock.
     unsafe { pg_sys::ReadNextFullTransactionId().value }

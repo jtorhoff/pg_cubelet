@@ -63,14 +63,13 @@
 //! every later retirement, as nbtree reuses deleted pages. The first
 //! VACUUM past it writes them free
 //! (`pages::free_page_body`) and records them in the free space map,
-//! where `Index::allocate` finds them for list chains. A page is
-//! reused when its chain id is no list's and none of the directory's
-//! own: only this module writes chains of new ids, and inserts extend
-//! only chains an entry names. Nothing holds a standby's queries
-//! against the stamp (but `hot_standby_feedback`): a scan checks
-//! every page's chain id
-//! (`chain::Walker::chain_pages`) and is cancelled where a reused
-//! page carries another.
+//! where `Index::allocate` finds them. A page is reused when its
+//! chain id is no list's and none of the directory's own: only this
+//! module and `engine::regroup` write chains of new ids, and inserts
+//! extend only chains an entry names. Nothing holds a standby's
+//! queries against the stamp (but `hot_standby_feedback`): a scan
+//! checks every page's chain id (`chain::Walker::chain_pages`) and is
+//! cancelled where a reused page carries another.
 //!
 //! ## Interruption
 //! Until 4 nothing names the new chains, so a split that stops leaves
@@ -110,6 +109,7 @@ use super::{
     options::{self, MAX_N_LISTS},
     pages::{self, Geometry, ListBody, ListPage, ListRecord},
     rabitq,
+    regroup::regroup,
     rng::{SplitMix64, domain},
     rotation::Rotation,
     scan::{cached_directory, cached_rotation},
@@ -144,6 +144,8 @@ pub(crate) struct Outcome {
     pub(crate) dead: u64,
     /// Pages written free for reuse.
     pub(crate) freed: u32,
+    /// The groups the lists were put in anew (`engine::regroup`).
+    pub(crate) regrouped: Option<u32>,
     /// Lists past the bound left unsplit, by why.
     pub(crate) unsplit: Unsplit,
     /// A VACUUM a crash or a cancel cut short was cleaned up after.
@@ -278,6 +280,7 @@ impl Outcome {
             splits,
             dead,
             freed,
+            regrouped,
             unsplit,
             repaired,
             failed,
@@ -286,6 +289,7 @@ impl Outcome {
         *splits == 0
             && *dead == 0
             && *freed == 0
+            && regrouped.is_none()
             && *unsplit == Unsplit::default()
             && !repaired
             && failed.is_empty()
@@ -331,8 +335,9 @@ pub(crate) fn flat_split_bound(
 /// `amvacuumcleanup`'s list maintenance (module docs): walks every
 /// list; past the stamp, reuses retired pages; then splits each list
 /// past its bound ([`split_bound`], [`flat_split_bound`]), largest
-/// first. What it did goes to
-/// `outcome`, which outlives an error.
+/// first; then groups the lists anew if they have outgrown their
+/// groups (`engine::regroup`). What it did goes to `outcome`, which
+/// outlives an error.
 pub(crate) fn maintain(
     index: Index,
     heap: Heap,
@@ -395,16 +400,45 @@ pub(crate) fn maintain_with(
         // The build's counts say nothing: better one exact list.
         queue.clear();
     }
-    if !queue.is_empty() {
+    let splitting = !queue.is_empty();
+    if splitting {
         set_running(index, true);
         if !split_all(index, heap, queue, bound, outcome) {
             // The flag stays: the next VACUUM repairs.
             return;
         }
-    } else if !state.interrupted {
-        return;
     }
+    if splitting || state.interrupted {
+        set_running(index, false);
+    }
+    outcome.regrouped = regroup_lists(index);
+}
+
+/// [`regroup`] in a subtransaction of its own. An error is a WARNING:
+/// the lists keep their groups, and the pages written are stamped,
+/// for a VACUUM to free.
+fn regroup_lists(index: Index) -> Option<u32> {
+    let caught = match isolated(|| regroup(index)) {
+        Ok(None) => return None,
+        Ok(regrouped) => {
+            set_running(index, false);
+
+            return regrouped;
+        }
+        Err(caught) => caught,
+    };
+    warn_of(
+        index,
+        "grouping the lists anew stopped",
+        "the lists keep their groups; the next VACUUM tries again",
+        &caught,
+    );
+    // An error here ends the maintenance with the split flag set: the
+    // next VACUUM repairs.
+    stamp(index);
     set_running(index, false);
+
+    None
 }
 
 /// [`count_filter_values`] in a subtransaction of its own. An error
@@ -1488,7 +1522,6 @@ fn publish(
     buffer::write(index, [(&mut old, Image::Delta)], |[image]| {
         pages::seal_in_place(image.contents_mut())
     });
-    // A directory page is never a reused one (`Index::allocate`).
     let mut fresh =
         (last.n_entries == per_page).then(|| index.extend());
     // The last page gains the new entry, or the link to its page.
@@ -1605,15 +1638,16 @@ fn stamp(index: Index) {
     edit_meta(index, |fields| fields.stamp(fxid));
 }
 
-/// Sets or clears the metapage's split flag, one record.
-fn set_running(
+/// Sets or clears the metapage's split flag, set while a VACUUM
+/// writes pages nothing names yet, one record.
+pub(super) fn set_running(
     index: Index,
     running: bool,
 ) {
     edit_meta(index, |fields| fields.set_split_running(running));
 }
 
-fn edit_meta(
+pub(super) fn edit_meta(
     index: Index,
     edit: impl FnOnce(&mut SplitFields<'_>),
 ) {
@@ -1625,7 +1659,7 @@ fn edit_meta(
 
 /// Changes the metapage's split fields in one record; an `Err` from
 /// `edit` (nothing written) is a corrupt metapage.
-fn edit_meta_result<T>(
+pub(super) fn edit_meta_result<T>(
     index: Index,
     edit: impl FnOnce(&mut SplitFields<'_>) -> Result<T, String>,
 ) -> T {

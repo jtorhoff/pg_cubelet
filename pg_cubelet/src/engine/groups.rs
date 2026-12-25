@@ -11,7 +11,8 @@
 //!
 //! From [`MIN_LISTS`] lists on an index keeps the build's groups in
 //! its directory ([`Grouping`]), where inserts and scans use them
-//! (`engine::cache`).
+//! (`engine::cache`). VACUUM makes them anew once the index has
+//! [`outgrown`] them (`engine::regroup`).
 //! Clean-room from the papers: no code from any proprietary or
 //! third-party implementation.
 
@@ -20,7 +21,7 @@
 use std::ops::Range;
 
 use super::{
-    kmeans::{KMeans, Keyed, draw_sample},
+    kmeans::{KMeans, Keyed, MAX_ITERATIONS, draw_sample},
     metric::{Metric, in_index_space},
 };
 
@@ -48,6 +49,19 @@ pub(crate) const SEARCHED: usize = 16;
 /// 32 read 1% to 13% more.
 pub(crate) const RANKED: usize = 64;
 
+/// How many times a new grouping's even [`company`] an index's own
+/// may reach before VACUUM makes new groups ([`outgrown`]). Simulated
+/// (SIFT1M and wiki_dpr 768-d in 2,500 to 9,500 lists, 1.3 to 7
+/// times the built rows, of old topics and new): old groups cost no
+/// recall, a search reads as many codes as with new ones within 2%,
+/// but compares more lists, at 2 about 1.2 (SIFT1M) to 1.5
+/// (wiki_dpr) times as many. New groups come to 1.1 to 1.3.
+const OUTGROWN: f64 = 2.0;
+
+/// The most of the old [`company`] that new groups may leave to be
+/// worth their pages: some centroids do not part better.
+const WORTH: f64 = 0.75;
+
 /// Rows bucketed by group at a time: enough that a group's share
 /// fills whole tiles, and little memory a worker.
 const BUCKET_ROWS: usize = 8_192;
@@ -55,6 +69,39 @@ const BUCKET_ROWS: usize = 8_192;
 /// `2 sqrt(lists)` groups, of about `sqrt(lists) / 2` lists.
 pub(crate) fn default_groups(n_lists: usize) -> u32 {
     (2.0 * (n_lists as f64).sqrt()).ceil() as u32
+}
+
+/// The lists in a list's group, itself included, on average over the
+/// lists: what each group searched adds to a query's comparisons,
+/// where queries lie as the lists do. A crowded group counts by the
+/// lists it holds, so one of few hardly does.
+fn company(sizes: &[usize]) -> f64 {
+    let lists: usize = sizes.iter().sum();
+    let pairs: f64 = sizes.iter().map(|&n| (n as f64).powi(2)).sum();
+
+    pairs / lists.max(1) as f64
+}
+
+/// Whether an index with groups of `sizes` lists has outgrown them:
+/// it has `grouped_from` lists (a build's: [`MIN_LISTS`]), and its
+/// [`company`] is [`OUTGROWN`] times a new grouping's even one.
+pub(crate) fn outgrown(
+    sizes: &[usize],
+    grouped_from: usize,
+) -> bool {
+    let lists: usize = sizes.iter().sum();
+    let even = lists as f64 / f64::from(default_groups(lists));
+
+    lists >= grouped_from && company(sizes) >= OUTGROWN * even
+}
+
+/// Whether groups of `new` sizes are worth writing in place of the
+/// `old`.
+pub(crate) fn worthwhile(
+    new: &[usize],
+    old: &[usize],
+) -> bool {
+    company(new) <= WORTH * company(old)
 }
 
 /// How an index's lists lie in groups: the lists of one after those
@@ -76,8 +123,14 @@ impl Grouping {
         seed: u64,
         parallelism: usize,
     ) -> Grouping {
-        let (centers, lists) =
-            clusters(centroids, n_groups, metric, seed, parallelism);
+        let (centers, lists) = clusters(
+            &refs(centroids),
+            n_groups,
+            metric,
+            seed,
+            parallelism,
+            || {},
+        );
         let sizes = lists.iter().map(Vec::len).collect();
         *centroids = lists
             .into_iter()
@@ -139,33 +192,41 @@ fn mean(vectors: &[Vec<f32>]) -> Vec<f32> {
         .collect()
 }
 
+fn refs(vectors: &[Vec<f32>]) -> Vec<&[f32]> {
+    vectors.iter().map(Vec::as_slice).collect()
+}
+
 /// `centroids` clustered in about `n_groups` groups: the centers,
 /// and each one's lists, ascending. `parallelism` changes no group
-/// ([`KMeans::train_sample`]).
-fn clusters(
-    centroids: &[Vec<f32>],
+/// ([`KMeans::train_batches`]). `tick` runs before each pass over
+/// the centroids (a cancel check).
+pub(crate) fn clusters(
+    centroids: &[&[f32]],
     n_groups: u32,
     metric: Metric,
     seed: u64,
     parallelism: usize,
+    mut tick: impl FnMut(),
 ) -> (Vec<Vec<f32>>, Vec<Vec<usize>>) {
     let metric = metric.partition();
     let k = centroids.len();
     let (places, rng) = draw_sample(k, k, seed);
-    let sample: Vec<&[f32]> =
-        places.iter().map(|&c| centroids[c].as_slice()).collect();
-    let top = KMeans::train_sample(
-        sample.as_slice(),
+    let mut sample: Vec<&[f32]> =
+        places.iter().map(|&c| centroids[c]).collect();
+    let top = KMeans::train_batches(
+        &mut sample,
         centroids[0].len(),
         n_groups,
         metric,
         rng,
         parallelism,
+        (0..MAX_ITERATIONS).inspect(|_| tick()),
+        MIN_LISTS,
+        |_| false,
     );
-    let all: Vec<&[f32]> =
-        centroids.iter().map(Vec::as_slice).collect();
+    tick();
     let mut group_of = vec![0usize; k];
-    top.assign_rows(&all, metric, &mut group_of);
+    top.assign_rows(centroids, metric, &mut group_of);
     let mut lists = vec![Vec::new(); top.centroids.len()];
     for (list, &group) in group_of.iter().enumerate() {
         lists[group].push(list);
@@ -204,8 +265,14 @@ impl<'a> Groups<'a> {
         seed: u64,
         parallelism: usize,
     ) -> Self {
-        let (centers, lists) =
-            clusters(centroids, n_groups, metric, seed, parallelism);
+        let (centers, lists) = clusters(
+            &refs(centroids),
+            n_groups,
+            metric,
+            seed,
+            parallelism,
+            || {},
+        );
 
         Groups::with(centers, lists, centroids, metric)
     }
@@ -366,6 +433,54 @@ mod tests {
     /// The centers [`Groups::new`] trains and leaves, one a group.
     fn centers_of(groups: &Groups<'_>) -> Vec<Vec<f32>> {
         groups.centers.centroids().to_vec()
+    }
+
+    /// The groups a build makes are not outgrown while their lists
+    /// double; one group is from the first lists a build would
+    /// group, and crowded ones by the lists they hold.
+    #[test]
+    fn groups_are_outgrown_by_the_lists_beside_a_list() {
+        let outgrown = |sizes: &[usize]| outgrown(sizes, MIN_LISTS);
+        assert!(!outgrown(&[999]));
+        assert!(outgrown(&[1_000]));
+        // 10,000 lists in the 200 groups a build makes.
+        let even = vec![50; 200];
+        assert!(!outgrown(&even));
+        let grown = |times: usize| vec![50 * times; 200];
+        assert!(!outgrown(&grown(3)));
+        // Four times the lists have twice the groups.
+        assert!(outgrown(&grown(4)));
+        // Ten times the average, but few of the lists.
+        let mut one = even.clone();
+        one[0] = 500;
+        assert!(!outgrown(&one));
+        // A sixth of the groups with most of the lists.
+        let crowded: Vec<usize> = (0..200)
+            .map(|g| {
+                if g < 33 {
+                    250
+                } else {
+                    10
+                }
+            })
+            .collect();
+        assert!(outgrown(&crowded));
+        assert!(worthwhile(&even, &crowded));
+        assert!(!worthwhile(&crowded, &crowded));
+        assert!(!worthwhile(&[4, 4], &[5, 5]));
+        assert!(worthwhile(&[3, 3, 3], &[5, 4]));
+    }
+
+    /// The clustering asks for a cancel before each of its passes.
+    #[test]
+    fn clustering_ticks_before_every_pass() {
+        let centroids = random_rows(14, 90, 20, 0.0);
+        let mut ticks = 0;
+        clusters(&refs(&centroids), 12, Metric::L2, 3, 0, || {
+            ticks += 1
+        });
+        // An iteration at least, and the last assignment.
+        assert!((2..=MAX_ITERATIONS + 1).contains(&ticks), "{ticks}");
     }
 
     /// Every list is in the group of its exact nearest center, and

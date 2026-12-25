@@ -1,7 +1,7 @@
 //! The backend's cache of each index's metapage, centroid directory
 //! and rotation: read or built once per relcache lifetime and
-//! metapage generation (a split reloads the directory; the rotation
-//! survives), not once per call.
+//! metapage generation (a split or new groups reload the directory;
+//! the rotation survives), not once per call.
 //!
 //! Owned by Rust and refcounted, so nothing a scan holds can dangle:
 //! an invalidation processed mid-scan (the first lock a backend takes
@@ -13,21 +13,23 @@
 //!
 //! Staleness: the metapage and the directory change through a
 //! rebuild, which swaps the relfilenode, and a split
-//! (`engine::split`), which bumps the metapage's generation in the
-//! record that changes the directory, as a new calibration does
-//! (`engine::recalibrate`): `metapage::read` checks that
-//! word on every call and replaces the entry, directory and all, when
-//! it moved. VACUUM rewrites list records in place, and `aminsert`
-//! appends to list chains and never touches the directory on disk; in
-//! the cached one it keeps where each list ended, a hint it checks
-//! ([`Directory::tail_hint`]). The rotation is a function of the
-//! metapage's seed and dimension, so a new generation keeps it. The
-//! one metapage field inserts do change, `inserted_since_build`, is
+//! (`engine::split`) or new groups (`engine::regroup`), which bump
+//! the metapage's generation in the record that changes the
+//! directory, as a new calibration does (`engine::recalibrate`):
+//! `metapage::read` checks that word on every call and replaces the
+//! entry, directory and all, when it moved. VACUUM rewrites list
+//! records in place, and `aminsert` appends to list chains and never
+//! touches the directory on disk; in the cached one it keeps where
+//! each list ended, a hint it checks ([`Directory::tail_hint`]).
+//! The rotation is a function of the metapage's seed and dimension,
+//! so a new generation keeps it. The one metapage field inserts do
+//! change, `inserted_since_build`, is
 //! advisory through this cache ([`MetaPage::inserted_since_build`]).
 
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
+    ops::Range,
     rc::Rc,
 };
 
@@ -283,6 +285,23 @@ impl Directory {
         self.heads.len()
     }
 
+    /// How many entries each group has.
+    pub(crate) fn group_sizes(&self) -> Vec<usize> {
+        (0..self.starts.len())
+            .map(|group| self.entries_of(group).len())
+            .collect()
+    }
+
+    /// Group `group`'s entries.
+    fn entries_of(
+        &self,
+        group: usize,
+    ) -> Range<usize> {
+        let end = self.starts.get(group + 1).copied();
+
+        self.starts[group]..end.unwrap_or(self.n_entries())
+    }
+
     pub(crate) fn centroid(
         &self,
         i: usize,
@@ -450,14 +469,7 @@ impl Directory {
         &self,
         groups: &[usize],
     ) -> Vec<usize> {
-        let end = |group: usize| {
-            self.starts
-                .get(group + 1)
-                .copied()
-                .unwrap_or(self.n_entries())
-        };
-
-        self.live(groups.iter().flat_map(|&g| self.starts[g]..end(g)))
+        self.live(groups.iter().flat_map(|&g| self.entries_of(g)))
     }
 
     /// The list a row goes to: the nearest

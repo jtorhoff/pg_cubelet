@@ -427,12 +427,12 @@ impl<'rel> Index<'rel> {
         }
     }
 
-    /// A page for a list chain, locked exclusively: write it whole
+    /// A page for a list or directory chain, both of whose readers
+    /// check a page's chain id, locked exclusively: write it whole
     /// with [`Image::Full`]. A page VACUUM freed (`engine::split`)
     /// if the free space map has one this backend can lock at once
     /// and that is still new or carries the free signature
-    /// (`pages::is_free`), else [`extend`](Self::extend). Only list
-    /// chains take reused pages: a directory page is extended.
+    /// (`pages::is_free`), else [`extend`](Self::extend).
     /// The conditional lock, as nbtree's `_bt_allocbuf`: the caller
     /// may hold a tail page, and a page the map names stale may be
     /// in use.

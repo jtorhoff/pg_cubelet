@@ -900,8 +900,13 @@ fn the_stamp_only_moves_forward_until_it_is_cleared() {
 
     let first = SplitFields(&mut raw).reserve_chain_ids(2).unwrap();
     assert_eq!((first, raw.next_chain_id), (13, 15));
+    SplitFields(&mut raw).set_split_running(true);
+    SplitFields(&mut raw).keep_groups();
+    assert!(split_state_of(&raw).keeps_groups);
     SplitFields(&mut raw).publish(10, first, 90).unwrap();
     assert_eq!((raw.n_lists, raw.generation), (11, 4));
+    let state = split_state_of(&raw);
+    assert!(state.interrupted && !state.keeps_groups);
     assert_eq!(stamp(&raw), Some(90));
     SplitFields(&mut raw).stamp(95);
     assert_eq!(stamp(&raw), Some(95));
@@ -921,6 +926,45 @@ fn a_publish_that_does_not_match_changes_nothing() {
     raw.next_chain_id = u32::MAX;
     assert!(SplitFields(&mut raw).reserve_chain_ids(1).is_err());
     assert_eq!(raw.next_chain_id, u32::MAX);
+}
+
+/// New groups replace the center pages, move the generation and
+/// stamp the old; a directory of another length, no group or more
+/// than lists, and a chain id never reserved change nothing.
+#[test]
+fn new_groups_are_published_only_for_the_lists_there_are() {
+    let mut raw = MetaPageRaw::decode(&payload_of(&meta(128)));
+    let first = SplitFields(&mut raw).reserve_chain_ids(4).unwrap();
+    let before = raw;
+    for (lists, groups, chain) in [
+        (9, 3, first),
+        (10, 0, first),
+        (10, 11, first),
+        (10, 3, first + 4),
+    ] {
+        let published = SplitFields(&mut raw).publish_groups(
+            lists,
+            groups,
+            (77, chain),
+            90,
+        );
+        assert!(published.is_err(), "{lists} {groups} {chain}");
+        assert_eq!(raw, before);
+    }
+
+    SplitFields(&mut raw)
+        .publish_groups(10, 3, (77, first + 3), 90)
+        .unwrap();
+
+    let want = MetaPageRaw {
+        centers_start: 77,
+        centers_chain: first + 3,
+        n_groups: 3,
+        generation: before.generation + 1,
+        recycle_xid: 90,
+        ..before
+    };
+    assert_eq!(raw, want);
 }
 
 /// The count stored for a measured one gives it back, or a probe or
