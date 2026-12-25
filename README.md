@@ -80,126 +80,126 @@ AVX2 or NEON at runtime, so no `target-cpu` flag is needed. For running the test
 
 ## How the index works
 
-`cubelet` is an inverted-file (IVF) index [1] with RaBitQ codes. Vectors are clustered into lists, and each
-list holds a small binary code per row instead of the vector. A search scores the codes in the lists
-nearest the query, then computes exact distances from the table for the best candidates. Numbers in
-brackets refer to the [papers](#papers) below; the [SQL reference](docs/reference.md) has the details and
-the settings.
+`cubelet` is an inverted-file (IVF) index [1] of RaBitQ codes [2]. The rows are clustered into lists, and each
+list stores its vectors as codes of about one bit per dimension. A search scores the codes in the lists nearest
+the query, then ranks the best candidates by their exact distance, read from the table. Numbers in brackets
+refer to the [papers](#papers); the [SQL reference](docs/reference.md) has the settings and measurements.
 
 ### What is stored
 
-- **Metapage**: the index's parameters, its random seed and the search defaults measured by its build or its
-  last recalibration.
-- **Filter statistics**: one page, only if the index has a filter column.
-- **Centroid directory**: two levels of pages. The lists are in groups of close ones: the upper level holds each
-  group's center, the lower one the centroid and first page of each of its lists. An index built with fewer than
-  1,000 lists has a single group, until `VACUUM` has split them into that many.
-- **List pages**: a record for each row, with its code, a few correction terms, its location in the table
-  and, if there is one, its filter value. At 768 dimensions a record is 116 bytes (125 with a filter
-  column), 64 to a page, against about 3 KB for the `vector` itself.
+- **Metapage**: the index's parameters, its random seed and its calibrated search defaults.
+- **Filter statistics**: one page with the counts of the most frequent filter values, if the index has a filter
+  column.
+- **Centroid directory**: the lists in groups of close ones, on two levels of pages: each group's center, then the
+  centroid and first page of each of its lists. An index built with fewer than 1,000 lists has a single group.
+  Sessions share one copy of the directory in memory if it takes 1 MB or more.
+- **List pages**: a record for each row, with its code, four correction terms, its location in the table and its
+  filter value, if any. At 768 dimensions a record is 116 bytes (125 with a filter column), against about 3 KB
+  for the `vector` itself.
 
-### Construction
+### Build
 
-1. **Cluster.** By default the build makes about `sqrt(rows)` lists (`n_lists`). It runs k-means on a sample
-   of the rows, finishing with mini-batch steps if the sample is large [2]. The full iterations skip
-   comparisons that, by the triangle inequality, cannot change a row's list [3]. Cosine indexes use spherical
-   k-means [4]. Inner-product indexes cluster by L2, a simpler variant of [5], as the centroid with the
-   largest norm would otherwise attract most rows.
-2. **Assign.** Each row joins the list of its nearest centroid. From 1,000 lists on, the centroids are
-   themselves clustered into about `2 * sqrt(lists)` groups, and a row is compared only with the centroids in
-   its 16 closest groups [6, 7]. That is much faster over many lists, but the centroid it finds is not always
-   the nearest of all. The index keeps these groups for inserts and searches. The mini-batch steps of k-means
-   assign their rows the same way, by groups of their own.
-3. **Encode.** The row's offset from its centroid is padded with zeros to a multiple of 64 dimensions (at
-   least 256), randomly rotated and reduced to one sign bit per dimension: its RaBitQ code [8]. The rotation
-   combines random signs, Walsh-Hadamard transforms [9] and permutations, after [10, 11, 12]; it is
-   regenerated from the seed, not stored.
-4. **Write.** The records are sorted by list and written, their codes interleaved in blocks of 16, 32 or 64
-   rows, so that SIMD instructions score a block at a time [13].
-5. **Calibrate.** The build runs up to 200 sample queries against the new lists and keeps the cheapest
-   number of lists to probe and rows to rescore that reaches the target recall@10 (0.95 by default). It ranks
-   the lists as a search does, so the numbers make up for near lists that the groups miss.
+1. **Sample.** K-means trains on a random sample [3, 4] of 250 rows per list, but at least 100,000 (every row of a
+   smaller table). From 32 dimensions on, the sample is held in memory as 8-bit floats, a variant of [5].
+2. **Cluster.** By default there are `sqrt(rows)` lists (`n_lists`). Up to ten Lloyd iterations [6] run on the first
+   100,000 sample rows (fewer if memory is short), then mini-batch steps on the others [7]. An iteration compares a
+   row only with the centroids that moved far enough to have become its nearest: the triangle inequality rules out
+   the rest [8, 9]. Cosine indexes use spherical k-means [10]. Inner-product indexes cluster by L2, a simpler
+   variant of [11], as the centroid with the largest norm would otherwise attract most rows.
+3. **Assign.** Each row joins the list of its nearest centroid. From 1,000 lists on, the centroids are themselves
+   clustered into about `2 * sqrt(lists)` groups, and a row is compared only with those in its 16 nearest groups
+   [12, 13]. This is much faster, but can miss the nearest centroid. The index keeps the groups for inserts and
+   searches.
+4. **Encode.** The row's offset from its centroid is padded with zeros to a multiple of 64 dimensions (at least 256)
+   and randomly rotated. The signs of the result are the row's code [2]. The rotation is four rounds of random
+   signs, 64-point Walsh-Hadamard transforms [14] and a permutation, after [15, 16, 17]. It is not stored, but
+   regenerated from the seed with SplitMix64 [18].
+5. **Write.** The records are sorted by list, and their codes interleaved in blocks of 16, 32 or 64 rows, which SIMD
+   instructions score together [19].
+6. **Calibrate.** Up to 200 sample queries (rows of the table, or your own with `calibration_queries`) search the new
+   lists. The index keeps the cheapest number of lists to probe and rows to rescore that reaches the target
+   recall@10 (`target_recall`, 0.95 by default) with a safety margin.
 
-A build clusters and assigns on several threads (`cubelet.build_parallelism`) and holds at most 256 MB by default
-(`cubelet.build_work_mem`; more only if a very large table needs it), sorting on temporary files past that.
-`pg_stat_progress_create_index` shows its phase and progress.
-
-An index built on fewer than 1,000 rows (`small_n_threshold`) is not clustered or calibrated: it is one
-flat list, and a search reads all of it and is exact. Once it has grown past that, `VACUUM` splits the
-list, and searches become approximate, with uncalibrated defaults until a rebuild.
+A table of fewer than 1,000 rows (`small_n_threshold`) gets a flat index: one list, which a search reads whole, so
+its results are exact. Once it has grown past that, `VACUUM` splits the list, and searches become approximate, with
+uncalibrated defaults until a rebuild.
 
 ### Search
 
-1. Pick the lists whose centroids are nearest the query. In an index of more than 64 groups (over 1,024 lists
-   when built), the query is compared with the groups' centers first, then only with the centroids in the 64
-   closest groups [6, 7], unless those hold too few lists. Searches with an equality filter on the index's filter
-   column, those that go on for more rows, and all under `relaxed_order` or `strict_order`
-   (`cubelet.iterative_scan`) compare every centroid.
-2. Quantize the query to 4 bits per dimension and score every code in those lists with table lookups
-   [8, 13]. The estimated distance is unbiased and comes with an error bound.
-3. Fetch the best candidates from the table and compute their exact distances. By default the first batch
-   can stop early, after at least 100 rows, once the error bound shows that the remaining candidates are
-   very unlikely to reach the top results [8].
+1. **Pick lists.** The lists whose centroids are nearest the query are probed. With more than 64 groups, only the
+   centroids in the 64 nearest are compared [12, 13], unless those hold too few lists. Searches that filter on the
+   filter column or go on past the first batch, and all under `relaxed_order` or `strict_order`
+   (`cubelet.iterative_scan`), compare every centroid.
+2. **Score codes.** The query is rotated like the rows and quantized to 4 bits per dimension, with random rounding.
+   Table lookups then score every code in the lists, a block at a time [2, 19]. The estimated distance is unbiased
+   and comes with an error bound.
+3. **Rescore.** The best candidates are fetched from the table, best estimate first, and sorted by exact distance.
+   By default the first batch can stop early, after at least 100 rows, once the error bound (doubled, for safety)
+   shows that the remaining candidates are very unlikely to reach the top results [2].
 
-Each batch of results is sorted by exact distance: a search can miss a row, but never ranks one by its
-estimate. If the query needs more rows, the scan goes on with further batches, and by default the order
-then holds only within each batch. It ends once it has rescored 20,000 rows by default
+So a search can miss a row, but never ranks one by its estimate. If the query needs more rows, the scan goes on with
+further batches, and by default the order then holds only within each batch. It ends after rescoring 20,000 rows
 (`cubelet.max_scan_tuples`), even if the `LIMIT` is not filled.
 
-An equality filter on the index's filter column is applied during the search. If the index estimates that
-at most 1% of the rows match (`cubelet.mode_l_threshold`), it finds all of them in the lists and rescores
-every one, which is exact. Otherwise it searches as above, but probes up to half of the lists and
-rescores up to 1,000 rows by default. Only matching rows become candidates, and a block of codes without
-a match is not scored.
+An equality filter on the filter column is applied while the codes are read. If the statistics put the matching rows
+at 1% or less (`cubelet.mode_l_threshold`), the search finds all of them in the lists and rescores every one, which
+is exact. Otherwise it goes as above with only matching rows as candidates, but probes more lists (up to half) and
+rescores up to 1,000 rows by default.
 
 ### Changes over time
 
-- **Insert**: the row is encoded and appended to the list of its nearest centroid, found by groups as the build
-  does. Centroids do not move.
-- **`VACUUM`**: dead rows are removed, and a list that has grown well past its expected length is split in
-  two, by 2-means with k-means++ seeding [14]. This is the split step of SPFresh [15], without its
-  reassignment of rows in neighboring lists. The default number of lists to probe grows with the square root
-  of the number of lists.
-- **New groups**: both halves of a split list stay in its group, so groups fill up. Once they are crowded, in an
-  index of 1,000 lists or more, `VACUUM` clusters the centroids into groups again. That rewrites the centroid
-  directory only: no row moves, and searches and inserts go on meanwhile.
-- **Recalibration**: rows unlike those the index was built on lower its recall. `cubelet.recalibrate()` measures
-  again how many lists a search has to probe for the target recall, without a rebuild: the lists and the number
-  of rows to rescore stay as they are.
-- **Rebuild**: only a `REINDEX` clusters all rows anew. `cubelet.index_overread()` tests how much more a search
-  reads than it would after one, by comparing the index with a small, freshly clustered sample of the table.
+- **Insert**: the row is encoded and appended to the list of its nearest centroid, found by groups as in the build.
+  Centroids do not move.
+- **`VACUUM`** removes dead rows and splits a list over 1.5 times its expected length in two, by 2-means with k-means++
+  seeding [20]. This is the split step of SPFresh [21], without its reassignment of rows in neighboring lists. The
+  default number of lists to probe grows with the square root of the number of lists. From 1,000 lists on, `VACUUM`
+  also groups the lists anew once splits have made the groups about twice as crowded as even ones.
+- **Recalibration**: rows unlike those the index was built on lower its recall. `cubelet.recalibrate()` measures again
+  how many lists to probe for the target recall, without a rebuild.
+- **Rebuild**: only a `REINDEX` clusters all rows anew. `cubelet.index_overread()` tests how much more a search reads
+  than it would after one, by comparing the index with a small sample of the table [22], freshly clustered.
 
-The optional background worker (`shared_preload_libraries = 'pg_cubelet'`) does the last two for the indexes
-scheduled with `cubelet.schedule_maintenance()`, and schedules by itself an index built flat that the table has
-outgrown (at 2,000 rows by default):
+The optional background worker (`shared_preload_libraries = 'pg_cubelet'`) maintains the indexes scheduled with
+`cubelet.schedule_maintenance()`, and schedules by itself a flat index that its table has outgrown (at 2,000 rows by
+default):
 
 - It recalibrates an index once a fifth of its rows are new.
-- It rebuilds an index built flat once outgrown, and any other when it passes 100,000 or 1,000,000 rows
-  (`cubelet.auto_rebuild_at`) and has at least doubled since its last build.
-- It only warns of an index that is due but holds more than twice the largest of those sizes, and of any not built
-  flat once the extra work of its searches adds up to the cost of a rebuild (by default), a rent-or-buy rule [16].
+- It rebuilds an outgrown flat index, and any other that passes 100,000 or 1,000,000 rows
+  (`cubelet.auto_rebuild_at`) and has at least doubled since its last build. If the index holds more than twice the
+  largest of those sizes, it only warns.
+- It also warns once the extra work of an index's searches adds up to the cost of a rebuild, a rent-or-buy rule [23].
+
+The [runbook](docs/runbook.md#index-maintenance) has the details.
 
 ### Papers
 
 1. Jégou, Douze, Schmid. *Product Quantization for Nearest Neighbor Search.* TPAMI 2011.
-2. Sculley. *Web-Scale K-Means Clustering.* WWW 2010.
-3. Hamerly. *Making k-means Even Faster.* SDM 2010.
-4. Dhillon, Modha. *Concept Decompositions for Large Sparse Text Data Using Clustering.* Machine Learning 2001.
-5. Auvolat et al. *Clustering is Efficient for Approximate Maximum Inner Product Search.* arXiv:1507.05910, 2015.
-6. Nistér, Stewénius. *Scalable Recognition with a Vocabulary Tree.* CVPR 2006.
-7. Muja, Lowe. *Scalable Nearest Neighbor Algorithms for High Dimensional Data.* TPAMI 2014.
-8. Gao, Long. *RaBitQ: Quantizing High-Dimensional Vectors with a Theoretical Error Bound for Approximate
+2. Gao, Long. *RaBitQ: Quantizing High-Dimensional Vectors with a Theoretical Error Bound for Approximate
    Nearest Neighbor Search.* SIGMOD 2024.
-9. Fino, Algazi. *Unified Matrix Treatment of the Fast Walsh-Hadamard Transform.* IEEE Transactions on
-   Computers 1976.
-10. Ailon, Chazelle. *Approximate Nearest Neighbors and the Fast Johnson-Lindenstrauss Transform.* STOC 2006.
-11. Yu et al. *Orthogonal Random Features.* NeurIPS 2016.
-12. Le, Sarlós, Smola. *Fastfood: Computing Hilbert Space Expansions in Loglinear Time.* ICML 2013.
-13. André, Kermarrec, Le Scouarnec. *Cache Locality Is Not Enough: High-Performance Nearest Neighbor Search
+3. Bentley, Floyd. *Programming Pearls: A Sample of Brilliance.* Communications of the ACM 1987.
+4. Lemire. *Fast Random Integer Generation in an Interval.* ACM TOMACS 2019.
+5. Micikevicius et al. *FP8 Formats for Deep Learning.* arXiv:2209.05433, 2022.
+6. Lloyd. *Least Squares Quantization in PCM.* IEEE Transactions on Information Theory 1982.
+7. Sculley. *Web-Scale K-Means Clustering.* WWW 2010.
+8. Hamerly. *Making k-means Even Faster.* SDM 2010.
+9. Kaukoranta, Fränti, Nevalainen. *A Fast Exact GLA Based on Code Vector Activity Detection.* IEEE Transactions
+   on Image Processing 2000.
+10. Dhillon, Modha. *Concept Decompositions for Large Sparse Text Data Using Clustering.* Machine Learning 2001.
+11. Auvolat et al. *Clustering is Efficient for Approximate Maximum Inner Product Search.* arXiv:1507.05910, 2015.
+12. Nistér, Stewénius. *Scalable Recognition with a Vocabulary Tree.* CVPR 2006.
+13. Muja, Lowe. *Scalable Nearest Neighbor Algorithms for High Dimensional Data.* TPAMI 2014.
+14. Fino, Algazi. *Unified Matrix Treatment of the Fast Walsh-Hadamard Transform.* IEEE Transactions on
+    Computers 1976.
+15. Ailon, Chazelle. *Approximate Nearest Neighbors and the Fast Johnson-Lindenstrauss Transform.* STOC 2006.
+16. Yu et al. *Orthogonal Random Features.* NeurIPS 2016.
+17. Le, Sarlós, Smola. *Fastfood: Computing Hilbert Space Expansions in Loglinear Time.* ICML 2013.
+18. Steele, Lea, Flood. *Fast Splittable Pseudorandom Number Generators.* OOPSLA 2014.
+19. André, Kermarrec, Le Scouarnec. *Cache Locality Is Not Enough: High-Performance Nearest Neighbor Search
     with Product Quantization Fast Scan.* VLDB 2015.
-14. Arthur, Vassilvitskii. *k-means++: The Advantages of Careful Seeding.* SODA 2007.
-15. Xu et al. *SPFresh: Incremental In-Place Update for Billion-Scale Vector Search.* SOSP 2023.
-16. Karlin, Manasse, Rudolph, Sleator. *Competitive Snoopy Caching.* Algorithmica 1988.
+20. Arthur, Vassilvitskii. *k-means++: The Advantages of Careful Seeding.* SODA 2007.
+21. Xu et al. *SPFresh: Incremental In-Place Update for Billion-Scale Vector Search.* SOSP 2023.
+22. Vitter. *Random Sampling with a Reservoir.* ACM TOMS 1985.
+23. Karlin, Manasse, Rudolph, Sleator. *Competitive Snoopy Caching.* Algorithmica 1988.
 
 ## Documentation
 
