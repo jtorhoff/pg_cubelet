@@ -20,11 +20,11 @@ network access.
   rescores all of them, so the result is exact.
 - **pgvector compatible**: index existing `vector` and `halfvec` columns as they are, with pgvector's
   distance operators and operator classes of the same names: `vector_cosine_ops`, `vector_l2_ops` and
-  `vector_ip_ops` (`halfvec_..._ops` for `halfvec`).
+  `vector_ip_ops` (`halfvec_..._ops` for `halfvec`). Up to 2,037 dimensions.
 - **Maintenance built in**: inserts join the nearest list, and `VACUUM` splits lists that have grown too
-  long. An optional background worker rebuilds a scheduled index, or one created on a small or empty
-  table, at a few sizes as it grows (`cubelet.auto_rebuild_at`), and warns when another rebuild would pay.
-  `cubelet.index_overread()` tests how much more a search reads than it would after a rebuild.
+  long. An optional background worker looks after scheduled indexes: it measures again how many lists a
+  search needs as new rows come in, rebuilds an index at a few sizes as it grows, and warns when another
+  rebuild would pay.
 
 ## Quickstart
 
@@ -38,6 +38,8 @@ Install it one of two ways:
   image with `pg_cubelet` added (Postgres 19):
   `docker build -t pg_cubelet .`, then `docker run -d -e POSTGRES_PASSWORD=secret pg_cubelet`
   (add `-c shared_preload_libraries=pg_cubelet` for the background maintenance worker).
+  On amd64 the image needs a CPU with x86-64-v3 (AVX2, FMA): on one without, its library crashes Postgres. A
+  build from source has no such need.
 
 Then create the extensions and index a vector column:
 
@@ -89,8 +91,9 @@ the settings.
 - **Metapage**: the index's parameters, its random seed and the search defaults measured by its build or its
   last recalibration.
 - **Filter statistics**: one page, only if the index has a filter column.
-- **Centroid directory**: each list's centroid and first page. From 1,000 lists on, the lists lie in groups of
-  close ones, and each group's center is kept too.
+- **Centroid directory**: two levels of pages. The lists are in groups of close ones: the upper level holds each
+  group's center, the lower one the centroid and first page of each of its lists. An index built with fewer than
+  1,000 lists has a single group, until `VACUUM` has split them into that many.
 - **List pages**: a record for each row, with its code, a few correction terms, its location in the table
   and, if there is one, its filter value. At 768 dimensions a record is 116 bytes (125 with a filter
   column), 64 to a page, against about 3 KB for the `vector` itself.
@@ -105,15 +108,21 @@ the settings.
 2. **Assign.** Each row joins the list of its nearest centroid. From 1,000 lists on, the centroids are
    themselves clustered into about `2 * sqrt(lists)` groups, and a row is compared only with the centroids in
    its 16 closest groups [6, 7]. That is much faster over many lists, but the centroid it finds is not always
-   the nearest of all. The mini-batch steps of k-means assign their rows the same way.
+   the nearest of all. The index keeps these groups for inserts and searches. The mini-batch steps of k-means
+   assign their rows the same way, by groups of their own.
 3. **Encode.** The row's offset from its centroid is padded with zeros to a multiple of 64 dimensions (at
    least 256), randomly rotated and reduced to one sign bit per dimension: its RaBitQ code [8]. The rotation
    combines random signs, Walsh-Hadamard transforms [9] and permutations, after [10, 11, 12]; it is
    regenerated from the seed, not stored.
-4. **Write.** Codes are interleaved in blocks of 16, 32 or 64 rows, so that SIMD instructions score a
-   block at a time [13].
+4. **Write.** The records are sorted by list and written, their codes interleaved in blocks of 16, 32 or 64
+   rows, so that SIMD instructions score a block at a time [13].
 5. **Calibrate.** The build runs up to 200 sample queries against the new lists and keeps the cheapest
-   number of lists to probe and rows to rescore that reaches the target recall@10 (0.95 by default).
+   number of lists to probe and rows to rescore that reaches the target recall@10 (0.95 by default). It ranks
+   the lists as a search does, so the numbers make up for near lists that the groups miss.
+
+A build clusters and assigns on several threads (`cubelet.build_parallelism`) and holds at most 256 MB by default
+(`cubelet.build_work_mem`; more only if a very large table needs it), sorting on temporary files past that.
+`pg_stat_progress_create_index` shows its phase and progress.
 
 An index built on fewer than 1,000 rows (`small_n_threshold`) is not clustered or calibrated: it is one
 flat list, and a search reads all of it and is exact. Once it has grown past that, `VACUUM` splits the
@@ -121,10 +130,11 @@ list, and searches become approximate, with uncalibrated defaults until a rebuil
 
 ### Search
 
-1. Rank the centroids and pick the lists nearest the query. In an index of more than 64 groups, the lists of the
-   64 groups closest to the query come first [6, 7], and the others are only looked at if those are not enough.
-   Searches with an equality filter on the index's filter column, and those that go on for more rows, rank every
-   list.
+1. Pick the lists whose centroids are nearest the query. In an index of more than 64 groups (over 1,024 lists
+   when built), the query is compared with the groups' centers first, then only with the centroids in the 64
+   closest groups [6, 7], unless those hold too few lists. Searches with an equality filter on the index's filter
+   column, those that go on for more rows, and all under `relaxed_order` or `strict_order`
+   (`cubelet.iterative_scan`) compare every centroid.
 2. Quantize the query to 4 bits per dimension and score every code in those lists with table lookups
    [8, 13]. The estimated distance is unbiased and comes with an error bound.
 3. Fetch the best candidates from the table and compute their exact distances. By default the first batch
@@ -149,17 +159,25 @@ a match is not scored.
 - **`VACUUM`**: dead rows are removed, and a list that has grown well past its expected length is split in
   two, by 2-means with k-means++ seeding [14]. This is the split step of SPFresh [15], without its
   reassignment of rows in neighboring lists. The default number of lists to probe grows with the square root
-  of the number of lists. In an index of 1,000 lists or more, `VACUUM` also clusters the centroids into groups
-  again once the splits have crowded the old ones.
+  of the number of lists.
+- **New groups**: both halves of a split list stay in its group, so groups fill up. Once they are crowded, in an
+  index of 1,000 lists or more, `VACUUM` clusters the centroids into groups again. That rewrites the centroid
+  directory only: no row moves, and searches and inserts go on meanwhile.
 - **Recalibration**: rows unlike those the index was built on lower its recall. `cubelet.recalibrate()` measures
   again how many lists a search has to probe for the target recall, without a rebuild: the lists and the number
-  of rows to rescore stay as they are. The optional background worker does the same for a scheduled index once
-  a fifth of its rows are new.
-- **Rebuild**: the worker also rebuilds an index as it grows: a flat one that the table has outgrown (at 2,000
-  rows by default), and a scheduled one that passes 100,000 or 1,000,000 rows (`cubelet.auto_rebuild_at`) and
-  has at least doubled since its last build. It only warns of one that is more than twice the largest size, and
-  of any once the extra work of its searches adds up to the cost of a rebuild (by default), a rent-or-buy rule
-  [16]. It estimates that extra work by comparing the index with a small, freshly clustered sample of the table.
+  of rows to rescore stay as they are.
+- **Rebuild**: only a `REINDEX` clusters all rows anew. `cubelet.index_overread()` tests how much more a search
+  reads than it would after one, by comparing the index with a small, freshly clustered sample of the table.
+
+The optional background worker (`shared_preload_libraries = 'pg_cubelet'`) does the last two for the indexes
+scheduled with `cubelet.schedule_maintenance()`, and schedules by itself an index built flat that the table has
+outgrown (at 2,000 rows by default):
+
+- It recalibrates an index once a fifth of its rows are new.
+- It rebuilds an index built flat once outgrown, and any other when it passes 100,000 or 1,000,000 rows
+  (`cubelet.auto_rebuild_at`) and has at least doubled since its last build.
+- It only warns of an index that is due but holds more than twice the largest of those sizes, and of any not built
+  flat once the extra work of its searches adds up to the cost of a rebuild (by default), a rent-or-buy rule [16].
 
 ### Papers
 
