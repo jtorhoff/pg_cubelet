@@ -121,6 +121,30 @@ A build of 1,000 lists or more keeps them in about `2 x sqrt(n_lists)` groups of
 - **Recall:** calibration, the build's and `recalibrate`'s, takes the lists in the same order, so the probe count makes up for a list the groups miss. Measured on SIFT1M and 320,000 rows of wiki_dpr 768-d in 2,000 to 40,000 lists, a search reads at most 0.3% more codes for recall@10 0.95 than with every list ranked. Where half the queries ask for topics new to the index (wiki_dpr, lists of 15 to 25 rows), it read up to 3% more.
 - **`VACUUM` makes the groups anew** once an index has outgrown them. A list it splits leaves both halves in its group, so groups fill up, those nearest to new topics first, and an index built with fewer than 1,000 lists has a single one. After its splits, `VACUUM` groups the lists of an index of 1,000 or more again once the group a list is in holds, on average over the lists, twice as many lists as `2 x sqrt(n_lists)` even groups would, unless new groups would hardly be better. Old groups cost no recall, only comparisons: up to that point a search compared 1.2 (SIFT1M) to 1.5 times (wiki_dpr) as many centroids as with new groups. No row moves, and searches and inserts go on meanwhile. It writes a new centroid directory: about half a second and 32 MB of WAL at 10,000 lists of 768-d (M1). Later VACUUMs free the old one's pages for reuse, and the server log names the new groups.
 
+#### Memory of the centroid directory
+
+A search or an insert compares centroids in memory: an index's centroid directory, each list's centroid as it is and
+rotated. That is about `8 x dimensions` bytes a list (the rotated one is padded to a multiple of 64 dimensions, at
+least 256): 6.4 MB for 1,000 lists of 768 dimensions (1M rows at the automatic list count), 62 MB for 10,000 (100M
+rows).
+
+A directory of 1 MB or more is in dynamic shared memory, once for all sessions that use the index. The first
+session to need it reads it from the index, and those that need it meanwhile wait for that one (a `page` lock on the
+index in `pg_locks`). It goes with the last session that has it, so nothing is left of a dropped index. After a list
+split, new groups or a recalibration the next session reads a new one; a scan that is under way, and a session that
+has not used the index since, keep the old one. No setting is needed, nor the preload.
+
+Each session has a copy of its own, as large, of:
+
+- a directory under 1 MB, and a temporary table's;
+- a directory there is no shared memory for. On Linux Postgres takes it from `/dev/shm`, and the shared directories of
+  all databases take at most half of that and of `min_dynamic_shared_memory`, as parallel queries need it too. A
+  Docker container has 64 MB there unless started with `--shm-size`, so 32 MB for directories;
+- a directory past the 64 that are shared at a time, over all databases.
+
+The answers are the same. `cubelet.doctor()` shows how many directories the sessions of the database share and their
+size, and warns once one found no shared memory or no place; `SET client_min_messages = debug1` shows why.
+
 **`STORAGE PLAIN` for the vector column.** pgvector declares `vector` `STORAGE EXTERNAL`: a 768-d vector (3,080 bytes) lives in the TOAST table, and each rescored row costs about 5 buffer accesses (heap 0.7, TOAST heap 1.05, TOAST index 3.15) and a detoast, 3.9 ms of the 11.45 ms default query on the box. With the column `STORAGE PLAIN` the vector sits in the heap tuple: fetching 200 rows took 0.62 ms against 1.1 to 1.3 ms, and the native query at pool 200 and 20 lists fell from 2.96 to 2.29 ms (box, pg_pinecone 0.9.0 library). `CREATE INDEX` and `cubelet.create_index(..)` print a NOTICE with the statement when the column is `EXTERNAL` or `EXTENDED`, the vector is wide enough to be moved out of line (over 500 dimensions) and a PLAIN row would fit a page. They never change the column.
 
 ```sql
@@ -396,6 +420,7 @@ pg_cubelet UPDATE` rewrites no index. pg_cubelet has written no other format.
 | `worker` | the launcher | `warn`: not running (`cubelet.worker_enabled` off, not preloaded, or down), or kept from this database by a `cubelet.databases` that does not name it, while `cubelet.auto_maintain` is on and an index is scheduled, or a flat index waits for the worker to schedule or rebuild it into lists ([runbook](runbook.md#index-maintenance)): the detail names it |
 | `maintenance` | `cubelet.index_maintenance` | `fail`: a schedule is parked; `warn`: the role cannot read the table, or `track_counts` is off, for the server or by a role's or database's setting, while an index is scheduled; or indexes are due for a rebuild that the worker leaves to you (with `cubelet.auto_maintain` on), which the detail names |
 | `cpu_paths` | the SIMD paths this backend runs: the scan kernel, the exact distances (list ranking, rescore, exact scans, inserts, calibration, k-means' norms), the dot-product tile (k-means' assignment, calibration's exact pass; listed as k-means), the `f16` conversion (`halfvec` rows), the E3M4 conversion (a build's k-means sample); and on x86_64 the features the build assumes and those the paths check at runtime (NEON is the aarch64 baseline) | `warn`: a path disagreed with the scalar one on its first-use check in this process and is not used (the next narrower path serves, scalar at worst), or a path takes the slower scalar code because the CPU (or VM) lacks its features (named per path: AVX, AVX2, FMA, F16C on x86_64) or, with them present, for a bug; the answers are the same either way. A library assumes every feature its build target enables, and the compiler may use them anywhere: on a CPU without one it crashes Postgres (SIGILL) instead of falling back, and preloaded, the server may not start. The Docker image's x86-64-v3 build assumes SSE4.2, POPCNT, AVX, AVX2, FMA, F16C and more (BMI2, MOVBE, ...), and checks AVX-512F, AVX-512BW and AVX-512 VPOPCNTDQ at runtime; an x86-64-v4 build also assumes AVX-512F and AVX-512BW |
+| `shared_memory` | the [centroid directories](#memory-of-the-centroid-directory) the sessions of this database share: how many, and their size | `warn`: since the server started a directory, of any database, found no shared memory, or all 64 places taken, so each session that uses that index held a copy of its own |
 
 The function runs as the caller and does not raise for what a role cannot see: that is a `warn`.
 

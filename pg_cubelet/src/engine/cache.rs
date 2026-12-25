@@ -9,7 +9,9 @@
 //! reference. Entries go with the relcache entry they shadow: a
 //! relcache callback evicts them, and each is keyed to its
 //! relfilenode besides, so a rebuild is never served the old
-//! directory.
+//! directory. A large directory is in memory the sessions share
+//! (`engine::shared`), and this cache holds this session's mapping
+//! of it.
 //!
 //! Staleness: the metapage and the directory change through a
 //! rebuild, which swaps the relfilenode, and a split
@@ -97,50 +99,134 @@ pub(crate) fn nearest_first(
     found
 }
 
-/// Vectors of one dimension and their Euclidean norms.
-struct Vectors {
-    dim: usize,
-    values: Vec<f32>,
-    norms: Vec<f32>,
+/// How much a [`Directory`] holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Shape {
+    pub(crate) dim: usize,
+    /// The floats of a rotated centroid.
+    pub(crate) padded: usize,
+    pub(crate) lists: usize,
+    pub(crate) groups: usize,
 }
 
-impl Vectors {
-    fn new(dim: usize) -> Self {
-        Vectors {
+impl Shape {
+    /// The `f32`s and the `u32`s a directory takes ([`Places`]);
+    /// `None` past `usize`.
+    pub(crate) fn words(&self) -> Option<(usize, usize)> {
+        let list = self.dim.checked_add(self.padded)?;
+        let lists = list.checked_add(1)?.checked_mul(self.lists)?;
+        let groups =
+            self.dim.checked_add(1)?.checked_mul(self.groups)?;
+        let numbers =
+            self.lists.checked_mul(2)?.checked_add(self.groups)?;
+
+        Some((lists.checked_add(groups)?, numbers))
+    }
+
+    pub(crate) fn bytes(&self) -> Option<usize> {
+        let (values, numbers) = self.words()?;
+
+        values.checked_add(numbers)?.checked_mul(size_of::<u32>())
+    }
+
+    fn places(&self) -> Places {
+        let Shape {
             dim,
-            values: Vec::new(),
-            norms: Vec::new(),
+            padded,
+            lists,
+            groups,
+        } = *self;
+        let center_norms = groups * dim;
+        let centroids = center_norms + groups;
+        let norms = centroids + lists * dim;
+
+        Places {
+            center_norms,
+            centroids,
+            norms,
+            rotated: norms + lists,
+            end: norms + lists + lists * padded,
+            heads: groups,
+            chains: groups + lists,
         }
     }
+}
 
-    fn try_reserve_exact(
-        &mut self,
-        n: usize,
-    ) -> Result<(), std::collections::TryReserveError> {
-        // Past `usize`, too much for any allocator.
-        self.values.try_reserve_exact(n.saturating_mul(self.dim))?;
+/// Where a [`Directory`]'s arrays begin: among the `f32`s the
+/// centers, their norms, the centroids, their norms and the rotated
+/// centroids; among the `u32`s each group's first entry, then each
+/// list's first block and chain id. Not to change without the name of
+/// `engine::shared`'s table.
+struct Places {
+    center_norms: usize,
+    centroids: usize,
+    norms: usize,
+    rotated: usize,
+    end: usize,
+    heads: usize,
+    chains: usize,
+}
 
-        self.norms.try_reserve_exact(n)
+/// A [`Directory`]'s memory: [`Shape::words`] `f32`s and `u32`s, of
+/// any value at first. A trait, so that a unit test links without the
+/// Postgres calls behind the shared kind.
+pub(crate) trait Words {
+    fn read(&self) -> (&[f32], &[u32]);
+
+    /// To write, before [`share`](Self::share).
+    fn fill(&mut self) -> (&mut [f32], &mut [u32]);
+
+    /// The directory is whole: other sessions may have it.
+    fn share(&mut self);
+}
+
+/// Memory of this session's own.
+struct Private {
+    values: Vec<f32>,
+    numbers: Vec<u32>,
+}
+
+impl Private {
+    /// `None` when the allocator refuses.
+    fn new(shape: &Shape) -> Option<Self> {
+        let (n_values, n_numbers) = shape.words()?;
+        let mut words = Private {
+            values: Vec::new(),
+            numbers: Vec::new(),
+        };
+        words.values.try_reserve_exact(n_values).ok()?;
+        words.numbers.try_reserve_exact(n_numbers).ok()?;
+        words.values.resize(n_values, 0.0);
+        words.numbers.resize(n_numbers, 0);
+
+        Some(words)
+    }
+}
+
+impl Words for Private {
+    fn read(&self) -> (&[f32], &[u32]) {
+        (&self.values, &self.numbers)
     }
 
-    fn push(
-        &mut self,
-        vector: impl IntoIterator<Item = f32>,
-    ) {
-        let at = self.values.len();
-        self.values.extend(vector);
-        assert_eq!(
-            self.values.len() - at,
-            self.dim,
-            "pg_cubelet: a directory entry of another dimension"
-        ); // internal
-        self.norms.push(l2_norm(&self.values[at..]));
+    fn fill(&mut self) -> (&mut [f32], &mut [u32]) {
+        (&mut self.values, &mut self.numbers)
     }
 
+    fn share(&mut self) {}
+}
+
+/// Vectors of one dimension and their Euclidean norms.
+struct Vectors<'a> {
+    dim: usize,
+    values: &'a [f32],
+    norms: &'a [f32],
+}
+
+impl<'a> Vectors<'a> {
     fn at(
         &self,
         i: usize,
-    ) -> &[f32] {
+    ) -> &'a [f32] {
         &self.values[i * self.dim..(i + 1) * self.dim]
     }
 
@@ -180,68 +266,105 @@ impl Vectors {
     }
 }
 
+/// Writes `vector` to `to`, which it fills, and its norm to `norm`.
+fn put_vector(
+    vector: impl IntoIterator<Item = f32>,
+    to: &mut [f32],
+    norm: &mut f32,
+) {
+    let mut vector = vector.into_iter();
+    for slot in to.iter_mut() {
+        *slot = vector.next().expect(
+            "pg_cubelet: a directory entry of another dimension",
+        ); // internal
+    }
+    assert!(
+        vector.next().is_none(),
+        "pg_cubelet: a directory entry of another dimension"
+    ); // internal
+    *norm = l2_norm(to);
+}
+
 /// An index's centroid directory: per entry the centroid, its norm,
 /// its list's first block and chain id, and the rotated centroid `P^T
 /// c` the per-list query prep subtracts; and the groups the entries
-/// lie in.
+/// lie in, a center and a first entry each.
 pub(crate) struct Directory {
-    padded: usize,
-    centroids: Vectors,
-    heads: Vec<u32>,
-    chains: Vec<u32>,
-    rotated: Vec<f32>,
+    shape: Shape,
+    words: Box<dyn Words>,
+    /// Of `shape.lists`, those pushed.
+    entries: usize,
+    /// Of `shape.groups`, the centers pushed and the groups opened.
+    centers: usize,
+    opened: usize,
     /// Each list's last page as this backend's last insert into it
     /// left it, `INVALID_BLOCK` before one: where the next starts
     /// (`engine::insert`). Others may have extended the list since.
     tails: Vec<Cell<pg_sys::BlockNumber>>,
-    /// The groups' centers, and each one's first entry.
-    centers: Vectors,
-    starts: Vec<usize>,
     /// The metapage generation it was read at, which its
     /// [`ChainRef`]s carry.
     generation: u32,
 }
 
 impl Directory {
-    /// An empty directory with room for `n` entries, to be read at
-    /// metapage generation `generation`; `Err` rather than an abort
-    /// when the allocator refuses.
-    pub(crate) fn try_with_capacity(
-        dim: usize,
-        padded: usize,
-        n: usize,
+    /// An empty directory with room for `shape` in this session's
+    /// memory, to be read at metapage generation `generation`; `None`
+    /// rather than an abort when the allocator refuses.
+    pub(crate) fn private(
+        shape: Shape,
         generation: u32,
-    ) -> Result<Self, std::collections::TryReserveError> {
-        let mut directory = Directory {
-            padded,
-            centroids: Vectors::new(dim),
-            heads: Vec::new(),
-            chains: Vec::new(),
-            rotated: Vec::new(),
-            tails: Vec::new(),
-            centers: Vectors::new(dim),
-            starts: Vec::new(),
-            generation,
-        };
-        directory.centroids.try_reserve_exact(n)?;
-        directory.heads.try_reserve_exact(n)?;
-        directory.chains.try_reserve_exact(n)?;
-        directory.rotated.try_reserve_exact(n * padded)?;
-        directory.tails.try_reserve_exact(n)?;
+    ) -> Option<Self> {
+        let words = Private::new(&shape)?;
 
-        Ok(directory)
+        Directory::empty(shape, Box::new(words), generation)
     }
 
-    /// Room for `n` groups, as [`try_with_capacity`] for entries.
-    ///
-    /// [`try_with_capacity`]: Self::try_with_capacity
-    pub(crate) fn try_reserve_groups(
-        &mut self,
-        n: usize,
-    ) -> Result<(), std::collections::TryReserveError> {
-        self.centers.try_reserve_exact(n)?;
+    /// An empty directory in `words`, of `shape`; `None` as
+    /// [`private`](Self::private).
+    pub(crate) fn empty(
+        shape: Shape,
+        words: Box<dyn Words>,
+        generation: u32,
+    ) -> Option<Self> {
+        let mut tails = Vec::new();
+        tails.try_reserve_exact(shape.lists).ok()?;
+        tails.resize(shape.lists, Cell::new(INVALID_BLOCK));
 
-        self.starts.try_reserve_exact(n)
+        Some(Directory {
+            shape,
+            words,
+            entries: 0,
+            centers: 0,
+            opened: 0,
+            tails,
+            generation,
+        })
+    }
+
+    /// The directory another session read into `words`; `None` as
+    /// [`private`](Self::private).
+    pub(crate) fn whole(
+        shape: Shape,
+        words: Box<dyn Words>,
+        generation: u32,
+    ) -> Option<Self> {
+        Some(Directory {
+            entries: shape.lists,
+            centers: shape.groups,
+            opened: shape.groups,
+            ..Directory::empty(shape, words, generation)?
+        })
+    }
+
+    /// Lets other sessions have it, if its memory is shared: every
+    /// entry and group is pushed.
+    pub(crate) fn share(&mut self) {
+        assert!(
+            self.entries == self.shape.lists
+                && self.opened == self.shape.groups,
+            "pg_cubelet: a directory shared before it is whole"
+        ); // internal
+        self.words.share();
     }
 
     /// The next group's center.
@@ -249,17 +372,28 @@ impl Directory {
         &mut self,
         center: impl IntoIterator<Item = f32>,
     ) {
-        self.centers.push(center);
+        let (dim, i) = (self.shape.dim, self.centers);
+        let places = self.shape.places();
+        let (values, _) = self.words.fill();
+        let (centers, rest) =
+            values.split_at_mut(places.center_norms);
+        put_vector(
+            center,
+            &mut centers[i * dim..(i + 1) * dim],
+            &mut rest[i],
+        );
+        self.centers += 1;
     }
 
     /// Begins the next group, of the centers pushed: the entries
     /// pushed from here on are its.
     pub(crate) fn open_group(&mut self) {
         assert!(
-            self.starts.len() < self.centers.norms.len(),
+            self.opened < self.centers,
             "pg_cubelet: a group without a center"
         ); // internal
-        self.starts.push(self.n_entries());
+        self.words.fill().1[self.opened] = self.entries as u32;
+        self.opened += 1;
     }
 
     pub(crate) fn push(
@@ -269,25 +403,67 @@ impl Directory {
         chain_id: u32,
         rotate: impl FnOnce(&[f32], &mut [f32]),
     ) {
-        self.centroids.push(centroid);
-        self.heads.push(head);
-        self.chains.push(chain_id);
-        self.tails.push(Cell::new(INVALID_BLOCK));
-        let to = self.rotated.len();
-        self.rotated.resize(to + self.padded, 0.0);
-        rotate(
-            self.centroids.at(self.heads.len() - 1),
-            &mut self.rotated[to..],
-        );
+        let i = self.entries;
+        assert!(
+            i < self.shape.lists,
+            "pg_cubelet: a directory of more lists than it has room \
+             for"
+        ); // internal
+        let Shape { dim, padded, .. } = self.shape;
+        let places = self.shape.places();
+        let (values, numbers) = self.words.fill();
+        let (before, rotated) = values.split_at_mut(places.rotated);
+        let (vectors, norms) = before.split_at_mut(places.norms);
+        let centroid_to =
+            &mut vectors[places.centroids + i * dim..][..dim];
+        put_vector(centroid, centroid_to, &mut norms[i]);
+        rotate(centroid_to, &mut rotated[i * padded..][..padded]);
+        numbers[places.heads + i] = head;
+        numbers[places.chains + i] = chain_id;
+        self.entries += 1;
+    }
+
+    fn centroids(&self) -> Vectors<'_> {
+        let places = self.shape.places();
+        let (values, _) = self.words.read();
+
+        Vectors {
+            dim: self.shape.dim,
+            values: &values[places.centroids..places.norms],
+            norms: &values[places.norms..places.rotated],
+        }
+    }
+
+    fn centers(&self) -> Vectors<'_> {
+        let places = self.shape.places();
+        let (values, _) = self.words.read();
+
+        Vectors {
+            dim: self.shape.dim,
+            values: &values[..places.center_norms],
+            norms: &values[places.center_norms..places.centroids],
+        }
+    }
+
+    /// Each group's first entry.
+    fn starts(&self) -> &[u32] {
+        &self.words.read().1[..self.opened]
+    }
+
+    /// Each entry's list's first block.
+    fn heads(&self) -> &[u32] {
+        let from = self.shape.places().heads;
+
+        &self.words.read().1[from..from + self.entries]
     }
 
     pub(crate) fn n_entries(&self) -> usize {
-        self.heads.len()
+        self.entries
     }
 
     /// How many entries each group has.
     pub(crate) fn group_sizes(&self) -> Vec<usize> {
-        (0..self.starts.len())
+        (0..self.opened)
             .map(|group| self.entries_of(group).len())
             .collect()
     }
@@ -297,16 +473,17 @@ impl Directory {
         &self,
         group: usize,
     ) -> Range<usize> {
-        let end = self.starts.get(group + 1).copied();
+        let starts = self.starts();
+        let end = starts.get(group + 1).map(|&end| end as usize);
 
-        self.starts[group]..end.unwrap_or(self.n_entries())
+        starts[group] as usize..end.unwrap_or(self.entries)
     }
 
     pub(crate) fn centroid(
         &self,
         i: usize,
     ) -> &[f32] {
-        self.centroids.at(i)
+        self.centroids().at(i)
     }
 
     /// Entry `i`'s rotated centroid, `D` floats.
@@ -314,7 +491,12 @@ impl Directory {
         &self,
         i: usize,
     ) -> &[f32] {
-        &self.rotated[i * self.padded..(i + 1) * self.padded]
+        let Shape { padded, .. } = self.shape;
+        let places = self.shape.places();
+        let rotated =
+            &self.words.read().0[places.rotated..places.end];
+
+        &rotated[i * padded..(i + 1) * padded]
     }
 
     /// The first block of entry `i`'s list, `INVALID_BLOCK` if empty.
@@ -322,12 +504,12 @@ impl Directory {
         &self,
         i: usize,
     ) -> pg_sys::BlockNumber {
-        self.heads[i]
+        self.heads()[i]
     }
 
     /// How many entries have a non-empty list.
     pub(crate) fn n_live(&self) -> usize {
-        self.heads.iter().filter(|&&h| h != INVALID_BLOCK).count()
+        self.heads().iter().filter(|&&h| h != INVALID_BLOCK).count()
     }
 
     /// The chain id entry `i`'s pages carry (`pages` module docs).
@@ -335,7 +517,7 @@ impl Directory {
         &self,
         i: usize,
     ) -> u32 {
-        self.chains[i]
+        self.words.read().1[self.shape.places().chains + i]
     }
 
     /// The last page of entry `i`'s list when this backend last
@@ -363,8 +545,8 @@ impl Directory {
         i: usize,
     ) -> ChainRef {
         ChainRef {
-            head: self.heads[i],
-            id: self.chains[i],
+            head: self.list_head(i),
+            id: self.chain_id(i),
             generation: self.generation,
         }
     }
@@ -409,7 +591,7 @@ impl Directory {
     ) -> Vec<(usize, f32)> {
         let rank = |lists: Vec<usize>, keep| {
             nearest_first(
-                self.centroids.distances(metric, query, &lists),
+                self.centroids().distances(metric, query, &lists),
                 keep,
             )
         };
@@ -435,12 +617,12 @@ impl Directory {
         metric: Metric,
         query: &[f32],
     ) -> Option<(Vec<usize>, Vec<usize>)> {
-        if self.starts.len() <= n {
+        if self.opened <= n {
             return None;
         }
-        let groups: Vec<usize> = (0..self.starts.len()).collect();
+        let groups: Vec<usize> = (0..self.opened).collect();
         let near: Vec<usize> = nearest_first(
-            self.centers.distances(metric, query, &groups),
+            self.centers().distances(metric, query, &groups),
             n,
         )
         .into_iter()
@@ -459,9 +641,9 @@ impl Directory {
         &self,
         among: impl Iterator<Item = usize>,
     ) -> Vec<usize> {
-        among
-            .filter(|&i| self.list_head(i) != INVALID_BLOCK)
-            .collect()
+        let heads = self.heads();
+
+        among.filter(|&i| heads[i] != INVALID_BLOCK).collect()
     }
 
     /// Those of `groups`.
@@ -517,8 +699,8 @@ impl Directory {
         vector: &[f32],
     ) -> Option<usize> {
         let metric = metric.partition();
-        let per_scale =
-            distance::key_error_per_scale(self.centroids.dim);
+        let centroids = self.centroids();
+        let per_scale = distance::key_error_per_scale(centroids.dim);
         let xn = l2_norm(vector);
         let cosine_err = if xn >= TINY_NORM {
             per_scale * xn
@@ -531,11 +713,11 @@ impl Directory {
         for four in live.chunks(4) {
             // A short last chunk repeats its last entry.
             let cs = std::array::from_fn(|j| {
-                self.centroid(four[j.min(four.len() - 1)])
+                centroids.at(four[j.min(four.len() - 1)])
             });
             let dots = distance::dot_four(vector, cs);
             for (&i, dot) in four.iter().zip(dots) {
-                let n = self.centroids.norms[i];
+                let n = centroids.norms[i];
                 keys.push(match metric {
                     Metric::Cosine if n >= TINY_NORM => {
                         (-dot / n, cosine_err)
@@ -571,7 +753,7 @@ impl Directory {
 
         let mut best: Option<(usize, f32)> = None;
         for i in [first, second].into_iter().chain(candidates) {
-            let d = exact_distance(metric, vector, self.centroid(i));
+            let d = exact_distance(metric, vector, centroids.at(i));
             if best.is_none_or(|(_, b)| nan_last(d, b).is_lt()) {
                 best = Some((i, d));
             }
@@ -601,7 +783,8 @@ thread_local! {
 }
 
 /// Runs `f` on the map. Nothing in here calls into Postgres, so no
-/// invalidation can arrive while it is borrowed.
+/// invalidation can arrive while it is borrowed, but the detach of a
+/// shared directory let go of, which takes none in.
 fn with_cache<T>(
     f: impl FnOnce(&mut HashMap<pg_sys::Oid, Entry>) -> T
 ) -> T {
@@ -729,7 +912,8 @@ pub(crate) fn init() {
 }
 
 /// The relcache callback: drops `relid`'s entry, or every entry for
-/// `InvalidOid` (a cache reset). Must not raise.
+/// `InvalidOid` (a cache reset). Must not raise: the detach of a
+/// shared directory only warns.
 unsafe extern "C-unwind" fn evict(
     _arg: pg_sys::Datum,
     relid: pg_sys::Oid,
@@ -756,25 +940,39 @@ unsafe extern "C-unwind" fn evict(
 
 #[cfg(test)]
 mod tests {
-    use super::{Directory, INVALID_BLOCK, Ranking, nan_last};
+    use super::{Directory, INVALID_BLOCK, Ranking, Shape, nan_last};
     use crate::engine::{
         groups::SEARCHED,
         metric::{Metric, exact_distance},
     };
 
+    /// One group: not opened, it is not there.
+    fn shape(
+        dim: usize,
+        padded: usize,
+        lists: usize,
+    ) -> Shape {
+        Shape {
+            dim,
+            padded,
+            lists,
+            groups: 1,
+        }
+    }
+
     #[test]
     fn a_directory_too_large_to_allocate_is_an_error() {
         // 2^60 floats: past `isize::MAX` bytes, refused up front.
         assert!(
-            Directory::try_with_capacity(
-                1 << 20,
-                1 << 20,
-                1 << 40,
-                0
-            )
-            .is_err()
+            Directory::private(shape(1 << 20, 1 << 20, 1 << 40), 0)
+                .is_none()
         );
-        assert!(Directory::try_with_capacity(8, 64, 4, 0).is_ok());
+        // Past `usize`.
+        assert!(
+            Directory::private(shape(1 << 32, 64, 1 << 32), 0)
+                .is_none()
+        );
+        assert!(Directory::private(shape(8, 64, 4), 0).is_some());
     }
 
     fn directory(
@@ -783,7 +981,7 @@ mod tests {
     ) -> Directory {
         let dim = centroids[0].len();
         let mut directory =
-            Directory::try_with_capacity(dim, 64, centroids.len(), 0)
+            Directory::private(shape(dim, 64, centroids.len()), 0)
                 .unwrap();
         for (i, c) in centroids.iter().enumerate() {
             let head = if empty.contains(&i) {
@@ -924,9 +1122,11 @@ mod tests {
     ) -> Directory {
         let whole = directory(centroids, empty);
         let dim = centroids[0].len();
-        let mut grouped =
-            Directory::try_with_capacity(dim, 64, centroids.len(), 0)
-                .unwrap();
+        let shape = Shape {
+            groups: sizes.len(),
+            ..shape(dim, 64, centroids.len())
+        };
+        let mut grouped = Directory::private(shape, 0).unwrap();
         let mut entries = 0..centroids.len();
         for &size in sizes {
             grouped.push_center(

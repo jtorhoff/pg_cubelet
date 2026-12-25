@@ -9,7 +9,11 @@ use pgrx::{pg_sys, spi::Spi};
 use crate::{
     catalog::extension_version,
     gucs::{AUTO_MAINTAIN, WORKER_ENABLED},
-    engine::{features::Feature, metapage},
+    engine::{
+        features::Feature,
+        metapage,
+        shared::{self, SLOTS, Usage},
+    },
     opclass::{VectorType, opclass_names},
     maintain::{FlatGrowth, Grown, flat_growth},
     worker::{self, LeftOut},
@@ -127,6 +131,7 @@ pub(crate) fn doctor() -> Vec<DoctorRow> {
     });
     rows.push(maintenance_check(&schedules, auto_maintain, &due));
     rows.push(cpu_paths_check(&CpuPaths::read()));
+    rows.push(shared_memory_check(shared::usage()));
 
     rows
 }
@@ -428,6 +433,55 @@ fn cpu_paths_check(paths: &CpuPaths) -> DoctorRow {
         format!("{detail}; {}", problems.join("; ")),
         Some(&hints.join("; ")),
     )
+}
+
+/// `None`: not even the table of the shared directories found memory.
+fn shared_memory_check(usage: Option<Usage>) -> DoctorRow {
+    let name = "shared_memory";
+    let memory_hint = "give the server more shared memory (a \
+                       container's /dev/shm: docker run \
+                       --shm-size=1g) and restart it; until then \
+                       searches answer the same, but each session \
+                       holds its own copy";
+    let Some(usage) = usage else {
+        return warn(
+            name,
+            "no dynamic shared memory for the centroid directories \
+             of large indexes",
+            memory_hint,
+        );
+    };
+
+    let shared = format!(
+        "large centroid directories the sessions of this database \
+         share: {}, {} MB",
+        usage.directories,
+        usage.bytes.div_ceil(1 << 20)
+    );
+    if usage.no_memory {
+        return warn(
+            name,
+            format!(
+                "{shared}; since the server started one found no \
+                 dynamic shared memory"
+            ),
+            memory_hint,
+        );
+    }
+    if usage.no_slot {
+        return warn(
+            name,
+            format!(
+                "{shared}; since the server started one found all \
+                 {SLOTS} places taken"
+            ),
+            "close idle sessions, which keep the directories of the \
+             indexes they used; without a place searches answer the \
+             same, but each session holds its own copy",
+        );
+    }
+
+    ok(name, shared)
 }
 
 /// A mismatch is a `warn`, not an error: after a restart the new
@@ -1287,6 +1341,37 @@ mod tests {
         "f16 conversion",
         "E3M4 conversion",
     ];
+
+    #[test]
+    fn shared_memory_warns_once_a_directory_found_none() {
+        let usage = Usage {
+            directories: 2,
+            bytes: 100 << 20,
+            ..Usage::default()
+        };
+        let row = shared_memory_check(Some(usage));
+        assert_eq!((row.1.as_str(), &row.3), ("ok", &None));
+        assert!(row.2.ends_with("share: 2, 100 MB"), "{row:?}");
+
+        let no_memory = Usage {
+            no_memory: true,
+            ..usage
+        };
+        let no_slot = Usage {
+            no_slot: true,
+            ..usage
+        };
+        for (usage, detail, hint) in [
+            (Some(no_memory), "no dynamic shared", "--shm-size"),
+            (None, "no dynamic shared memory", "--shm-size"),
+            (Some(no_slot), "all 64 places", "close idle"),
+        ] {
+            let row = shared_memory_check(usage);
+            assert_eq!(row.1, "warn");
+            assert!(row.2.contains(detail), "{row:?}");
+            assert!(hint_of(&row).contains(hint), "{row:?}");
+        }
+    }
 
     /// Doctor's rows are `cpu_paths::PATHS`, in the order these
     /// tests name them.

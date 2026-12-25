@@ -62,6 +62,7 @@ fn doctor_reports_every_check_ok_on_a_healthy_install() {
             "worker",
             "maintenance",
             "cpu_paths",
+            "shared_memory",
         ]
     );
 

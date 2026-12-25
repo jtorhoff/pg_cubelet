@@ -418,6 +418,7 @@ pub(crate) unsafe fn build_index(
     // SAFETY: `ambuild` holds the new index open and locked.
     let idx = unsafe { Index::from_raw(index) };
     check_dimension(dim);
+    super::shared::forget(idx);
     // SAFETY: what `ambuild` was handed.
     let rebuild =
         unsafe { is_rebuild(idx, index_info, concurrent_copy) };

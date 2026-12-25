@@ -26,6 +26,15 @@ pg_pinecone's history.
   - An index names its lists through one more level of pages, the groups'. It is at least a page (8 kB) larger, and
     takes at most 2,037 dimensions, not 2,038. The metapage changed (tag 7): an index a development build wrote
     needs a `REINDEX`.
+- **Sessions share an index's centroids in memory.** Every session that searched an index, or inserted into it, held
+  its own copy of the list centroids: 6.4 MB for 1M rows of 768-d and 62 MB for 100M, at the automatic list count,
+  so 100 connections held 6 GB. From 1 MB on there is now one copy for all of them, in dynamic shared memory, and
+  only the first session reads it from the index. It goes with the last session that uses it; there is nothing to
+  set.
+  - The shared copies take at most half of `/dev/shm`, which leaves room for parallel queries. Where that is too little
+    (a Docker container has 64 MB there unless started with `--shm-size`), each session holds a copy as before, and
+    the new `shared_memory` row of `cubelet.doctor()` warns.
+    See the [reference](docs/reference.md#memory-of-the-centroid-directory).
 - **Searches pick their lists faster.** A search sorted every list of the index by distance to probe the nearest few;
   it now sorts only those. Finding them takes 16 µs, not 36 µs, in 1,000 lists of 128-d (1M rows at the automatic
   list count) and 0.73 ms, not 1.0 ms, in 10,000 of 768-d (100M rows; M1), before the groups above. The lists and their order are the same.

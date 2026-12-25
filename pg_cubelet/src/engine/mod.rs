@@ -29,6 +29,8 @@
 //!   drop, and GenericXLog records.
 //! - [`cache`]: the backend's refcounted cache of each index's
 //!   metapage, centroid directory and rotation.
+//! - [`shared`]: the memory of large centroid directories, one copy
+//!   for every session.
 //! - [`heap`]: safe access to the indexed table's rows — fetches by
 //!   TID for the rescore and the build's scan.
 //! - [`chain`]: the walks along a list's page chain and the
@@ -98,6 +100,7 @@ pub(crate) mod scorer;
 pub(crate) mod sorter;
 pub(crate) mod source;
 pub(crate) mod shadow;
+pub(crate) mod shared;
 pub(crate) mod split;
 pub(crate) mod stats;
 #[cfg(any(test, feature = "pg_test"))]

@@ -2333,15 +2333,23 @@ fn places_at_once_fit_the_bytes() {
 /// the nearest groups' first, empty lists left out.
 #[test]
 fn calibration_ranks_the_lists_as_a_scan() {
-    use crate::engine::cache::{Directory, Ranking};
+    use crate::engine::cache::{Directory, Ranking, Shape};
 
     for metric in [Metric::L2, Metric::Ip] {
         let mut f = mixture_fixture(32, 1_200, 160, metric);
         let mut pages = MemPages::of(&f);
         pages.counts[3] = 0;
         f.grouping = Grouping::cut(&f.centroids, vec![2; 80], metric);
-        let mut directory =
-            Directory::try_with_capacity(32, 64, 160, 0).unwrap();
+        let mut directory = Directory::private(
+            Shape {
+                dim: 32,
+                padded: 64,
+                lists: 160,
+                groups: 80,
+            },
+            0,
+        )
+        .unwrap();
         for (lists, center) in
             f.grouping.lists().zip(&f.grouping.centers)
         {
