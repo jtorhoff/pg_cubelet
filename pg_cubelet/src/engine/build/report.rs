@@ -12,7 +12,7 @@ use crate::{errors::Notice, spi::format_sql};
 
 use super::{
     BuildCtx,
-    memory::{DRAW_BYTES, memory_for, memory_hint},
+    memory::{Batches, DRAW_BYTES, memory_for, memory_hint},
 };
 
 /// Says that a build fell back
@@ -118,24 +118,39 @@ pub(super) fn retry_hint(index: Index) -> String {
     format!("{again} (if a CREATE INDEX: {})", index.definition())
 }
 
-/// Says where the memory is too little for the k-means sample:
-/// it draws `full` rows of the `planned`
-/// ([`Budget::most_sample`]), or a least batch
-/// ([`kmeans::MIN_ROWS_PER_LIST`]) of `batch` bytes is over the
-/// `available`.
-///
-/// [`Budget::most_sample`]: super::memory::Budget::most_sample
+/// What the k-means sample takes of the build's memory, which can
+/// fall short of it twice: of the rows drawn, and of a batch.
+pub(super) struct Shortfall {
+    /// Rows drawn, at most [`Budget::most_sample`].
+    ///
+    /// [`Budget::most_sample`]: super::memory::Budget::most_sample
+    pub(super) drawn: usize,
+    /// Rows a build of enough memory draws.
+    pub(super) planned: usize,
+    /// Bytes of a batch, of [`kmeans::MIN_ROWS_PER_LIST`] rows a
+    /// list at least.
+    pub(super) batch_bytes: u64,
+    pub(super) batches: Batches,
+}
+
+/// Says where the memory is too little for the k-means sample, if
+/// it is: for the rows `planned`, or for a batch.
 pub(super) fn report_short_memory(
     ctx: &BuildCtx,
-    (full, planned): (usize, usize),
-    (batch, available): (u64, u64),
-    in_batches: bool,
+    short: &Shortfall,
 ) {
+    let &Shortfall {
+        drawn,
+        planned,
+        batch_bytes: batch,
+        batches,
+    } = short;
+    let available = ctx.memory.batch(drawn, batches);
     const MB: u64 = 1 << 20;
     let reindex = Rebuild::of(ctx.idx).reindex();
     let client = crate::pg::is_client_backend();
     let setting = ctx.memory.bytes() / MB;
-    let short_draw = full < planned;
+    let short_draw = drawn < planned;
     let short_batch = batch > available;
     // One setting for both: the draw of all `planned` rows, and
     // a batch beside it.
@@ -144,12 +159,12 @@ pub(super) fn report_short_memory(
         need = 4 * planned as u64 * DRAW_BYTES;
     }
     if short_batch {
-        need = need.max(memory_for(batch, planned, in_batches));
+        need = need.max(memory_for(batch, planned, batches));
     }
     if short_draw {
         report_fallback(
             format!(
-                "pg_cubelet: k-means trains on {full} sample rows, \
+                "pg_cubelet: k-means trains on {drawn} sample rows, \
                  not {planned}: cubelet.build_work_mem ({setting} \
                  MB) draws no more"
             ),

@@ -63,7 +63,7 @@ mod rng;
 #[path = "../recall.rs"]
 mod recall;
 
-use kmeans::{KMeans, MAX_ITERATIONS, draw_sample};
+use kmeans::{KMeans, MAX_ITERATIONS, TrainConfig, draw_sample};
 use metric::Metric;
 use recall::{Curve, KEPT, TOP, assign, list, read_rows, truth};
 use std::time::Instant;
@@ -126,13 +126,16 @@ impl Way {
 
         KMeans::train_batches(
             &mut held,
-            dim,
-            n_lists,
-            metric,
+            TrainConfig {
+                dim,
+                n_lists,
+                metric,
+                parallelism: threads,
+                iterations,
+                grouped_from: groups::MIN_LISTS,
+            },
             rng,
-            threads,
-            0..iterations,
-            groups::MIN_LISTS,
+            || {},
             |held| {
                 batches.next().map(|b| *held = b.to_vec()).is_some()
             },

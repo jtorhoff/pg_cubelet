@@ -41,7 +41,10 @@ use super::{
     chain::Walker,
     heap::{Heap, tid_of},
     groups::MIN_LISTS,
-    kmeans::{KMeans, MAX_BATCH_ROWS, batch_lists, default_n_lists},
+    kmeans::{
+        KMeans, MAX_BATCH_ROWS, TrainConfig, batch_lists,
+        default_n_lists,
+    },
     metapage::{self, INVALID_BLOCK, MetaPage},
     metric::{Metric, in_index_space},
     options::{Options, build_parallelism},
@@ -611,13 +614,16 @@ impl Shadow {
         rng.shuffle(&mut rows);
         let km = KMeans::train_batches(
             &mut rows,
-            dim,
-            lists as u32,
-            meta.metric,
+            TrainConfig {
+                dim,
+                n_lists: lists as u32,
+                metric: meta.metric,
+                parallelism: build_parallelism(),
+                iterations: ITERATIONS,
+                grouped_from: MIN_LISTS,
+            },
             SplitMix64::for_domain(meta.seed, domain::KMEANS),
-            build_parallelism(),
-            (0..ITERATIONS).inspect(|_| check_for_interrupts()),
-            MIN_LISTS,
+            check_for_interrupts,
             |_| false,
         );
         let mut list_of = vec![0; rows.len()];

@@ -539,7 +539,11 @@ impl kmeans::Sample for Sample {
 #[cfg(test)]
 mod tests {
     use super::super::{
-        kmeans::{KMeans, MAX_BATCH_ROWS, Sample as _, draw_sample},
+        groups::MIN_LISTS,
+        kmeans::{
+            KMeans, MAX_BATCH_ROWS, MAX_ITERATIONS, Sample as _,
+            TrainConfig, draw_sample,
+        },
         metric::Metric,
         rng::SplitMix64,
     };
@@ -578,21 +582,20 @@ mod tests {
         for metric in [Metric::L2, Metric::Cosine, Metric::Ip] {
             for parallelism in [0, 4] {
                 let rng = || draw_sample(n, MAX_BATCH_ROWS, 11).1;
-                let held = KMeans::train_sample(
-                    &sample,
+                let config = TrainConfig {
                     dim,
-                    40,
+                    n_lists: 40,
                     metric,
-                    rng(),
                     parallelism,
-                );
+                    iterations: MAX_ITERATIONS,
+                    grouped_from: MIN_LISTS,
+                };
+                let held =
+                    KMeans::train_sample(&sample, config, rng());
                 let exact = KMeans::train_sample(
                     rows.as_slice(),
-                    dim,
-                    40,
-                    metric,
+                    config,
                     rng(),
-                    parallelism,
                 );
                 assert_eq!(
                     held.centroids, exact.centroids,

@@ -21,7 +21,9 @@
 use std::ops::Range;
 
 use super::{
-    kmeans::{KMeans, Keyed, MAX_ITERATIONS, draw_sample},
+    kmeans::{
+        KMeans, Keyed, MAX_ITERATIONS, TrainConfig, draw_sample,
+    },
     metric::{Metric, in_index_space},
 };
 
@@ -198,8 +200,8 @@ fn refs(vectors: &[Vec<f32>]) -> Vec<&[f32]> {
 
 /// `centroids` clustered in about `n_groups` groups: the centers,
 /// and each one's lists, ascending. `parallelism` changes no group
-/// ([`KMeans::train_batches`]). `tick` runs before each pass over
-/// the centroids (a cancel check).
+/// ([`TrainConfig::parallelism`]). `tick` runs before each pass
+/// over the centroids (a cancel check).
 pub(crate) fn clusters(
     centroids: &[&[f32]],
     n_groups: u32,
@@ -215,13 +217,16 @@ pub(crate) fn clusters(
         places.iter().map(|&c| centroids[c]).collect();
     let top = KMeans::train_batches(
         &mut sample,
-        centroids[0].len(),
-        n_groups,
-        metric,
+        TrainConfig {
+            dim: centroids[0].len(),
+            n_lists: n_groups,
+            metric,
+            parallelism,
+            iterations: MAX_ITERATIONS,
+            grouped_from: MIN_LISTS,
+        },
         rng,
-        parallelism,
-        (0..MAX_ITERATIONS).inspect(|_| tick()),
-        MIN_LISTS,
+        &mut tick,
         |_| false,
     );
     tick();
@@ -259,14 +264,16 @@ impl<'a> Groups<'a> {
     /// `centroids` in about `n_groups` groups. `parallelism`
     /// changes no group.
     pub(crate) fn new(
-        centroids: &'a [Vec<f32>],
+        centroids: &'a [impl AsRef<[f32]>],
         n_groups: u32,
         metric: Metric,
         seed: u64,
         parallelism: usize,
     ) -> Self {
+        let centroids: Vec<&[f32]> =
+            centroids.iter().map(AsRef::as_ref).collect();
         let (centers, lists) = clusters(
-            &refs(centroids),
+            &centroids,
             n_groups,
             metric,
             seed,
@@ -274,7 +281,7 @@ impl<'a> Groups<'a> {
             || {},
         );
 
-        Groups::with(centers, lists, centroids, metric)
+        Groups::with(centers, lists, &centroids, metric)
     }
 
     /// The groups of `grouping`, whose lists `centroids` are.
@@ -288,7 +295,7 @@ impl<'a> Groups<'a> {
         Groups::with(
             grouping.centers.clone(),
             lists,
-            centroids,
+            &refs(centroids),
             metric,
         )
     }
@@ -296,17 +303,14 @@ impl<'a> Groups<'a> {
     fn with(
         centers: Vec<Vec<f32>>,
         lists: Vec<Vec<usize>>,
-        centroids: &'a [Vec<f32>],
+        centroids: &[&'a [f32]],
         metric: Metric,
     ) -> Self {
         let groups = lists
             .into_iter()
             .map(|lists| {
                 let centroids = Keyed::new(
-                    lists
-                        .iter()
-                        .map(|&l| centroids[l].as_slice())
-                        .collect(),
+                    lists.iter().map(|&l| centroids[l]).collect(),
                     metric,
                 );
 

@@ -35,7 +35,7 @@ mod metric;
 #[path = "../../../../../pg_cubelet/src/engine/rng.rs"]
 mod rng;
 
-use kmeans::{KMeans, draw_sample};
+use kmeans::{KMeans, MAX_ITERATIONS, TrainConfig, draw_sample};
 use metric::{Metric, exact_distance};
 use std::hint::black_box;
 use std::time::Instant;
@@ -220,11 +220,15 @@ fn main() {
                     );
                     KMeans::train_sample(
                         rows.as_slice(),
-                        dim,
-                        n_lists,
-                        metric,
+                        TrainConfig {
+                            dim,
+                            n_lists,
+                            metric,
+                            parallelism: t,
+                            iterations: MAX_ITERATIONS,
+                            grouped_from: groups::MIN_LISTS,
+                        },
                         rng,
-                        t,
                     )
                 });
                 let (assign_s, assigned) = time(trials, || {

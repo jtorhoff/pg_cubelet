@@ -331,9 +331,17 @@ impl Reservoir {
     }
 }
 
-/// Where a [`Sampler`] puts a sample row past the first batch:
-/// its place, and the row as a one-row sample held as the batch is.
-pub(crate) type Spill<'a> = &'a mut dyn FnMut(usize, &Sample);
+/// Takes a [`Sampler`]'s rows past the first batch.
+pub(crate) trait SpillSink {
+    /// The sample's row at `place`, past the first batch: the one
+    /// row of `row`, held as the batch is. The sampler reuses `row`
+    /// for the next: a sink copies what it keeps.
+    fn put(
+        &mut self,
+        place: usize,
+        row: &Sample,
+    );
+}
 
 /// What a [`Sampler`] took: the k-means sample's first batch and
 /// the query rows.
@@ -420,7 +428,7 @@ impl Sampler {
         &mut self,
         tid: Tid,
         read: impl FnOnce() -> Vec<f32>,
-        spill: Spill,
+        spill: &mut impl SpillSink,
     ) {
         let at = self.seen;
         self.seen += 1;
@@ -458,7 +466,7 @@ impl Sampler {
         &mut self,
         place: usize,
         vector: &[f32],
-        spill: Spill,
+        spill: &mut impl SpillSink,
     ) {
         if place < self.sample.rows() {
             self.sample.set(place, vector);
@@ -467,7 +475,7 @@ impl Sampler {
         }
         let one = self.one.get_or_insert_with(|| self.sample.like(1));
         one.set(0, vector);
-        spill(place, one);
+        spill.put(place, one);
     }
 
     /// Once every row is offered: the first batch, less places past
@@ -518,11 +526,34 @@ mod tests {
     }
 
     /// No row is spilled: the first batch holds every place.
-    fn none(
-        place: usize,
-        _: &Sample,
-    ) {
-        panic!("place {place} spilled");
+    struct NoSpill;
+
+    impl SpillSink for NoSpill {
+        fn put(
+            &mut self,
+            place: usize,
+            _: &Sample,
+        ) {
+            panic!("place {place} spilled");
+        }
+    }
+
+    /// The rows spilled, of two dimensions, each with its place.
+    struct Spilled {
+        held: Held,
+        rows: Vec<(usize, Vec<f32>)>,
+    }
+
+    impl SpillSink for Spilled {
+        fn put(
+            &mut self,
+            place: usize,
+            row: &Sample,
+        ) {
+            assert_eq!(row.held(), self.held);
+            let mut buf = [0f32; 2];
+            self.rows.push((place, row.row(0, &mut buf).to_vec()));
+        }
     }
 
     /// `rows` rows as `held`, E3M4 no option.
@@ -556,7 +587,7 @@ mod tests {
                     reads.push(ordinal);
                     vec![ordinal as f32]
                 },
-                &mut none,
+                &mut NoSpill,
             );
         }
         assert_eq!(reads, [1, 4, 6]);
@@ -615,12 +646,9 @@ mod tests {
                     empty.like(0),
                     false,
                 );
-                let mut spilled = Vec::new();
-                let mut spill = |place: usize, one: &Sample| {
-                    assert_eq!(one.held(), held);
-                    let mut buf = [0f32; 2];
-                    spilled
-                        .push((place, one.row(0, &mut buf).to_vec()));
+                let mut spilled = Spilled {
+                    held,
+                    rows: Vec::new(),
                 };
                 let mut reads = 0;
                 for ordinal in 0..offered {
@@ -630,7 +658,7 @@ mod tests {
                             reads += 1;
                             offset(ordinal)
                         },
-                        &mut spill,
+                        &mut spilled,
                     );
                 }
                 let (sample, _) = s.finish();
@@ -641,7 +669,7 @@ mod tests {
                     seen.clone().filter(|&p| p < batch).count();
                 assert_eq!(sample.len(), kept, "{held:?} {offered}");
                 let mut places: Vec<usize> =
-                    spilled.iter().map(|s| s.0).collect();
+                    spilled.rows.iter().map(|s| s.0).collect();
                 places.sort_unstable();
                 let past: Vec<usize> =
                     seen.filter(|&p| p >= batch).collect();
@@ -657,7 +685,7 @@ mod tests {
                     .collect();
                 // Half a step: E3M4's at 3 from the center, where
                 // its own at 100 is 2; an FP16's at 100.
-                for (place, got) in rows.iter().chain(&spilled) {
+                for (place, got) in rows.iter().chain(&spilled.rows) {
                     let want = offset(many - 1 - place);
                     assert!(
                         (got[0] - want[0]).abs() <= 0.07
@@ -683,7 +711,7 @@ mod tests {
             s.offer(
                 (ordinal, 1),
                 || unreachable!("not drawn"),
-                &mut none,
+                &mut NoSpill,
             );
         }
         let (sample, found) = s.finish();
@@ -737,7 +765,7 @@ mod tests {
             f32s(2),
             true,
         );
-        s.offer((0, 1), || vec![3e-4, 4e-4], &mut none);
+        s.offer((0, 1), || vec![3e-4, 4e-4], &mut NoSpill);
         let (sample, found) = s.finish();
         let mut buf = [0f32; 2];
         assert!(near(sample.row(0, &mut buf), [0.6, 0.8]));

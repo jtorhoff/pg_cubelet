@@ -213,12 +213,14 @@ impl Bounds {
     pub(super) fn assign<S: Sample + ?Sized>(
         &mut self,
         sample: &S,
-        centroids: &[Vec<f32>],
+        centroids: &[impl AsRef<[f32]>],
         parallelism: usize,
     ) -> bool {
         assert_eq!(sample.len(), self.lists.len()); // internal
         assert_eq!(centroids.len(), self.drift.len()); // internal
         let dim = self.dim;
+        let centroids: Vec<&[f32]> =
+            centroids.iter().map(AsRef::as_ref).collect();
         let mut order: Vec<usize> = (0..centroids.len()).collect();
         order.sort_by(|&a, &b| {
             self.drift[b].total_cmp(&self.drift[a])
@@ -227,7 +229,7 @@ impl Bounds {
             chord: self.chord,
             drift: order.iter().map(|&c| self.drift[c]).collect(),
             keyed: Keyed::new(
-                order.iter().map(|&c| &centroids[c][..]).collect(),
+                order.iter().map(|&c| centroids[c]).collect(),
                 self.chord.metric,
             ),
             order,
@@ -284,7 +286,7 @@ struct Moved<'a> {
     order: Vec<usize>,
     keyed: Keyed<&'a [f32]>,
     /// By list.
-    centroids: &'a [Vec<f32>],
+    centroids: Vec<&'a [f32]>,
 }
 
 /// A row to compare with the first `reach` centroids.
@@ -427,7 +429,7 @@ impl Moved<'_> {
         nan_as_inf(exact_distance(
             self.chord.metric,
             row,
-            &self.centroids[list],
+            self.centroids[list],
         ))
     }
 }

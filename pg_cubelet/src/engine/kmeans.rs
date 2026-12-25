@@ -98,6 +98,24 @@ pub(crate) struct KMeans {
     pub(crate) centroids: Vec<Vec<f32>>,
 }
 
+/// How [`KMeans::train_batches`] trains, whatever the rows.
+#[derive(Clone, Copy)]
+pub(crate) struct TrainConfig {
+    pub(crate) dim: usize,
+    /// Clamped to the first batch ([`clamp_n_lists`]).
+    pub(crate) n_lists: u32,
+    pub(crate) metric: Metric,
+    /// 0: serial; N: up to N scoped threads. Never changes the
+    /// result for a fixed input ([`UPDATE_CHUNK_SIZE`]).
+    pub(crate) parallelism: usize,
+    /// Of Lloyd's on the first batch, at least one (the build's:
+    /// [`MAX_ITERATIONS`]).
+    pub(crate) iterations: usize,
+    /// Fewest lists a mini-batch step assigns by groups (the
+    /// build's: [`groups::MIN_LISTS`]).
+    pub(crate) grouped_from: usize,
+}
+
 /// `n_lists` clamped to the sample size, not to `vectors.len()`:
 /// initialization takes `n_lists` distinct points of the sample. A
 /// free function so the clamp is tested at sizes k-means is too slow
@@ -136,13 +154,16 @@ impl KMeans {
 
         Self::train_batches(
             &mut batch,
-            dim,
-            n_lists,
-            metric,
+            TrainConfig {
+                dim,
+                n_lists,
+                metric,
+                parallelism,
+                iterations: MAX_ITERATIONS,
+                grouped_from: groups::MIN_LISTS,
+            },
             rng,
-            parallelism,
-            0..MAX_ITERATIONS,
-            groups::MIN_LISTS,
+            || {},
             |batch| match batches.next() {
                 Some(next) => {
                     *batch = next;
@@ -159,21 +180,10 @@ impl KMeans {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn train_sample<S: Sample + ?Sized>(
         sample: &S,
-        dim: usize,
-        n_lists: u32,
-        metric: Metric,
+        config: TrainConfig,
         rng: SplitMix64,
-        parallelism: usize,
     ) -> Self {
-        Self::train_until(
-            sample,
-            dim,
-            n_lists,
-            metric,
-            rng,
-            parallelism,
-            true,
-        )
+        Self::train_until(sample, config, rng, true)
     }
 
     /// [`train_sample`](Self::train_sample), stopping at a fixed
@@ -182,73 +192,40 @@ impl KMeans {
     #[cfg_attr(not(test), allow(dead_code))]
     fn train_until<S: Sample + ?Sized>(
         sample: &S,
-        dim: usize,
-        n_lists: u32,
-        metric: Metric,
+        config: TrainConfig,
         rng: SplitMix64,
-        parallelism: usize,
         stop_early: bool,
     ) -> Self {
-        let mut training = Training::start(
-            sample,
-            dim,
-            n_lists,
-            metric,
-            rng,
-            parallelism,
-        );
-        training.iterate(sample, 0..MAX_ITERATIONS, stop_early);
+        let mut training = Training::start(sample, config, rng);
+        training.iterate(sample, || {}, stop_early);
 
-        KMeans {
-            centroids: training.centroids,
-        }
+        training.finish()
     }
 
     /// [`train`](Self::train) on the rows [`draw_sample`] chose, in
     /// its order, continuing its `rng`: the same centroids, without
     /// every row at hand. `batch` holds the sample's first batch,
     /// and `next` puts the next in its place, `false` after the
-    /// last. `iterations` of Lloyd's run on the first batch (the
-    /// build's: [`MAX_ITERATIONS`]), and each further batch is one
-    /// mini-batch step ([`Training::step`]), which assigns by groups
-    /// from `grouped_from` lists on (the build's:
-    /// [`groups::MIN_LISTS`]). An iterator, so that a caller can
-    /// check for interrupts between them.
+    /// last. Lloyd's iterations run on the first batch, `tick`
+    /// before each (a cancel check), and each further batch is one
+    /// mini-batch step ([`Training::step`]).
     ///
-    /// `parallelism` (0: serial; N: up to N scoped threads) never
-    /// changes the result for a fixed input ([`UPDATE_CHUNK_SIZE`]).
     /// Worker closures never call into Postgres: only the caller's
-    /// thread may (`build/`), which `next` runs on.
-    // one arg per training input
-    #[allow(clippy::too_many_arguments)]
+    /// thread may (`build/`), which `tick` and `next` run on.
     pub(crate) fn train_batches<S: Sample + ?Sized>(
         batch: &mut S,
-        dim: usize,
-        n_lists: u32,
-        metric: Metric,
+        config: TrainConfig,
         rng: SplitMix64,
-        parallelism: usize,
-        iterations: impl Iterator<Item = usize>,
-        grouped_from: usize,
+        tick: impl FnMut(),
         mut next: impl FnMut(&mut S) -> bool,
     ) -> Self {
-        let mut training = Training::start(
-            &*batch,
-            dim,
-            n_lists,
-            metric,
-            rng,
-            parallelism,
-        );
-        training.grouped_from = grouped_from;
-        training.iterate(&*batch, iterations, true);
+        let mut training = Training::start(&*batch, config, rng);
+        training.iterate(&*batch, tick, true);
         while next(batch) {
             training.step(&*batch);
         }
 
-        KMeans {
-            centroids: training.centroids,
-        }
+        training.finish()
     }
 
     /// Each of `rows`' nearest centroid by `metric`'s
@@ -281,75 +258,113 @@ impl KMeans {
     }
 }
 
-/// Centroids in training: each the mean of the rows summed for it
-/// (`sums / counts`), renormalized for cosine.
+/// A centroid in training: the mean of the rows summed for it
+/// (`sum / count`), renormalized for cosine.
+#[derive(Clone)]
+struct Cluster {
+    centroid: Vec<f32>,
+    sum: Vec<f32>,
+    count: u32,
+}
+
+impl Cluster {
+    /// At `centroid`, no row summed yet.
+    fn at(centroid: Vec<f32>) -> Cluster {
+        Cluster {
+            sum: vec![0.0; centroid.len()],
+            count: 0,
+            centroid,
+        }
+    }
+
+    /// Forgets the rows summed; the centroid stays.
+    fn clear(&mut self) {
+        self.sum.fill(0.0);
+        self.count = 0;
+    }
+}
+
+fn centroids(clusters: &[Cluster]) -> Vec<&[f32]> {
+    clusters.iter().map(|c| c.centroid.as_slice()).collect()
+}
+
+/// K-means under way: [`iterate`](Self::iterate) on the first
+/// batch, then a [`step`](Self::step) each further one.
 struct Training {
-    centroids: Vec<Vec<f32>>,
-    sums: Vec<Vec<f32>>,
-    counts: Vec<u32>,
+    clusters: Vec<Cluster>,
     rng: SplitMix64,
-    dim: usize,
-    metric: Metric,
-    parallelism: usize,
-    /// Fewest lists a step assigns by groups ([`Self::step`]).
-    grouped_from: usize,
+    config: TrainConfig,
 }
 
 impl Training {
-    /// `n_lists` centroids (clamped, [`clamp_n_lists`]) at the
-    /// first rows of `sample`: a random subset, as it is shuffled.
+    /// `config.n_lists` centroids (clamped, [`clamp_n_lists`]) at
+    /// the first rows of `sample`: a random subset, as it is
+    /// shuffled.
     fn start<S: Sample + ?Sized>(
         sample: &S,
-        dim: usize,
-        n_lists: u32,
-        metric: Metric,
+        config: TrainConfig,
         rng: SplitMix64,
-        parallelism: usize,
     ) -> Training {
         assert!(
             sample.len() > 0,
             "pg_cubelet: k-means needs at least one vector"
         );
-        let n_lists = clamp_n_lists(n_lists, sample.len());
-        let mut buf = vec![0f32; dim];
-        let centroids: Vec<Vec<f32>> = (0..n_lists)
+        let n_lists = clamp_n_lists(config.n_lists, sample.len());
+        let mut buf = vec![0f32; config.dim];
+        let clusters = (0..n_lists)
             .map(|i| {
                 let row = sample.row(i, &mut buf).to_vec();
 
-                in_index_space(metric, row)
+                Cluster::at(in_index_space(config.metric, row))
             })
             .collect();
 
         Training {
-            centroids,
-            sums: vec![vec![0f32; dim]; n_lists],
-            counts: vec![0; n_lists],
+            clusters,
             rng,
-            dim,
-            metric,
-            parallelism,
-            grouped_from: groups::MIN_LISTS,
+            config,
         }
     }
 
-    /// Up to `iterations` of Lloyd's over `sample`: each assigns
-    /// its rows and leaves every centroid the mean of its own.
-    /// `stop_early` stops at a fixed point. After the first, an
-    /// iteration compares a row only with the centroids that can
-    /// have become its nearest ([`Bounds`]): its assignment is what
-    /// comparing every one gives.
+    fn finish(self) -> KMeans {
+        KMeans {
+            centroids: self
+                .clusters
+                .into_iter()
+                .map(|c| c.centroid)
+                .collect(),
+        }
+    }
+
+    /// Up to `config.iterations` of Lloyd's over `sample`, `tick`
+    /// before each: each assigns its rows and leaves every centroid
+    /// the mean of its own. `stop_early` stops at a fixed point.
+    /// After the first, an iteration compares a row only with the
+    /// centroids that can have become its nearest ([`Bounds`]): its
+    /// assignment is what comparing every one gives.
     fn iterate<S: Sample + ?Sized>(
         &mut self,
         sample: &S,
-        iterations: impl Iterator<Item = usize>,
+        mut tick: impl FnMut(),
         stop_early: bool,
     ) {
+        let TrainConfig {
+            dim,
+            metric,
+            parallelism,
+            iterations,
+            ..
+        } = self.config;
+        // internal: every caller's count is a constant. Without an
+        // iteration no cluster has a row, and the first step would
+        // restart those its batch leaves empty.
+        assert!(iterations > 0, "pg_cubelet: no k-means iteration");
         let sample_idx: Vec<usize> = (0..sample.len()).collect();
         let mut bounds = Bounds::new(
-            self.metric,
-            self.dim,
+            metric,
+            dim,
             sample.len(),
-            self.centroids.len(),
+            self.clusters.len(),
         );
         // Whether the last update restarted an empty cluster: an
         // assignment equal to the one it was made of, with none
@@ -358,20 +373,18 @@ impl Training {
         // the centroids all `iterations` would. True before the first
         // update: there is nothing to repeat yet.
         let mut restarted = true;
-        for _ in iterations {
+        for _ in 0..iterations {
+            tick();
             let moved = bounds.assign(
                 sample,
-                &self.centroids,
-                self.parallelism,
+                &centroids(&self.clusters),
+                parallelism,
             );
             if stop_early && !restarted && !moved {
                 break;
             }
             // Each iteration's means are of its own assignment.
-            for sum in &mut self.sums {
-                sum.fill(0.0);
-            }
-            self.counts.fill(0);
+            self.clusters.iter_mut().for_each(Cluster::clear);
             let (assignment, mut moves) = bounds.lists_and_moves();
             restarted = self.update(
                 assignment,
@@ -389,9 +402,9 @@ impl Training {
     /// update at its per-centre rate, one over those rows' number,
     /// summed a batch at a time.
     ///
-    /// From `grouped_from` lists on, a row goes to the nearest list
-    /// of its nearest groups ([`Groups`]), made anew of the
-    /// centroids each step.
+    /// From `config.grouped_from` lists on, a row goes to the
+    /// nearest list of its nearest groups ([`Groups`]), made anew
+    /// of the centroids each step.
     fn step<S: Sample + ?Sized>(
         &mut self,
         batch: &S,
@@ -411,13 +424,17 @@ impl Training {
         sample_idx: &[usize],
         sample: &S,
     ) {
-        let (dim, parallelism) = (self.dim, self.parallelism);
-        let n_lists = self.centroids.len();
-        if n_lists < self.grouped_from {
-            let centroids = Keyed::new(
-                self.centroids.iter().map(Vec::as_slice).collect(),
-                self.metric,
-            );
+        let TrainConfig {
+            dim,
+            metric,
+            parallelism,
+            grouped_from,
+            ..
+        } = self.config;
+        let centroids = centroids(&self.clusters);
+        let n_lists = centroids.len();
+        if n_lists < grouped_from {
+            let centroids = Keyed::new(centroids, metric);
             assign_step(
                 assignment,
                 sample_idx,
@@ -431,9 +448,9 @@ impl Training {
             return;
         }
         let groups = Groups::new(
-            &self.centroids,
+            &centroids,
             groups::default_groups(n_lists),
-            self.metric,
+            metric,
             self.rng.next_u64(),
             parallelism,
         );
@@ -461,40 +478,40 @@ impl Training {
         sample: &S,
         mut moved: impl FnMut(usize, &[f32], &[f32]),
     ) -> bool {
-        let added = update_step(
+        let TrainConfig {
+            dim,
+            metric,
+            parallelism,
+            ..
+        } = self.config;
+        update_step(
             assignment,
             sample_idx,
             sample,
-            &mut self.sums,
-            self.dim,
-            self.parallelism,
+            &mut self.clusters,
+            dim,
+            parallelism,
         );
-        for (count, n) in self.counts.iter_mut().zip(&added) {
-            *count += n;
-        }
-        let restarted = self.counts.contains(&0);
-        let mut buf = vec![0f32; self.dim];
-        let mut old = vec![0f32; self.dim];
-        for (list, (c, (sum, &count))) in self
-            .centroids
-            .iter_mut()
-            .zip(self.sums.iter().zip(&self.counts))
-            .enumerate()
-        {
+        let mut restarted = false;
+        let mut buf = vec![0f32; dim];
+        let mut old = vec![0f32; dim];
+        for (list, cluster) in self.clusters.iter_mut().enumerate() {
+            let c = &mut cluster.centroid;
             old.copy_from_slice(c);
-            if count == 0 {
+            if cluster.count == 0 {
                 // An empty cluster restarts at a random sample
                 // point instead of staying a dead centroid.
                 // Serial, from the one RNG stream and the merged
                 // counts, so it is deterministic too.
+                restarted = true;
                 let idx = self.rng.next_bounded(sample.len() as u32);
                 c.copy_from_slice(sample.row(idx as usize, &mut buf));
             } else {
-                for (ci, &s) in c.iter_mut().zip(sum) {
-                    *ci = s / count as f32;
+                for (ci, &s) in c.iter_mut().zip(&cluster.sum) {
+                    *ci = s / cluster.count as f32;
                 }
             }
-            if self.metric == Metric::Cosine {
+            if metric == Metric::Cosine {
                 distance::normalize(c);
             }
             moved(list, &old, c);
@@ -1043,8 +1060,8 @@ fn assign_step<S: Sample + ?Sized>(
     });
 }
 
-/// The update phase: adds the rows to their clusters' `sums`, and
-/// returns each cluster's count of them. Each cluster sums its rows
+/// The update phase: adds the rows to their clusters' sums and
+/// counts; the centroids stay. Each cluster sums its rows
 /// a chunk of [`UPDATE_CHUNK_SIZE`] sample rows at a time,
 /// ascending, each chunk from zero, and adds the chunks in order:
 /// the bits of per-chunk sums combined in chunk order, which no
@@ -1054,11 +1071,11 @@ fn update_step<S: Sample + ?Sized>(
     assignment: &[usize],
     sample_idx: &[usize],
     vectors: &S,
-    sums: &mut [Vec<f32>],
+    clusters: &mut [Cluster],
     dim: usize,
     parallelism: usize,
-) -> Vec<u32> {
-    let n_lists = sums.len();
+) {
+    let n_lists = clusters.len();
     let mut counts = vec![0u32; n_lists];
     for &c in assignment {
         counts[c] += 1;
@@ -1078,11 +1095,12 @@ fn update_step<S: Sample + ?Sized>(
         next[c] += 1;
     }
     let chunk_of = |i: u32| i as usize / UPDATE_CHUNK_SIZE;
-    let sum_clusters = |first: usize, sums: &mut [Vec<f32>]| {
+    let sum_clusters = |first: usize, clusters: &mut [Cluster]| {
         let mut part = vec![0f32; dim];
         let mut buf = vec![0f32; dim];
-        for (c, sum) in (first..).zip(sums) {
+        for (c, cluster) in (first..).zip(clusters) {
             let rows = &members[starts[c]..starts[c + 1]];
+            cluster.count += rows.len() as u32;
             for chunk in
                 rows.chunk_by(|a, b| chunk_of(*a) == chunk_of(*b))
             {
@@ -1094,25 +1112,23 @@ fn update_step<S: Sample + ?Sized>(
                         *p += x;
                     }
                 }
-                for (s, p) in sum.iter_mut().zip(&part) {
+                for (s, p) in cluster.sum.iter_mut().zip(&part) {
                     *s += p;
                 }
             }
         }
     };
     if parallelism <= 1 || n_lists <= 1 {
-        sum_clusters(0, sums);
+        sum_clusters(0, clusters);
     } else {
         let share = n_lists.div_ceil(parallelism);
         thread::scope(|scope| {
-            for (w, part) in sums.chunks_mut(share).enumerate() {
+            for (w, part) in clusters.chunks_mut(share).enumerate() {
                 let sum_clusters = &sum_clusters;
                 scope.spawn(move || sum_clusters(w * share, part));
             }
         });
     }
-
-    counts
 }
 
 /// TEST-ONLY: the update as chunks of every cluster's sums, added in
@@ -1157,6 +1173,55 @@ mod tests {
     use crate::engine::bounds::tests::COMPARED;
     use crate::engine::distance::{TILE_COLS, TILE_ROWS};
     use crate::engine::testkit::random_rows;
+
+    /// As a build trains.
+    fn config(
+        dim: usize,
+        n_lists: u32,
+        metric: Metric,
+        parallelism: usize,
+    ) -> TrainConfig {
+        TrainConfig {
+            dim,
+            n_lists,
+            metric,
+            parallelism,
+            iterations: MAX_ITERATIONS,
+            grouped_from: groups::MIN_LISTS,
+        }
+    }
+
+    /// The centroids, owned.
+    fn owned(training: &Training) -> Vec<Vec<f32>> {
+        training
+            .clusters
+            .iter()
+            .map(|c| c.centroid.clone())
+            .collect()
+    }
+
+    /// [`update_step`] on `n_lists` empty clusters: their sums and
+    /// counts.
+    fn updated(
+        assignment: &[usize],
+        sample_idx: &[usize],
+        vectors: &[&[f32]],
+        n_lists: usize,
+        dim: usize,
+        parallelism: usize,
+    ) -> (Vec<Vec<f32>>, Vec<u32>) {
+        let mut clusters = vec![Cluster::at(vec![0.0; dim]); n_lists];
+        update_step(
+            assignment,
+            sample_idx,
+            vectors,
+            &mut clusters,
+            dim,
+            parallelism,
+        );
+
+        clusters.into_iter().map(|c| (c.sum, c.count)).unzip()
+    }
 
     fn make_clustered_data(seed: u64) -> Vec<Vec<f32>> {
         let mut rng = SplitMix64::new(seed);
@@ -1371,17 +1436,14 @@ mod tests {
         let data = data.as_slice();
 
         let update = |parallelism| {
-            let mut sums = vec![vec![0f32; 3]; n_lists];
-            let counts = update_step(
+            updated(
                 &assignment,
                 &sample_idx,
                 data,
-                &mut sums,
+                n_lists,
                 3,
                 parallelism,
-            );
-
-            (sums, counts)
+            )
         };
         let (serial_sums, serial_counts) = update(0);
 
@@ -1433,12 +1495,11 @@ mod tests {
         assert_eq!(want_counts[12], 0);
 
         for parallelism in [0, 1, 3, 8] {
-            let mut sums = vec![vec![0f32; dim]; n_lists];
-            let counts = update_step(
+            let (sums, counts) = updated(
                 &assignment,
                 &sample_idx,
                 refs,
-                &mut sums,
+                n_lists,
                 dim,
                 parallelism,
             );
@@ -1697,13 +1758,9 @@ mod tests {
 
         KMeans::train_batches(
             &mut batch,
-            data[0].len(),
-            k,
-            metric,
+            config(data[0].len(), k, metric, parallelism),
             rng,
-            parallelism,
-            0..MAX_ITERATIONS,
-            groups::MIN_LISTS,
+            || {},
             |batch| batches.next().map(|b| *batch = b).is_some(),
         )
         .centroids
@@ -1749,27 +1806,18 @@ mod tests {
         let refs: Vec<&[f32]> =
             data.iter().map(Vec::as_slice).collect();
         let rng = || draw_sample(refs.len(), refs.len(), 3).1;
-        let want = KMeans::train_sample(
-            refs.as_slice(),
-            3,
-            9,
-            Metric::L2,
-            rng(),
-            0,
-        );
+        let config = config(3, 9, Metric::L2, 0);
+        let want =
+            KMeans::train_sample(refs.as_slice(), config, rng());
 
         for empties in [0, 2] {
             let mut left = empties;
             let mut batch = refs.clone();
             let got = KMeans::train_batches(
                 &mut batch,
-                3,
-                9,
-                Metric::L2,
+                config,
                 rng(),
-                0,
-                0..MAX_ITERATIONS,
-                groups::MIN_LISTS,
+                || {},
                 |batch| {
                     batch.clear();
                     left -= usize::from(left > 0);
@@ -1795,10 +1843,13 @@ mod tests {
 
         for metric in [Metric::L2, Metric::Cosine] {
             let rng = draw_sample(refs.len(), refs.len(), 5).1;
-            let mut training =
-                Training::start(first, dim, k as u32, metric, rng, 0);
-            let init = training.centroids.clone();
-            training.iterate(first, 0..1, false);
+            let config = TrainConfig {
+                iterations: 1,
+                ..config(dim, k as u32, metric, 0)
+            };
+            let mut training = Training::start(first, config, rng);
+            let init = owned(&training);
+            training.iterate(first, || {}, false);
             let mut sums = vec![[0f64; 3]; k];
             let mut counts = vec![0usize; k];
             let mut add =
@@ -1847,12 +1898,13 @@ mod tests {
                 }
             };
             let after_first = add(first, &init);
-            close(&training.centroids, &after_first);
-            let before = training.centroids.clone();
+            let before = owned(&training);
+            close(&before, &after_first);
             training.step(second);
             let after_second = add(second, &before);
-            close(&training.centroids, &after_second);
-            assert_ne!(training.centroids, before);
+            let after = owned(&training);
+            close(&after, &after_second);
+            assert_ne!(after, before);
         }
     }
 
@@ -1877,16 +1929,13 @@ mod tests {
                 let start = || {
                     Training::start(
                         sample,
-                        12,
-                        k,
-                        metric,
+                        config(12, k, metric, parallelism),
                         SplitMix64::new(4),
-                        parallelism,
                     )
                 };
                 let (mut got, mut want) = (start(), start());
                 COMPARED.set(0);
-                got.iterate(sample, 0..MAX_ITERATIONS, false);
+                got.iterate(sample, || {}, false);
                 let compared = COMPARED.get();
                 let every =
                     sample.len() * k as usize * MAX_ITERATIONS;
@@ -1900,18 +1949,22 @@ mod tests {
                 }
                 let mut restarts = 0;
                 for _ in 0..MAX_ITERATIONS {
+                    let before = owned(&want);
                     let lists: Vec<usize> = sample
                         .iter()
                         .map(|row| {
                             nearest_centroid(
                                 row,
-                                &want.centroids,
+                                &before,
                                 metric.partition(),
                             )
                         })
                         .collect();
-                    want.sums.iter_mut().for_each(|s| s.fill(0.0));
-                    want.counts.fill(0);
+                    // Not by `clear`, which `iterate` goes by.
+                    for c in &mut want.clusters {
+                        c.sum.fill(0.0);
+                        c.count = 0;
+                    }
                     let restarted = want.update(
                         &lists,
                         &idx,
@@ -1922,7 +1975,8 @@ mod tests {
                 }
                 assert!(restarts > 0 || k == 7, "premise");
                 assert_eq!(
-                    got.centroids, want.centroids,
+                    owned(&got),
+                    owned(&want),
                     "{metric:?}, {k} lists"
                 );
             }
@@ -1944,14 +1998,14 @@ mod tests {
             let trained = |grouped_from, parallelism| {
                 let mut training = Training::start(
                     first,
-                    16,
-                    k as u32,
-                    metric,
+                    TrainConfig {
+                        iterations: 2,
+                        grouped_from,
+                        ..config(16, k as u32, metric, parallelism)
+                    },
                     SplitMix64::new(4),
-                    parallelism,
                 );
-                training.grouped_from = grouped_from;
-                training.iterate(first, 0..2, true);
+                training.iterate(first, || {}, true);
 
                 training
             };
@@ -1959,12 +2013,12 @@ mod tests {
                 let mut training = trained(grouped_from, parallelism);
                 training.step(second);
 
-                training.centroids
+                owned(&training)
             };
             let by = |grouped: bool| {
                 let mut training = trained(k, 0);
                 let km = KMeans {
-                    centroids: training.centroids.clone(),
+                    centroids: owned(&training),
                 };
                 let mut lists = vec![0; second.len()];
                 if grouped {
@@ -1986,7 +2040,7 @@ mod tests {
                 let idx: Vec<usize> = (0..second.len()).collect();
                 training.update(&lists, &idx, second, |_, _, _| ());
 
-                training.centroids
+                owned(&training)
             };
             let (grouped, every) = (by(true), by(false));
             assert_ne!(grouped, every, "premise, {metric:?}");
@@ -2005,20 +2059,38 @@ mod tests {
         let batch: Vec<&[f32]> =
             rows.iter().map(|r| r.as_slice()).collect();
         let mut training = Training {
-            centroids: vec![vec![0.0, 0.0], vec![100.0, 100.0]],
-            sums: vec![vec![0.0; 2]; 2],
-            counts: vec![0; 2],
+            clusters: vec![
+                Cluster::at(vec![0.0, 0.0]),
+                Cluster::at(vec![100.0, 100.0]),
+            ],
             rng: SplitMix64::new(1),
-            dim: 2,
-            metric: Metric::L2,
-            parallelism: 0,
-            grouped_from: groups::MIN_LISTS,
+            config: config(2, 2, Metric::L2, 0),
         };
         training.step(&batch);
-        assert_eq!(training.counts, [3, 0]);
+        let (near, far) =
+            (&training.clusters[0], &training.clusters[1]);
+        assert_eq!([near.count, far.count], [3, 0]);
         let third = 2.0 / 3.0;
-        assert!((training.centroids[0][0] - third).abs() < 1e-6);
-        assert!(rows.iter().any(|r| r[..] == training.centroids[1]));
+        assert!((near.centroid[0] - third).abs() < 1e-6);
+        assert!(rows.iter().any(|r| r[..] == far.centroid));
+    }
+
+    /// A step's means carry the iterations' rows, so there is one
+    /// at least.
+    #[test]
+    #[should_panic(expected = "no k-means iteration")]
+    fn training_without_an_iteration_is_refused() {
+        let mut batch: Vec<&[f32]> = vec![&[0.0, 1.0]];
+        KMeans::train_batches(
+            &mut batch,
+            TrainConfig {
+                iterations: 0,
+                ..config(2, 1, Metric::L2, 0)
+            },
+            SplitMix64::new(1),
+            || {},
+            |_| false,
+        );
     }
 
     /// Stopping at a fixed point gives the centroids every
@@ -2040,11 +2112,8 @@ mod tests {
                         draw_sample(refs.len(), MAX_BATCH_ROWS, 5);
                     KMeans::train_until(
                         refs.as_slice(),
-                        dim,
-                        k,
-                        metric,
+                        config(dim, k, metric, 0),
                         rng,
-                        0,
                         stop_early,
                     )
                     .centroids
