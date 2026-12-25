@@ -180,8 +180,11 @@ fn vacuum_groups_the_lists_of_an_outgrown_index() {
 /// The old directory is freed whole each time.
 #[pg_test]
 fn vacuum_groups_an_index_again_as_splits_crowd_it() {
+    // Eight entries a page: several pages a crowded group.
+    const DIM: usize = 250;
+
     install_am_opclasses();
-    let mut vectors = gaussian_mixture(439, 1_200, 8, 30, 2.0);
+    let mut vectors = gaussian_mixture(439, 1_200, DIM, 30, 2.0);
     let case = SplitCase {
         built: vectors.len(),
         options: "n_lists = 60, seed = 7",
@@ -198,7 +201,7 @@ fn vacuum_groups_an_index_again_as_splits_crowd_it() {
 
     // One list takes most of the rows, so one group most lists.
     let center = split_centroid(oid, 0);
-    let near = uniform_random_vectors(443, 3_000, 8);
+    let near = uniform_random_vectors(443, 3_000, DIM);
     vectors.extend(near.into_iter().map(|noise| -> Vec<f32> {
         center
             .iter()
@@ -222,6 +225,24 @@ fn vacuum_groups_an_index_again_as_splits_crowd_it() {
     assert_eq!(after[0], before[0] + split.splits as usize);
     let freed = crate::am::test_vacuum_cleanup(oid, true).freed;
 
+    // Every row of the lists probed is rescored: a list's number
+    // seeds the rounding its rows are estimated with.
+    Spi::run("SET cubelet.rescore_multiplier = 50").unwrap();
+    let near = || -> Vec<Vec<i64>> {
+        (0..vectors.len())
+            .step_by(97)
+            .map(|q| {
+                split_nearest(
+                    case.table,
+                    "<->",
+                    &vectors[q],
+                    10,
+                    false,
+                )
+            })
+            .collect()
+    };
+    let old_near = near();
     let old = index_meta(&case.index());
     let old_blocks = directory_blocks(oid);
     let blocks = split_with(oid, |index, _| index.n_blocks());
@@ -232,6 +253,8 @@ fn vacuum_groups_an_index_again_as_splits_crowd_it() {
     assert_eq!(done.regrouped, Some(new.n_groups), "{done:?}");
     assert!(new.n_groups > made);
     assert_lists_are_with_their_centers(&case.index());
+    let (_, pages) = directory_groups(oid);
+    assert!(pages.iter().any(|p| p.len() > 1), "premise: {pages:?}");
     let new_blocks = directory_blocks(oid);
     assert!(freed as usize > new_blocks.len(), "premise: {freed}");
     let blocks_now = split_with(oid, |index, _| index.n_blocks());
@@ -252,13 +275,8 @@ fn vacuum_groups_an_index_again_as_splits_crowd_it() {
             .group_sizes()
     });
     assert_eq!(sizes.len(), new.n_groups as usize);
-    let recall = split_recall(
-        case.table,
-        "<->",
-        &vectors,
-        (0..vectors.len()).step_by(97),
-    );
-    assert!(recall >= 0.9, "recall@10 {recall}");
+    assert_eq!(near(), old_near, "no list changed");
+    Spi::run("RESET cubelet.rescore_multiplier").unwrap();
 }
 
 /// The limit a build groups lists from is VACUUM's: 1,000 lists.
