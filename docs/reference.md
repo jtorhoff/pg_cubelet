@@ -124,9 +124,9 @@ A build of 1,000 lists or more keeps them in about `2 x sqrt(n_lists)` groups of
 #### Memory of the centroid directory
 
 A search or an insert compares centroids in memory: an index's centroid directory, each list's centroid as it is and
-rotated. That is about `8 x dimensions` bytes a list (the rotated one is padded to a multiple of 64 dimensions, at
-least 256): 6.4 MB for 1,000 lists of 768 dimensions (1M rows at the automatic list count), 62 MB for 10,000 (100M
-rows).
+rotated, the latter at two bytes a dimension. That is about `6 x dimensions` bytes a list (the rotated one is padded
+to a multiple of 64 dimensions, at least 256): 4.8 MB for 1,000 lists of 768 dimensions (1M rows at the automatic list
+count), 47 MB for 10,000 (100M rows).
 
 A directory of 1 MB or more is in dynamic shared memory, once for all sessions that use the index. The first
 session to need it reads it from the index, and those that need it meanwhile wait for that one, up to 10 seconds
@@ -403,8 +403,8 @@ pg_cubelet UPDATE` rewrites no index. pg_cubelet has written no other format.
   answers (`readable = false`), and `REINDEX` repairs it. The layout is the second byte of the format word,
   so the layout changes of a format that has not shipped need no new format number; once a format ships, a
   layout change takes a new format, which keeps the old one readable.
-- **A block 0 of no known layout tag** (pg_cubelet writes tag 7; pg_pinecone's 2 and 3, a development
-  build's 4 to 6, or a corrupt page) fails every entry point above with SQLSTATE 55000,
+- **A block 0 of no known layout tag** (pg_cubelet writes tag 8; pg_pinecone's 2 and 3, a development
+  build's 4 to 7, or a corrupt page) fails every entry point above with SQLSTATE 55000,
   `pg_cubelet: index metapage has unknown version N`; `index_format` answers `(NULL, false)` and `REINDEX`
   repairs it.
 
@@ -447,7 +447,7 @@ Every error carries a SQLSTATE and, where there is a next step, a HINT line with
 | 0A000 | `pg_cubelet: filter column ... of ... is indexed with a nondeterministic collation` | The text filter column's collation in the index, its own or the table column's, was made with `deterministic = false`. | Drop an index that has it, index the column as `<column> COLLATE "C"` and filter in that collation; see [Limits](#limits). |
 | 42804 | `pg_cubelet: column "..." of ... has type ..., not vector or halfvec` | The indexed column isn't `vector` or `halfvec`, nor a domain over one of them. | Index a `vector(n)` or `halfvec(n)` column. |
 | 53100 / 53400 | `pg_cubelet: the build's sort stopped: ...` | A build's sort (of its records, or of a k-means sample past its first batch), past its memory, writes runs to temporary files, and a full disk (53100) or `temp_file_limit` (53400) stopped it; the message ends with Postgres's reason. | 53100: free disk space or `SET temp_tablespaces` to a larger disk; 53400: `SET temp_file_limit = -1` (superuser) or larger. Then run the failed statement again. |
-| 54000 | `pg_cubelet: an index supports at most N dimensions (a centroid must fit one ...-byte page)` | The vector column is wider than the native engine's page-format-derived cap. | Reduce the dimension (pgvector's hnsw stops at 2,000 dimensions too). |
+| 54000 | `pg_cubelet: an index supports at most N dimensions (a block of codes must fit one ...-byte page)` | The vector column is wider than the native engine's page-format-derived cap, 3,776. | Reduce the dimension (pgvector's hnsw stops at 2,000 dimensions too). |
 | 22023 | `unrecognized parameter "k_bits"` | `CREATE INDEX ... USING cubelet WITH (k_bits = ...)`: pg_pinecone's `k_bits` reloption is gone. | Drop `k_bits` from the `WITH` clause. |
 | 22023 | `value ... out of bounds for option "target_recall"` | `target_recall` outside 0.5 to 0.999, at `CREATE INDEX` or `ALTER INDEX .. SET`. | Pass a value in range; see [Calibrated defaults](#native-engine-calibrated-defaults). |
 | 22023 | `unrecognized parameter "mode"` | `CREATE INDEX ... USING cubelet WITH (mode = ...)`: pg_pinecone's `mode` reloption is gone. | Drop `mode` from the `WITH` clause. |
@@ -495,8 +495,8 @@ Every error carries a SQLSTATE and, where there is a next step, a HINT line with
   are; the drift counter (`cubelet.index_drift`) counts them. A `REINDEX CONCURRENTLY` gives the index
   a new oid; its maintenance schedule moves with it, unless the table has another pg_cubelet index of
   the same definition ([runbook](runbook.md#index-maintenance)).
-- **A native-engine index caps vector dimension at whatever fits one centroid directory entry per
-  page** (2,037; page-format-derived, similar order of magnitude to pgvector's own `ivfflat` cap) —
+- **A native-engine index caps vector dimension at whatever leaves room for 16 rows' codes, with a
+  filter column, on a list page** (3,776; page-format-derived) —
   enforced with a clear error at `CREATE INDEX`/`REINDEX` time, regardless of table size.
 - **A composite index takes at most one filter column** (`smallint`, `integer`, `bigint`, `text`
   or `varchar`, or a domain over one of them):

@@ -45,6 +45,18 @@ mod engine {
     pub mod rotation;
 }
 
+/// What `pages` stores centroids as.
+#[allow(dead_code, unused_imports)]
+#[path = "."]
+mod vector {
+    use crate::engine::features;
+
+    #[path = "../../../../../pg_cubelet/src/vector/fp8.rs"]
+    mod fp8;
+
+    pub(crate) use fp8::E3M4;
+}
+
 use engine::blockscan::{
     CandBuf, Candidate, ScanCounters, Scoring, page_keys, scan_page,
 };

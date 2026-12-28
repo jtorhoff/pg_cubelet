@@ -438,14 +438,15 @@ fn a_filtered_index_keeps_its_filter_values_through_a_split() {
     .unwrap();
 }
 
-/// At 960 dimensions a directory page holds two entries: splits
+/// At 1,408 dimensions a directory page holds two entries: splits
 /// append directory pages and replace entries on earlier ones, every
 /// way a publish writes the directory.
 #[pg_test]
 fn splits_grow_a_directory_of_two_entries_a_page() {
     install_am_opclasses();
-    assert_eq!(crate::engine::pages::dir_entries_per_page(960), 2);
-    let vectors = deterministic_clustered_vectors(19, 1_600, 960, 16);
+    assert_eq!(crate::engine::pages::dir_entries_per_page(1_408), 2);
+    let vectors =
+        deterministic_clustered_vectors(19, 1_600, 1_408, 16);
     let case = SplitCase {
         built: 200,
         ..SplitCase::new("split_wide")

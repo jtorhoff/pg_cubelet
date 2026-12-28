@@ -1092,14 +1092,14 @@ fn am_code_bits_follow_the_dimension() {
     );
 }
 
-/// The directory dimension cap (`pages::max_centroid_dimension`) is
+/// The directory dimension cap (`pages::max_dimension`) is
 /// checked at `ambuild` whatever the row count: this 5-row table
 /// would otherwise build flat and only meet the cap at a later
 /// REINDEX at scale.
 #[pg_test]
 fn am_dim_cap_rejected_even_for_a_flat_size_table() {
     install_am_opclasses();
-    let cap = crate::engine::pages::max_centroid_dimension();
+    let cap = crate::engine::pages::max_dimension();
     let dim = cap + 1;
     let table = "am_dim_cap_flat";
     Spi::run(&format_sql(
@@ -1137,16 +1137,16 @@ fn am_dim_cap_rejected_even_for_a_flat_size_table() {
     );
 }
 
-/// A column at exactly `max_centroid_dimension()` builds clustered
+/// A column at exactly `max_dimension()` builds clustered
 /// and scans; one past it is rejected naming the cap. Pins the cap on
-/// 8KB pages (2037 = (8192 - 24 page header - 12 dir header - 8
-/// list_head/chain_id) / 4) so a layout change can't move it
-/// silently.
+/// 8KB pages (3776: 16 codes of 472 bytes, with 16 records' 29 bytes
+/// and a 40-byte header, are the most in 8168) so a layout change
+/// can't move it silently.
 #[pg_test]
 fn am_dim_cap_exact_boundary() {
     install_am_opclasses();
-    let cap = crate::engine::pages::max_centroid_dimension();
-    assert_eq!(cap, 2037, "documented cap on 8KB pages");
+    let cap = crate::engine::pages::max_dimension();
+    assert_eq!(cap, 3776, "documented cap on 8KB pages");
 
     let table = "am_dim_cap_exact";
     Spi::run(&format_sql(

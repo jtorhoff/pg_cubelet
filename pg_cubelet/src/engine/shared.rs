@@ -1,7 +1,7 @@
 //! Centroid directories in shared memory: one copy of an index's for
 //! every session that uses it, in place of one in each
 //! (`engine::cache`), which at 10,000 lists of 768 dimensions is
-//! 62 MB.
+//! 47 MB.
 //!
 //! A copy is a dynamic shared memory segment of its own, written by
 //! the session that read the directory and never changed once
@@ -45,7 +45,7 @@ use crate::guard::{Caught, caught};
 /// Ends in the version of [`Table`] and of a segment's contents:
 /// without the preload, sessions of two versions of this library can
 /// run at once.
-const TABLE_NAME: &CStr = c"pg_cubelet directories 2";
+const TABLE_NAME: &CStr = c"pg_cubelet directories 3";
 
 /// The most segments in use at a time, over all indexes: as many as
 /// Postgres has beside the five a connection

@@ -24,8 +24,14 @@ pg_pinecone's history.
     groups the lists, and does so again whenever its splits have crowded the groups. No row moves, and searches
     and inserts go on meanwhile.
   - An index names its lists through one more level of pages, the groups'. It is at least a page (8 kB) larger, and
-    takes at most 2,037 dimensions, not 2,038. The metapage changed (tag 7): an index a development build wrote
-    needs a `REINDEX`.
+    needs a `REINDEX` if a development build wrote it: the metapage changed (tag 7).
+- **Vectors of up to 3,776 dimensions can be indexed**, not 2,038: `vector(3072)` columns, for one. An index now
+  stores a list's centroid at two bytes a dimension, two E3M4s (8-bit floats), not four, within about a 6,000th
+  of its length, and encodes the list's rows about the centroid as stored. The centroids take
+  about half the pages: 16 MB, not 40 MB, for 10,000 lists of 768-d. In memory the centroids searches compare stay
+  `f32`s and their rotated copies take two bytes a dimension: 47 MB, not 62 MB. Rows more than about a thousand
+  times farther from the origin than from their centroid get worse codes than before. The metapage changed
+  (tag 8): an index a development build wrote needs a `REINDEX`.
 - **Sessions share an index's centroids in memory.** Every session that searched an index, or inserted into it, held
   its own copy of the list centroids: 6.4 MB for 1M rows of 768-d and 62 MB for 100M, at the automatic list count,
   so 100 connections held 6 GB. From 1 MB on there is now one copy for all of them, in dynamic shared memory: the

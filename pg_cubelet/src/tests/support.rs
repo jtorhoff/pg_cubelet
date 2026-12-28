@@ -1742,6 +1742,33 @@ fn rq_decode(
             && (24 + RQ_CODES_AT).is_multiple_of(64)
     );
 
+    // Two E3M4s a component, the second of 64ths, and their scale,
+    // by the format's definition: 3 exponent bits biased by 3, 4
+    // mantissa bits.
+    let e3m4 = |code: u8| {
+        let exp = i32::from(code >> 4 & 7);
+        let part = f64::from(code & 15) / 16.0;
+        let size = if exp == 0 {
+            part / 4.0
+        } else {
+            (1.0 + part) * 2f64.powi(exp - 3)
+        };
+
+        if code & 0x80 == 0 {
+            size
+        } else {
+            -size
+        }
+    };
+    let vector_at = |p: &[u8], at: usize| -> Vec<f32> {
+        let by = f64::from(f32_at(p, at + 2 * dim));
+
+        (at..at + dim)
+            .map(|i| (e3m4(p[i]) + e3m4(p[i + dim]) / 64.0) * by)
+            .map(|x| x as f32)
+            .collect()
+    };
+
     // The entries of one chain: centroid, first block, chain id.
     let entries = |(head, chain): (u32, u32)| {
         let mut out: Vec<(Vec<f32>, u32, u32)> = Vec::new();
@@ -1751,15 +1778,13 @@ fn rq_decode(
             let body = &page[24..];
             assert_eq!(u32_at(body, 8), chain, "block {block}");
             out.extend((0..u32_at(body, 4) as usize).map(|entry| {
-                let at = 12 + entry * (dim * 4 + 8);
-                let centroid = (0..dim)
-                    .map(|i| f32_at(body, at + 4 * i))
-                    .collect();
+                let at = 12 + entry * (2 * dim + 12);
+                let centroid = vector_at(body, at);
 
                 (
                     centroid,
-                    u32_at(body, at + 4 * dim),
-                    u32_at(body, at + 4 * dim + 4),
+                    u32_at(body, at + 2 * dim + 4),
+                    u32_at(body, at + 2 * dim + 8),
                 )
             }));
             block = u32_at(body, 0);
@@ -1925,6 +1950,14 @@ fn rq_tid_ids(
 /// `rc` the f64 oracle derives from the stored vector and the
 /// list's centroid. Cosine indexes encode the unit vector `x
 /// / |x|`.
+/// `vectors` as a directory stores them.
+fn as_stored(vectors: &[Vec<f32>]) -> Vec<Vec<f32>> {
+    vectors
+        .iter()
+        .map(|x| crate::engine::pages::Packed::of(x).vector())
+        .collect()
+}
+
 fn rq_assert_pages_hold_reference_codes(
     index: &str,
     table: &str,

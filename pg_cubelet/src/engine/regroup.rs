@@ -37,9 +37,10 @@ use pgrx::prelude::*;
 use super::{
     buffer::{self, Image, Index, PageBuf},
     build,
+    chain::Walker,
     groups::{self, clusters, default_groups},
     metapage::{self, INVALID_BLOCK},
-    pages,
+    pages::{self, Packed},
     scan::cached_directory,
     split::{edit_meta, edit_meta_result, set_running},
 };
@@ -87,25 +88,29 @@ pub(super) fn regroup(index: Index) -> Option<u32> {
         fields.reserve_chain_ids(n_groups + 1)
     });
     let dim = meta.dim as usize;
+    // Their bytes, not made anew (`pages::Packed`).
+    let mut entries = Vec::with_capacity(n_lists);
+    Walker::new(index)
+        .dir_pages(&meta, |_, _, page| {
+            entries.extend(
+                (0..page.n_entries).map(|i| page.entry(i).to_vec()),
+            );
+        })
+        .unwrap_or_else(|misread| misread.raise(index, &meta));
     let center_entries: Vec<Vec<u8>> = centers
         .iter()
         .zip(&members)
         .zip(first..)
         .map(|((center, lists), id)| {
-            let entries = lists.iter().map(|&list| {
-                pages::dir_entry(
-                    directory.centroid(list),
-                    directory.list_head(list),
-                    directory.chain_id(list),
-                )
-            });
+            let entries =
+                lists.iter().map(|&list| entries[list].clone());
             let head = write_chain(index, dim, id, entries);
             #[cfg(feature = "pg_test")]
             test_after_group();
             // No lock is held through a cost delay.
             crate::pg::vacuum_delay();
 
-            pages::dir_entry(center, head, id)
+            pages::dir_entry(&Packed::of(center), head, id)
         })
         .collect();
     let centers_chain = first + n_groups;

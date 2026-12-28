@@ -57,7 +57,7 @@ pub(crate) fn cached_directory(
 }
 
 /// How long a session waits for the one that reads a directory to
-/// share it, before it reads a copy of its own: past what 40 MB of
+/// share it, before it reads a copy of its own: past what 16 MB of
 /// page reads take from a slow disk, and an end where that session
 /// is stuck.
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -98,7 +98,7 @@ impl Wait {
 
 /// The directory another session shares ([`shared`]), or else read
 /// from its page chains, to be shared if it is large: at 10,000 lists
-/// of 768 dimensions that is 40 MB of locked page reads. One session
+/// of 768 dimensions that is 16 MB of locked page reads. One session
 /// reads it and those that want it meanwhile wait, or a split would
 /// have each of them take the memory at once. They wait for
 /// [`PATIENCE`] and in no lock's queue

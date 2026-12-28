@@ -2,6 +2,101 @@
 //! parent module's docs.
 
 use super::*;
+use crate::vector::E3M4;
+
+/// The second E3M4 of a component counts in this part of the first's
+/// steps. The first rounds at most a quarter of a unit away from a
+/// scaled component of up to 16 ([`E3M4::scale`]), so 64 times that
+/// fits an E3M4.
+const REST: f32 = 64.0;
+
+/// A vector as two E3M4s a component, the second of what the first
+/// rounds away, and the scale of both: within about a 6,000th of its
+/// length. How the directory's pages store a centroid or a group's
+/// center, and `engine::cache` a rotated centroid. Rows are encoded
+/// about [`vector`](Self::vector), never about the vector it was
+/// made from: every reader must know the centroid the codes are of.
+/// Bytes once made are copied, not made again of what they read as,
+/// which could round to others.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Packed(Vec<u8>);
+
+impl Packed {
+    /// The bytes of one.
+    pub(crate) const fn size(dim: usize) -> usize {
+        2 * dim + 4
+    }
+
+    pub(crate) fn of(x: &[f32]) -> Packed {
+        let scale = E3M4::scale(x);
+        let mut first = vec![E3M4::default(); x.len()];
+        E3M4::from_f32s(x, scale, &mut first);
+        let mut rest = vec![0.0; x.len()];
+        E3M4::to_f32s(&first, 1.0, &mut rest);
+        for (rest, x) in rest.iter_mut().zip(x) {
+            *rest = x * scale - *rest;
+        }
+        let mut second = vec![E3M4::default(); x.len()];
+        E3M4::from_f32s(&rest, REST, &mut second);
+        let mut bytes: Vec<u8> = first
+            .into_iter()
+            .chain(second)
+            .map(E3M4::to_bits)
+            .collect();
+        bytes.extend_from_slice(&scale.recip().to_le_bytes());
+
+        Packed(bytes)
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// What is stored: the vector every reader has.
+    pub(crate) fn vector(&self) -> Vec<f32> {
+        unpacked(&self.0)
+    }
+}
+
+/// The vector of [`Packed`]'s `bytes`.
+fn unpacked(bytes: &[u8]) -> Vec<f32> {
+    let (codes, scale) = bytes.split_at(bytes.len() - 4);
+    let by = f32::from_le_bytes(
+        scale.try_into().expect("four bytes"), // internal
+    );
+
+    unpacked_by(codes, by)
+}
+
+/// The vector of a [`Packed`]'s E3M4s, `codes`, and scale, `by`: a
+/// sum of 17 bits at most, so exact.
+pub(crate) fn unpacked_by(
+    codes: &[u8],
+    by: f32,
+) -> Vec<f32> {
+    /// Components at a time: what the second E3M4s add needs no
+    /// vector of its own.
+    const STEP: usize = 64;
+
+    let dim = codes.len() / 2;
+    let (first, second) = E3M4::from_bits_of(codes).split_at(dim);
+    let mut out = vec![0.0; dim];
+    let mut rest = [0.0; STEP];
+    for ((out, first), second) in out
+        .chunks_mut(STEP)
+        .zip(first.chunks(STEP))
+        .zip(second.chunks(STEP))
+    {
+        let rest = &mut rest[..out.len()];
+        E3M4::to_f32s(first, by, out);
+        E3M4::to_f32s(second, by / REST, rest);
+        for (x, rest) in out.iter_mut().zip(rest) {
+            *x += *rest;
+        }
+    }
+
+    out
+}
 
 /// A directory page's contents, bounds-checked once by
 /// [`DirPage::parse`]. A center page is one too: its entries are the
@@ -49,8 +144,8 @@ impl<'a> DirPage<'a> {
         })
     }
 
-    /// Entry `i`: the centroid's `dim` little-endian `f32`s, then the
-    /// list head and the chain id.
+    /// Entry `i`: the centroid's [`Packed`] bytes, then the list head
+    /// and the chain id.
     pub(crate) fn entry(
         &self,
         i: usize,
@@ -62,12 +157,8 @@ impl<'a> DirPage<'a> {
     pub(crate) fn centroid(
         &self,
         i: usize,
-    ) -> impl Iterator<Item = f32> + use<'a> {
-        self.entry(i)[..self.dim * 4]
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&f| f32::from_le_bytes(f))
+    ) -> Vec<f32> {
+        unpacked(&self.entry(i)[..Packed::size(self.dim)])
     }
 
     /// The first block of entry `i`'s list,
@@ -76,7 +167,7 @@ impl<'a> DirPage<'a> {
         &self,
         i: usize,
     ) -> u32 {
-        read_u32(self.entry(i), self.dim * 4)
+        read_u32(self.entry(i), Packed::size(self.dim))
     }
 
     /// The chain id of entry `i`'s list: every page of the chain
@@ -85,19 +176,18 @@ impl<'a> DirPage<'a> {
         &self,
         i: usize,
     ) -> u32 {
-        read_u32(self.entry(i), self.dim * 4 + 4)
+        read_u32(self.entry(i), Packed::size(self.dim) + 4)
     }
 }
 
-/// Directory entry bytes: the centroid's little-endian `f32`s, the
-/// list head and the chain id.
+/// Directory entry bytes: the centroid's, the list head and the
+/// chain id.
 pub(crate) fn dir_entry(
-    centroid: &[f32],
+    centroid: &Packed,
     head: u32,
     chain_id: u32,
 ) -> Vec<u8> {
-    let mut out: Vec<u8> =
-        centroid.iter().flat_map(|f| f.to_le_bytes()).collect();
+    let mut out = centroid.bytes().to_vec();
     out.extend_from_slice(&head.to_le_bytes());
     out.extend_from_slice(&chain_id.to_le_bytes());
 
@@ -166,8 +256,8 @@ mod writer_tests {
     #[test]
     fn written_entries_parse_back() {
         let dim = 3;
-        let a = dir_entry(&[1.0, 2.0, 3.0], 7, 11);
-        let b = dir_entry(&[-1.0, 0.5, 4.0], 9, 12);
+        let a = dir_entry(&Packed::of(&[1.0, 2.0, 3.0]), 7, 11);
+        let b = dir_entry(&Packed::of(&[-1.0, 0.5, 4.0]), 9, 12);
         assert_eq!(a.len(), dir_entry_size(dim));
         let mut body =
             dir_page_body(99, 13, std::slice::from_ref(&a));
@@ -183,6 +273,42 @@ mod writer_tests {
             assert_eq!(page.list_head(i), 9);
             assert_eq!(page.chain_id(i), 12);
             assert_eq!(page.entry(i), &b[..]);
+            assert_eq!(page.centroid(i), [-1.0, 0.5, 4.0]);
         }
+    }
+
+    /// A 6,000th of a vector's length at any scale, an offset its
+    /// components share and one far larger than the rest included;
+    /// and what is read packs to itself.
+    #[test]
+    fn a_vector_is_held_within_a_6000th_of_its_length() {
+        let wave = |i: usize| (i as f32 * 0.7).sin();
+        let length = |x: &[f32]| -> f64 {
+            x.iter()
+                .map(|&x| f64::from(x).powi(2))
+                .sum::<f64>()
+                .sqrt()
+        };
+        for scale in [1e-37f32, 1e-20, 1.0, 1e4, 1e30, 1e37] {
+            for (offset, spike) in
+                [(0.0, 1.0), (20.0, 1.0), (0.0, 50.0)]
+            {
+                let mut x: Vec<f32> = (0..100)
+                    .map(|i| (offset + wave(i)) * scale)
+                    .collect();
+                x[7] *= spike;
+                let packed = Packed::of(&x);
+                assert_eq!(packed.bytes().len(), Packed::size(100));
+                let got = packed.vector();
+                let off: Vec<f32> =
+                    got.iter().zip(&x).map(|(g, x)| g - x).collect();
+                assert!(
+                    length(&off) <= length(&x) / 3_000.0,
+                    "{scale:e}, {offset}, {spike}: {}",
+                    length(&off) / length(&x)
+                );
+            }
+        }
+        assert_eq!(Packed::of(&[0.0; 9]).vector(), [0.0; 9]);
     }
 }

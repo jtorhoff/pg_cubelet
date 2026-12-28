@@ -67,7 +67,7 @@ fn an_opclass_outside_the_table_is_refused() {
 #[pg_test]
 fn native_index_errors_carry_sqlstate_and_hint() {
     install_am_opclasses();
-    let dim = crate::engine::pages::max_centroid_dimension() + 1;
+    let dim = crate::engine::pages::max_dimension() + 1;
     run_fmt(
         r#"
             CREATE TABLE err_native_wide (

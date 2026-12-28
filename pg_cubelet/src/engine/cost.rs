@@ -1075,20 +1075,20 @@ mod tests {
 
                 // The directory and probed pages the estimate
                 // reports are the layout's, too: a 12-byte page
-                // header, then entries of `dim` f32s, a list head
-                // and a chain id, two a page at 768 dimensions
-                // and one at 1024.
+                // header, then entries of two bytes a dimension, a
+                // scale, a list head and a chain id, five a page
+                // at 768 dimensions and three at 1024.
                 let (_, _, pages) =
                     estimate(&inputs, &default_costs());
                 let probed = inputs.rows * f64::from(inputs.nprobe)
                     / f64::from(inputs.n_lists);
-                let per_dir_page = (8168 - 12) / (dim * 4 + 8);
+                let per_dir_page = (8168 - 12) / (dim * 2 + 12);
                 assert_eq!(
                     per_dir_page,
                     if dim == 768 {
-                        2
+                        5
                     } else {
-                        1
+                        3
                     }
                 );
                 let dir =
@@ -1172,8 +1172,8 @@ mod tests {
         assert_eq!(ranked(true, planned(ScanMode::L, 0.001)), 200);
     }
 
-    /// Two 768-d entries a page: 100 pages of centers and 64 of 200
-    /// groups' share of 5,000, or all of those.
+    /// Five 768-d entries a page: 40 pages of centers and 64 of 200
+    /// groups' share of 2,000, or all of those.
     #[test]
     fn a_scan_by_groups_is_charged_the_pages_it_compares() {
         let pages = |ranked_groups| {
@@ -1184,14 +1184,14 @@ mod tests {
                 ..million_by_768(26, 300)
             })
         };
-        assert_eq!(pages(64), 100.0 + 64.0 * 25.0);
-        assert_eq!(pages(200), 5_000.0);
+        assert_eq!(pages(64), 40.0 + 64.0 * 10.0);
+        assert_eq!(pages(200), 2_000.0);
         // One group: its last page alone is partly filled.
         let one = CostInputs {
             n_lists: 1_001,
             ..million_by_768(26, 300)
         };
-        assert_eq!(ranked_dir_pages(&one), 501.0);
+        assert_eq!(ranked_dir_pages(&one), 201.0);
 
         // The estimate charges them, from the plan's groups.
         let mut meta = crate::engine::metapage::sample(768);
@@ -1212,6 +1212,6 @@ mod tests {
             estimate(&every, &default_costs()).2
                 - estimate(&by_groups, &default_costs()).2
         };
-        assert_eq!(priced(plan(&meta, 1e6, false, None)), 3_300.0);
+        assert_eq!(priced(plan(&meta, 1e6, false, None)), 1_320.0);
     }
 }

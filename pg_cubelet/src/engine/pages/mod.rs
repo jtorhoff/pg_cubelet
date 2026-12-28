@@ -6,7 +6,8 @@
 //!
 //! **Centroid directory page**: a header (`next_block: u32`,
 //! `n_entries: u32`, `chain_id: u32`), then `n_entries` entries of
-//! `[f32; dim]` (the centroid) + `list_head: u32` (the list's first
+//! `[E3M4; 2 * dim]` + `scale: f32` (the centroid, [`Packed`]) +
+//! `list_head: u32` (the list's first
 //! page, or [`crate::engine::metapage::INVALID_BLOCK`] when empty) +
 //! `chain_id: u32` (the id every page of that chain carries).
 //!
@@ -72,8 +73,8 @@ mod dir;
 mod list;
 
 pub(crate) use dir::{
-    DirPage, dir_entry, dir_page_body, dir_used_bytes, put_dir_entry,
-    set_dir_count, set_dir_next,
+    DirPage, Packed, dir_entry, dir_page_body, dir_used_bytes,
+    put_dir_entry, set_dir_count, set_dir_next, unpacked_by,
 };
 pub(crate) use list::{
     BlockScalars, ListBody, ListPage, ListRecord, append_in_place,
@@ -142,7 +143,7 @@ pub(crate) fn code_bytes(dim: usize) -> usize {
 }
 
 pub(crate) fn dir_entry_size(dim: usize) -> usize {
-    dim * 4 + 4 + 4 // centroid f32s + list_head + chain_id
+    Packed::size(dim) + 4 + 4 // centroid + list_head + chain_id
 }
 
 pub(crate) fn dir_entries_per_page(dim: usize) -> usize {
@@ -150,10 +151,17 @@ pub(crate) fn dir_entries_per_page(dim: usize) -> usize {
         / dir_entry_size(dim)
 }
 
-/// The largest dimension whose directory entry fits on a page:
-/// solved from [`dir_entry_size`] so it tracks `BLCKSZ`.
-pub(crate) fn max_centroid_dimension() -> usize {
-    (metapage::usable_page_bytes() - DIR_HEADER_SIZE - 8) / 4
+/// The largest dimension an index takes: a list page must hold a
+/// block of the fewest lanes with a filter column. A directory entry
+/// is smaller. Tracks `BLCKSZ`.
+pub(crate) fn max_dimension() -> usize {
+    let lanes = BLOCK_LANES[BLOCK_LANES.len() - 1];
+    let room = metapage::usable_page_bytes()
+        - CODES_OFFSET
+        - lanes * record_overhead(true);
+
+    // A code is of whole words.
+    room / lanes / 8 * 64
 }
 
 /// The pages of a chain of `n_entries` directory entries,

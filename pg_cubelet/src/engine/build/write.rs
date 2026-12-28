@@ -11,7 +11,7 @@ use crate::engine::{
         self, Fallback, Format, INVALID_BLOCK, MetaPage,
         QueriesSource,
     },
-    pages::{self, ListBody},
+    pages::{self, ListBody, Packed},
     sorter::Records,
     stats::FilterStats,
 };
@@ -152,8 +152,8 @@ pub(super) fn write_index(
         write_page(idx, &stats.page_body());
     }
     directory.write(
-        &trained.grouping.centers,
-        &km.centroids,
+        &trained.centers,
+        &trained.centroids,
         &heads,
         |body| write_page(idx, body),
     );
@@ -220,7 +220,7 @@ pub(crate) fn empty_index(built: &MetaPage) -> Vec<Vec<u8>> {
         let none = FilterStats::from_sorted(std::iter::empty(), 0);
         out.push(none.page_body());
     }
-    let zero = [vec![0.0; dim]];
+    let zero = [Packed::of(&vec![0.0; dim])];
     directory
         .write(&zero, &zero, &heads, |body| out.push(body.to_vec()));
     out.push(
@@ -358,8 +358,8 @@ impl DirLayout {
     /// Hands each page's body to `write`, in block order.
     fn write(
         &self,
-        centers: &[Vec<f32>],
-        centroids: &[Vec<f32>],
+        centers: &[Packed],
+        centroids: &[Packed],
         list_heads: &[u32],
         mut write: impl FnMut(&[u8]),
     ) {
@@ -463,16 +463,12 @@ pub(crate) fn test_overwrite_directory_entry(
     let (dir, slot) = place_of(&blocks, entry_idx).expect("an entry");
     let offset =
         pages::DIR_HEADER_SIZE + slot * pages::dir_entry_size(dim);
+    let mut entry = Packed::of(centroid).bytes().to_vec();
+    entry.extend_from_slice(&list_head.to_le_bytes());
     let mut page = index.read(dir.block, buffer::Lock::Exclusive);
     buffer::write(index, [(&mut page, Image::Delta)], |[image]| {
-        let contents = image.contents_mut();
-        for (i, &f) in centroid.iter().enumerate() {
-            let at = offset + i * 4;
-            contents[at..at + 4].copy_from_slice(&f.to_le_bytes());
-        }
-        let at = offset + dim * 4;
-        contents[at..at + 4]
-            .copy_from_slice(&list_head.to_le_bytes());
+        image.contents_mut()[offset..offset + entry.len()]
+            .copy_from_slice(&entry);
     });
     drop(page);
     index.invalidate_relcache();

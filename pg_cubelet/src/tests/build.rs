@@ -1536,7 +1536,7 @@ fn a_build_in_batches_trains_as_its_batches_do() {
                 );
             }
             assert!(
-                built.centroids == want,
+                built.centroids == as_stored(&want),
                 "{column} {ops}, {grouped_from}, {parallelism}"
             );
             Spi::run(&format_sql(
@@ -1779,7 +1779,7 @@ fn an_e3m4_build_trains_as_its_rounded_sample_does() {
             TEST_NEVER_HOLD.set(false);
             assert_eq!(
                 rq_decode("e3m4_oracle_idx", false).centroids,
-                want.centroids,
+                as_stored(&want.centroids),
                 "{column} {ops}, streamed {never_hold}"
             );
             Spi::run("DROP INDEX e3m4_oracle_idx").expect("drop");

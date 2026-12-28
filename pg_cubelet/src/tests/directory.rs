@@ -132,7 +132,8 @@ fn the_center_pages_hold_each_groups_center() {
             }
             for (&got, want) in center.iter().zip(want) {
                 assert!(
-                    (f64::from(got) - want).abs() < 1e-5,
+                    // Both rounded: components to 1, or to 10.
+                    (f64::from(got) - want).abs() < 0.01,
                     "{opclass}: {center:?}, {want}"
                 );
             }
@@ -215,7 +216,7 @@ fn a_next_chain_id_of_the_directorys_is_refused() {
 #[pg_test]
 fn a_split_stays_in_its_lists_group() {
     install_am_opclasses();
-    let vectors = deterministic_clustered_vectors(313, 600, 960, 6);
+    let vectors = deterministic_clustered_vectors(313, 600, 1_408, 6);
     let case = SplitCase {
         built: 600,
         options: "n_lists = 6, small_n_threshold = 100, seed = 7",
@@ -236,7 +237,7 @@ fn a_split_stays_in_its_lists_group() {
         let center = split_centroid(oid, entry);
         let grown = 400 << (round / 3);
         for (row, noise) in
-            uniform_random_vectors(400 + round as u64, grown, 960)
+            uniform_random_vectors(400 + round as u64, grown, 1_408)
                 .into_iter()
                 .enumerate()
         {
@@ -703,8 +704,9 @@ fn a_group_without_a_page_is_refused() {
         };
         let mut page =
             index.read(meta.centers_start, Lock::Exclusive);
-        // The first center's list head, past its 8 components.
-        let at = DIR_HEADER_SIZE + 8 * 4;
+        // The first center's list head, past its 8 components and
+        // their scale.
+        let at = DIR_HEADER_SIZE + 2 * 8 + 4;
         buffer::write(
             index,
             [(&mut page, Image::Delta)],
@@ -749,9 +751,10 @@ fn a_group_named_twice_is_refused() {
         split_with(oid, |index, meta| {
             let mut page =
                 index.read(meta.centers_start, Lock::Exclusive);
-            // A center's 8 components, first block and chain id.
-            let entry = 10 * 4;
-            let first = DIR_HEADER_SIZE + 8 * 4;
+            // A center's 8 components and scale, first block and
+            // chain id.
+            let entry = 2 * 8 + 3 * 4;
+            let first = DIR_HEADER_SIZE + 2 * 8 + 4;
             buffer::write(
                 index,
                 [(&mut page, Image::Delta)],

@@ -841,10 +841,10 @@ fn stats_place_problem(meta: &MetaPage) -> Option<String> {
 
 /// What is wrong with `meta`'s bounded fields, if anything.
 fn untrusted_field_problem(meta: &MetaPage) -> Option<String> {
-    let max_dim = super::pages::max_centroid_dimension() as u32;
+    let max_dim = super::pages::max_dimension() as u32;
     if meta.dim > max_dim {
         return Some(format!(
-            "dim {} exceeds the maximum centroid dimension {max_dim}",
+            "dim {} exceeds the maximum dimension {max_dim}",
             meta.dim
         ));
     }

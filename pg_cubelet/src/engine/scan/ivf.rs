@@ -228,7 +228,7 @@ pub(crate) fn nearest(
         scorer.prepare(
             entry as u32,
             directory.centroid(entry),
-            directory.rotated(entry),
+            &directory.rotated(entry),
         );
         let mut buf = CandBuf::best_below(pool, below);
         scan_list(
@@ -384,7 +384,7 @@ impl IvfCont {
             self.scorer.prepare(
                 list,
                 directory.centroid(entry),
-                directory.rotated(entry),
+                &directory.rotated(entry),
             );
             let scoring = self.scorer.scoring(self.order.prunes());
             scan_list(

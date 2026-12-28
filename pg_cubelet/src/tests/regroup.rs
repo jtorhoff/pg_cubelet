@@ -74,7 +74,11 @@ fn assert_lists_are_with_their_centers(index: &str) -> Vec<usize> {
                 .map(|(center, _)| distance(center, centroid))
                 .fold(f64::INFINITY, f64::min);
             let own = distance(own, centroid);
-            assert!(own <= least + 1e-5, "group {g}: {own}, {least}");
+            // The nearest before both were rounded.
+            assert!(
+                own <= least * 1.001 + 1e-5,
+                "group {g}: {own}, {least}"
+            );
         }
     }
     assert_eq!(lists.len(), 0);
@@ -92,7 +96,7 @@ fn vacuum_groups_the_lists_of_an_outgrown_index() {
     for (table, opclass, op, dim) in [
         ("regroup_l2", "vector_l2_ops", "<->", 8),
         ("regroup_cos", "vector_cosine_ops", "<=>", 8),
-        ("regroup_wide", "vector_l2_ops", "<->", 960),
+        ("regroup_wide", "vector_l2_ops", "<->", 1_408),
     ] {
         let vectors = gaussian_mixture(401, 1_200, dim, 30, 2.0);
         let case = SplitCase {
@@ -181,7 +185,7 @@ fn vacuum_groups_the_lists_of_an_outgrown_index() {
 #[pg_test]
 fn vacuum_groups_an_index_again_as_splits_crowd_it() {
     // Eight entries a page: several pages a crowded group.
-    const DIM: usize = 250;
+    const DIM: usize = 500;
 
     install_am_opclasses();
     let mut vectors = gaussian_mixture(439, 1_200, DIM, 30, 2.0);
