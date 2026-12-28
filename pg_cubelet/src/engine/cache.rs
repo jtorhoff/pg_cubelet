@@ -156,7 +156,7 @@ impl Shape {
 /// centers, their norms, the centroids, their norms and the rotated
 /// centroids; among the `u32`s each group's first entry, then each
 /// list's first block and chain id. Not to change without the name of
-/// `engine::shared`'s table.
+/// `engine::shared`'s table (`a_segments_layout_is_its_tables`).
 struct Places {
     center_norms: usize,
     centroids: usize,
@@ -539,6 +539,18 @@ impl Directory {
         self.tails[i].set(block);
     }
 
+    /// The entry whose list's chain has id `id`.
+    pub(crate) fn entry_of(
+        &self,
+        id: u32,
+    ) -> Option<usize> {
+        let from = self.shape.places().chains;
+
+        self.words.read().1[from..from + self.entries]
+            .iter()
+            .position(|&chain| chain == id)
+    }
+
     /// Entry `i`'s chain.
     pub(crate) fn chain(
         &self,
@@ -669,6 +681,7 @@ impl Directory {
             .map(|(mut near, _)| {
                 // A tie goes to the lower list, as a build's.
                 near.sort_unstable();
+
                 self.live_in(&near)
             })
             .filter(|lists| !lists.is_empty())
@@ -940,7 +953,9 @@ unsafe extern "C-unwind" fn evict(
 
 #[cfg(test)]
 mod tests {
-    use super::{Directory, INVALID_BLOCK, Ranking, Shape, nan_last};
+    use super::{
+        Directory, INVALID_BLOCK, Places, Ranking, Shape, nan_last,
+    };
     use crate::engine::{
         groups::SEARCHED,
         metric::{Metric, exact_distance},
@@ -958,6 +973,38 @@ mod tests {
             lists,
             groups: 1,
         }
+    }
+
+    /// Sessions of two versions of the library can share a segment.
+    #[test]
+    fn a_segments_layout_is_its_tables() {
+        let shape = Shape {
+            dim: 3,
+            padded: 4,
+            lists: 5,
+            groups: 2,
+        };
+        let Places {
+            center_norms,
+            centroids,
+            norms,
+            rotated,
+            end,
+            heads,
+            chains,
+        } = shape.places();
+
+        assert_eq!(
+            [center_norms, centroids, norms, rotated, end],
+            [6, 8, 23, 28, 48],
+            "give engine::shared's TABLE_NAME a new version"
+        );
+        assert_eq!(
+            [heads, chains],
+            [2, 7],
+            "give engine::shared's TABLE_NAME a new version"
+        );
+        assert_eq!(shape.words(), Some((48, 12)), "to the last word");
     }
 
     #[test]

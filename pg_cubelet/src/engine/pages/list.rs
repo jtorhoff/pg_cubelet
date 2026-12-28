@@ -251,9 +251,10 @@ pub(crate) fn set_tried_in_place(
         .copy_from_slice(&rows.to_le_bytes());
 }
 
-/// The chain id in the header of the list page whose contents are
-/// `buf`, read before the page is parsed: a reader checks it first,
-/// so a reused page of another kind is not parsed as its list's.
+/// The chain id in the header of the list or directory page whose
+/// contents are `buf`, at one offset in both: a reader checks it
+/// before it parses the page, so a reused one is not taken for its
+/// chain's.
 pub(crate) fn chain_id_of(buf: &[u8]) -> Option<u32> {
     (buf.len() >= LIST_HEADER_SIZE)
         .then(|| read_u32(buf, CHAIN_ID_OFFSET))

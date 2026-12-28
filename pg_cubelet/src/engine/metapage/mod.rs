@@ -291,10 +291,11 @@ pub(crate) struct MetaPage {
     pub(crate) built_lists: u32,
 }
 
-/// What a split (`engine::split`) keeps in the metapage beside the
-/// directory, read fresh from block 0 ([`read_split_state`]): most
-/// changes to these do not move the generation, so the cached
-/// [`MetaPage`] does not follow them.
+/// What VACUUM's splits (`engine::split`) and new groups
+/// (`engine::regroup`) keep in the metapage beside the directory,
+/// read fresh from block 0 ([`read_split_state`]): most changes to
+/// these do not move the generation, so the cached [`MetaPage`] does
+/// not follow them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SplitState {
     pub(crate) n_lists: u32,

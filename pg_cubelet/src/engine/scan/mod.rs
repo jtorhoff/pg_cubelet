@@ -65,8 +65,9 @@
 //! far. Each drained batch rescores the next pool-sized slice
 //! (deepen: a residual runs after the pool cut, so its rows can sit
 //! below it), and only when none are left probes the next `nprobe`
-//! lists (widen; lists are disjoint). The first batch is `off`'s over
-//! the same lists.
+//! lists (widen; lists are disjoint). The first batch is `off`'s
+//! where both probe the same lists: past 64 groups `off` ranks them
+//! by groups, these modes every one ([`plan::batch`]).
 //!
 //! Order holds per batch only (`relaxed_order`); `strict_order` drops
 //! rows closer than the last one returned (an exact version needs
@@ -122,7 +123,8 @@ pub(crate) use self::{
 };
 #[cfg(feature = "pg_test")]
 pub(crate) use self::directory::{
-    TEST_DIRECTORY_READ, test_corrupt_directory_n_entries,
+    TEST_DIRECTORY_READ, TEST_PATIENCE,
+    test_corrupt_directory_n_entries,
 };
 
 use pgrx::prelude::*;

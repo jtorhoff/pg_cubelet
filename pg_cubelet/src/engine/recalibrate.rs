@@ -237,7 +237,7 @@ pub(crate) fn measure(
     target: f64,
     external: Option<Vec<Vec<f32>>>,
 ) -> Result<Measured, Unmeasurable> {
-    // Of `meta`'s generation or a later one, with more lists.
+    // Of `meta`'s generation or a later one.
     let directory = cached_directory(index, meta);
     let mut rng =
         SplitMix64::for_domain(meta.seed, domain::CALIBRATION);

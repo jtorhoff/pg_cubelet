@@ -30,7 +30,7 @@ fn directory_groups(
             crate::engine::chain::Walker::new(index).dir_blocks(meta);
         let mut entries = 0..directory.n_entries();
         let (mut lists, mut pages) = (Vec::new(), Vec::new());
-        for group in blocks.chunk_by(|a, b| a.group == b.group) {
+        for group in blocks.chunk_by(|a, b| a.chain == b.chain) {
             let sizes: Vec<usize> =
                 group.iter().map(|page| page.n_entries).collect();
             lists.push(
@@ -601,7 +601,10 @@ fn calibrations_count_what_the_groups_miss() {
     let before = probes(&every);
     assert!(probes(&by_groups) > before, "{before}");
     Spi::run_with_args(
-        "SELECT * FROM cubelet.recalibrate($1::REGCLASS)",
+        r#"
+            SELECT *
+            FROM cubelet.recalibrate($1::REGCLASS)
+        "#,
         &[every.index().into()],
     )
     .expect("recalibrate");
@@ -721,4 +724,54 @@ fn a_group_without_a_page_is_refused() {
     });
 
     assert_sql_error(&error, "XX002", &["has no page"]);
+}
+
+/// A center page that names one group twice is a corrupt index, not
+/// one group less or a group's lists twice, though the lists add up.
+#[pg_test]
+fn a_group_named_twice_is_refused() {
+    use crate::engine::{
+        buffer::{self, Image, Lock},
+        pages::DIR_HEADER_SIZE,
+    };
+
+    install_am_opclasses();
+    let vectors = deterministic_clustered_vectors(389, 1_000, 8, 8);
+    for (table, group) in [("dir_twice", 1), ("dir_twice_apart", 2)] {
+        let case = SplitCase {
+            built: 1_000,
+            options: "n_lists = 8, seed = 7",
+            ..SplitCase::new(table)
+        };
+        let oid = build_in_groups(&case, &vectors, 4);
+        let (lists, _) = directory_groups(oid);
+        assert!(lists.iter().all(|l| l.len() == 2), "premise");
+        split_with(oid, |index, meta| {
+            let mut page =
+                index.read(meta.centers_start, Lock::Exclusive);
+            // A center's 8 components, first block and chain id.
+            let entry = 10 * 4;
+            let first = DIR_HEADER_SIZE + 8 * 4;
+            buffer::write(
+                index,
+                [(&mut page, Image::Delta)],
+                |[image]| {
+                    image.contents_mut().copy_within(
+                        first..first + 8,
+                        first + group * entry,
+                    )
+                },
+            );
+            drop(page);
+            index.invalidate_relcache();
+        });
+        // The caches drop the directory between commands.
+        Spi::run("SELECT 1").unwrap();
+
+        let error = error_of(|| {
+            split_rows(oid);
+        });
+
+        assert_sql_error(&error, "XX002", &["is named twice"]);
+    }
 }

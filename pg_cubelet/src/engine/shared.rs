@@ -45,7 +45,7 @@ use crate::guard::{Caught, caught};
 /// Ends in the version of [`Table`] and of a segment's contents:
 /// without the preload, sessions of two versions of this library can
 /// run at once.
-const TABLE_NAME: &CStr = c"pg_cubelet directories 1";
+const TABLE_NAME: &CStr = c"pg_cubelet directories 2";
 
 /// The most segments in use at a time, over all indexes: as many as
 /// Postgres has beside the five a connection
@@ -112,8 +112,73 @@ fn slot_of(
 /// Why a directory is not shared.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Refused {
+    /// The system has none left, or the directories their part.
     NoMemory,
     NoSlot,
+    /// The server has all the segments it can.
+    NoSegment,
+    /// Not even the [`Table`] is to be had.
+    NoTable,
+    /// The session that reads it takes too long.
+    Unread,
+}
+
+/// A directory that is not shared, to [`report`](Self::report).
+#[must_use = "nobody is told"]
+pub(crate) struct Refusal {
+    why: Refused,
+    problem: String,
+}
+
+impl Refusal {
+    /// The session that reads the directory for all does not get
+    /// done.
+    pub(crate) fn unread() -> Self {
+        Refusal {
+            why: Refused::Unread,
+            problem: "another session is still reading it".into(),
+        }
+    }
+
+    /// Says why a directory is not shared, and flags it for
+    /// `cubelet.doctor` where no memory, slot or segment is left: at
+    /// LOG the first time since the server's start, or the session's
+    /// for the other reasons, else at DEBUG1. Not under a lock others
+    /// wait for: it may go to the client, which may not read.
+    pub(crate) fn report(self) {
+        let Refusal { why, problem } = self;
+        let message = format!(
+            "pg_cubelet: the centroid directory of an index is not \
+             shared, so this session holds its own copy: {problem}"
+        );
+
+        if first_time(why) {
+            pgrx::log!("{message}");
+        } else {
+            pgrx::debug1!("{message}");
+        }
+    }
+}
+
+/// Sets `why`'s flag; whether it was not set.
+fn first_time(why: Refused) -> bool {
+    static NO_TABLE: AtomicBool = AtomicBool::new(false);
+    static UNREAD: AtomicBool = AtomicBool::new(false);
+
+    #[cfg(feature = "pg_test")]
+    if TEST_BYTES.get().is_some() || TEST_MOST.get().is_some() {
+        return !TEST_REFUSED.replace(true);
+    }
+    let table = table().ok();
+    let flag = match (why, table) {
+        (Refused::Unread, _) => &UNREAD,
+        (Refused::NoTable, _) | (_, None) => &NO_TABLE,
+        (Refused::NoMemory, Some(table)) => &table.no_memory,
+        (Refused::NoSlot, Some(table)) => &table.no_slot,
+        (Refused::NoSegment, Some(table)) => &table.no_segment,
+    };
+
+    !flag.swap(true, Ordering::Relaxed)
 }
 
 /// Takes a free slot for the calling session to fill, if the
@@ -167,9 +232,18 @@ fn most_bytes() -> u64 {
         return u64::MAX;
     }
 
+    part_of(filesystem_bytes(c"/dev/shm"), set_aside_mb)
+}
+
+/// The directories' part of a filesystem of `filesystem` bytes, if it
+/// has a limit, and `set_aside_mb` MB beside it.
+fn part_of(
+    filesystem: Option<u64>,
+    set_aside_mb: i32,
+) -> u64 {
     let set_aside = u64::from(set_aside_mb.unsigned_abs()) << 20;
 
-    filesystem_bytes(c"/dev/shm")
+    filesystem
         .map_or(u64::MAX, |all| all.saturating_add(set_aside) / 2)
 }
 
@@ -202,13 +276,26 @@ fn forget_file(
     }
 }
 
+/// How many directories the sessions of `database` share, and their
+/// bytes.
+fn used_by(
+    slots: &[Slot],
+    database: u32,
+) -> (usize, u64) {
+    slots
+        .iter()
+        .filter(|s| s.sessions > 0 && s.key.file[1] == database)
+        .fold((0, 0), |(n, bytes), s| (n + 1, bytes + s.bytes))
+}
+
 #[repr(C)]
 struct Table {
     lock: UnsafeCell<pg_sys::LWLock>,
-    /// Whether a directory found no shared memory since the server
-    /// started, and whether one found no slot.
+    /// Whether, since the server started, a directory found no shared
+    /// memory, no slot, or no segment.
     no_memory: AtomicBool,
     no_slot: AtomicBool,
+    no_segment: AtomicBool,
     /// Behind `lock`.
     slots: UnsafeCell<[Slot; SLOTS]>,
 }
@@ -232,28 +319,6 @@ impl Table {
 
             result
         }
-    }
-
-    /// Notes for `cubelet.doctor` that a directory is not shared.
-    fn refuse(
-        &self,
-        why: Refused,
-        problem: &str,
-    ) {
-        pgrx::debug1!(
-            "pg_cubelet: the centroid directory of an index is not \
-             shared: {why:?}, {problem}"
-        );
-        #[cfg(feature = "pg_test")]
-        if TEST_BYTES.get().is_some() || TEST_MOST.get().is_some() {
-            return TEST_REFUSED.set(true);
-        }
-
-        match why {
-            Refused::NoMemory => &self.no_memory,
-            Refused::NoSlot => &self.no_slot,
-        }
-        .store(true, Ordering::Relaxed);
     }
 }
 
@@ -281,7 +346,8 @@ unsafe extern "C-unwind" fn init_table(
 /// The table, which stays mapped for the session once found.
 static TABLE: AtomicPtr<Table> = AtomicPtr::new(std::ptr::null_mut());
 
-fn table() -> Option<&'static Table> {
+/// `Err` with Postgres's error, where it has no memory for it.
+fn table() -> Result<&'static Table, String> {
     if TABLE.load(Ordering::Relaxed).is_null() {
         let made = contained(|| {
             let mut found = false;
@@ -299,21 +365,22 @@ fn table() -> Option<&'static Table> {
         });
         match made {
             Ok(table) => TABLE.store(table.cast(), Ordering::Relaxed),
-            Err(caught) => {
-                pgrx::debug1!(
-                    "pg_cubelet: no shared memory for the table of \
-                     centroid directories: {}",
-                    caught.message
-                );
-
-                return None;
-            }
+            Err(caught) => return Err(caught.message),
         }
     }
 
     // SAFETY: a whole `Table` (`init_table`), mapped until the
     // session's exit.
     unsafe { TABLE.load(Ordering::Relaxed).as_ref() }
+        .ok_or_else(|| "no address".to_string())
+}
+
+/// [`table`], for a directory to share.
+fn table_to_share() -> Result<&'static Table, Refusal> {
+    table().map_err(|problem| Refusal {
+        why: Refused::NoTable,
+        problem,
+    })
 }
 
 /// Runs `make`, which only asks Postgres for shared memory, and hands
@@ -333,6 +400,11 @@ fn contained<T>(
     // SAFETY: backend globals, put back below on this thread, and a
     // resource owner that lives for this call.
     unsafe {
+        // Every lightweight and buffer lock holds interrupts off.
+        debug_assert!(
+            pg_sys::InterruptHoldoffCount == 0,
+            "a lock is held, which an error would let go of"
+        );
         let context = pg_sys::CurrentMemoryContext;
         let outer = pg_sys::CurrentResourceOwner;
         let owner = pg_sys::ResourceOwnerCreate(
@@ -406,7 +478,7 @@ unsafe extern "C-unwind" fn left(
     _segment: *mut pg_sys::dsm_segment,
     slot: pg_sys::Datum,
 ) {
-    if let Some(table) = table() {
+    if let Ok(table) = table() {
         table.with_slots(|slots| slots[slot.value()].sessions -= 1);
     }
 }
@@ -533,7 +605,7 @@ impl Words for Segment {
 
     fn share(&mut self) {
         self.filling = false;
-        if let Some(table) = table() {
+        if let Ok(table) = table() {
             table.with_slots(|slots| {
                 slots[self.mapping.slot].shared = true;
             });
@@ -555,10 +627,10 @@ pub(crate) fn find(
     index: Index,
     shape: &Shape,
     generation: u32,
-) -> Option<Segment> {
-    let table = table()?;
+) -> Result<Option<Segment>, Refusal> {
+    let table = table_to_share()?;
     let key = Key::of(index, shape, generation);
-    let (slot, segment, held) = table.with_slots(|slots| {
+    let found = table.with_slots(|slots| {
         let at = slot_of(slots, &key)?;
         let segment = slots[at].segment;
         // One mapping counts once.
@@ -568,50 +640,55 @@ pub(crate) fn find(
         }
 
         Some((at, segment, held))
-    })?;
+    });
+    let Some((slot, segment, held)) = found else {
+        return Ok(None);
+    };
     let mapping = match held {
         Some(mapping) => mapping,
-        // The last other session may have left since: then the
-        // segment is gone, and there is none to attach.
         // SAFETY: not attached yet, which Postgres would refuse.
-        None => map(table, slot, shape, || unsafe {
+        None => match map(table, slot, shape, || unsafe {
             pg_sys::dsm_attach(segment)
-        })
-        .map_err(|problem| {
-            if let Some(problem) = problem {
-                table.refuse(Refused::NoMemory, &problem);
+        }) {
+            Ok(mapping) => mapping,
+            // The last other session has left since, and the segment
+            // with it.
+            Err(None) => return Ok(None),
+            Err(Some(problem)) => {
+                return Err(Refusal {
+                    why: Refused::NoMemory,
+                    problem,
+                });
             }
-        })
-        .ok()?,
+        },
     };
 
-    Some(Segment {
+    Ok(Some(Segment {
         mapping,
         filling: false,
-    })
+    }))
 }
 
 /// Shared memory for the directory of `index` at `generation`, of
 /// any contents, which others find once it is [`Words::share`]d.
-/// `None` if there is none to be had.
 pub(crate) fn create(
     index: Index,
     shape: &Shape,
     generation: u32,
-) -> Option<Segment> {
-    let table = table()?;
-    let bytes = shape.bytes()?;
+) -> Result<Segment, Refusal> {
+    let table = table_to_share()?;
+    // Past any memory where it overflows.
+    let bytes = shape.bytes().unwrap_or(usize::MAX);
     let key = Key::of(index, shape, generation);
     let most = most_bytes();
     let slot = table
         .with_slots(|slots| claim(slots, key, bytes, most))
-        .map_err(|why| {
-            let problem = format!(
+        .map_err(|why| Refusal {
+            why,
+            problem: format!(
                 "{SLOTS} directories and {most} bytes are the most"
-            );
-            table.refuse(why, &problem);
-        })
-        .ok()?;
+            ),
+        })?;
     #[cfg(feature = "pg_test")]
     let bytes = TEST_BYTES.get().unwrap_or(bytes);
 
@@ -628,20 +705,21 @@ pub(crate) fn create(
                 slots[slot].segment = mapping.segment;
             });
 
-            Some(Segment {
+            Ok(Segment {
                 mapping,
                 filling: true,
             })
         }
-        Err(problem) => {
-            let problem = problem.as_deref();
-            table.refuse(
-                Refused::NoMemory,
-                problem.unwrap_or("too many segments"),
-            );
-
-            None
-        }
+        Err(Some(problem)) => Err(Refusal {
+            why: Refused::NoMemory,
+            problem,
+        }),
+        Err(None) => Err(Refusal {
+            why: Refused::NoSegment,
+            problem: "the server has all the shared memory segments \
+                      it can"
+                .into(),
+        }),
     }
 }
 
@@ -652,7 +730,7 @@ pub(crate) fn forget(index: Index) {
     if index.is_temporary() {
         return;
     }
-    if let Some(table) = table() {
+    if let Ok(table) = table() {
         table.with_slots(|slots| forget_file(slots, index.file()));
     }
 }
@@ -667,31 +745,27 @@ pub(crate) struct Usage {
     /// As in [`Table`], of any database.
     pub(crate) no_memory: bool,
     pub(crate) no_slot: bool,
+    pub(crate) no_segment: bool,
 }
 
-/// `None` if not even the table found shared memory.
-pub(crate) fn usage() -> Option<Usage> {
+/// `Err` with Postgres's error if not even the table found shared
+/// memory.
+pub(crate) fn usage() -> Result<Usage, String> {
     let table = table()?;
-    let mut usage = Usage {
-        no_memory: table.no_memory.load(Ordering::Relaxed),
-        no_slot: table.no_slot.load(Ordering::Relaxed),
-        ..Usage::default()
-    };
-    #[cfg(feature = "pg_test")]
-    {
-        usage.no_memory |= TEST_REFUSED.get();
-    }
     let database = crate::pg::current_database().to_u32();
-    table.with_slots(|slots| {
-        for slot in slots.iter().filter(|slot| {
-            slot.sessions > 0 && slot.key.file[1] == database
-        }) {
-            usage.directories += 1;
-            usage.bytes += slot.bytes;
-        }
-    });
+    let (directories, bytes) =
+        table.with_slots(|slots| used_by(slots, database));
+    let no_memory = table.no_memory.load(Ordering::Relaxed);
+    #[cfg(feature = "pg_test")]
+    let no_memory = no_memory || TEST_REFUSED.get();
 
-    Some(usage)
+    Ok(Usage {
+        directories,
+        bytes,
+        no_memory,
+        no_slot: table.no_slot.load(Ordering::Relaxed),
+        no_segment: table.no_segment.load(Ordering::Relaxed),
+    })
 }
 
 #[cfg(feature = "pg_test")]
@@ -821,6 +895,38 @@ mod tests {
 
         slots[0].sessions = 0;
         assert_eq!(claim(&mut slots, key(3, 1), 60, 100), Ok(0));
+    }
+
+    /// Of a database's directories, not the others': any role may
+    /// ask.
+    #[test]
+    fn a_database_uses_its_own_directories() {
+        let mut slots = [FREE; 4];
+        let other = Key {
+            file: [1, 9, 3],
+            ..key(3, 1)
+        };
+        for (key, bytes) in
+            [(key(1, 1), 10), (key(2, 1), 20), (other, 40)]
+        {
+            claim(&mut slots, key, bytes, 1_000).unwrap();
+        }
+
+        assert_eq!(used_by(&slots, 2), (2, 30));
+        assert_eq!(used_by(&slots, 9), (1, 40));
+        assert_eq!(used_by(&slots, 1), (0, 0), "no tablespace");
+        slots[0].sessions = 0;
+        assert_eq!(used_by(&slots, 2), (1, 20), "one left");
+    }
+
+    /// Half of the filesystem and what is set aside beside it.
+    #[test]
+    fn the_directories_part_is_half() {
+        let mb = 1 << 20;
+        assert_eq!(part_of(Some(64 * mb), 0), 32 * mb);
+        assert_eq!(part_of(Some(64 * mb), 100), 82 * mb);
+        assert_eq!(part_of(None, 100), u64::MAX, "no limit");
+        assert_eq!(part_of(Some(u64::MAX), 1), u64::MAX / 2);
     }
 
     #[test]

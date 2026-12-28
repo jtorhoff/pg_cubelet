@@ -1119,6 +1119,7 @@ fn an_error_in_one_split_leaves_the_others_to_split() {
     let case = SplitCase::new("split_one_fails");
     let oid = case.build(&vectors);
     let failing = split_largest(oid);
+    let chain = split_chain(oid, failing);
     crate::engine::split::TEST_FAIL_SPLIT
         .set(Some((failing, PgSqlErrorCode::ERRCODE_DATA_CORRUPTED)));
 
@@ -1127,7 +1128,7 @@ fn an_error_in_one_split_leaves_the_others_to_split() {
     crate::engine::split::TEST_FAIL_SPLIT.set(None);
     assert_eq!(done.failed.len(), 1, "{done:?}");
     let failed = &done.failed[0];
-    assert_eq!(failed.entry, failing);
+    assert_eq!(failed.chain, chain);
     assert_eq!(failed.step, crate::engine::split::Step::Split);
     assert!(failed.caught.message.contains("a test failed"));
     assert!(done.splits > 0, "the others split: {done:?}");
@@ -1194,6 +1195,7 @@ fn a_failed_repair_is_left_to_the_next_vacuum() {
     let case = SplitCase::new("split_unrepaired");
     let oid = case.build(&vectors);
     let failing = split_largest(oid);
+    let chain = split_chain(oid, failing);
     crate::engine::split::TEST_FAIL_SPLIT
         .set(Some((failing, PgSqlErrorCode::ERRCODE_DATA_CORRUPTED)));
     crate::engine::split::TEST_FAIL_REPAIR.set(true);
@@ -1204,7 +1206,9 @@ fn a_failed_repair_is_left_to_the_next_vacuum() {
 
     crate::engine::split::TEST_FAIL_SPLIT.set(None);
     // Not marked, so neither WARNING says it waits.
-    for part in ["the split of list", "cleaning up after list"] {
+    for part in
+        ["the split of the list", "cleaning up after the list"]
+    {
         let warned = split_said(&said, part);
         assert!(!warned.detail.contains("grown"), "{warned:?}");
     }
@@ -1212,8 +1216,8 @@ fn a_failed_repair_is_left_to_the_next_vacuum() {
     assert_eq!(
         split_steps(&done),
         [
-            (failing, crate::engine::split::Step::Split),
-            (failing, crate::engine::split::Step::Repair),
+            (chain, crate::engine::split::Step::Split),
+            (chain, crate::engine::split::Step::Repair),
         ]
     );
     assert!(done.splits > 0, "the others split: {done:?}");
@@ -1523,9 +1527,10 @@ fn an_error_marking_a_half_leaves_the_others_to_split() {
     crate::engine::split::TEST_FAIL_MARK.set(false);
     split_said(&said, "to wait stopped");
     let alike = split_largest(oid);
+    let chain = split_chain(oid, alike);
     assert_eq!(
         split_steps(&done),
-        [(alike, crate::engine::split::Step::Mark)]
+        [(chain, crate::engine::split::Step::Mark)]
     );
     assert_eq!(done.unsplit.not_shrunk, 1, "{done:?}");
     assert!(done.splits > 1, "the others split: {done:?}");
@@ -1539,11 +1544,22 @@ fn an_error_marking_a_half_leaves_the_others_to_split() {
     );
 }
 
-/// The steps that failed, and of which entries.
+/// The steps that failed, and of which chains' lists.
 fn split_steps(
     done: &crate::engine::split::Outcome
-) -> Vec<(usize, crate::engine::split::Step)> {
-    done.failed.iter().map(|f| (f.entry, f.step)).collect()
+) -> Vec<(u32, crate::engine::split::Step)> {
+    done.failed.iter().map(|f| (f.chain, f.step)).collect()
+}
+
+/// The chain id of entry `entry`'s list.
+fn split_chain(
+    oid: pg_sys::Oid,
+    entry: usize,
+) -> u32 {
+    split_with(oid, |index, meta| {
+        crate::engine::scan::cached_directory(index, meta)
+            .chain_id(entry)
+    })
 }
 
 /// An error cleaning up after a split that came to nothing: the
@@ -1560,6 +1576,7 @@ fn a_failed_repair_after_no_split_is_left_to_the_next_vacuum() {
     let case = SplitCase::new("split_nothing");
     let oid = case.build(&vectors);
     let alike = split_largest(oid);
+    let chain = split_chain(oid, alike);
     crate::engine::split::TEST_FAIL_REPAIR.set(true);
 
     let done = crate::am::test_vacuum_cleanup(oid, false);
@@ -1568,8 +1585,8 @@ fn a_failed_repair_after_no_split_is_left_to_the_next_vacuum() {
     assert_eq!(
         split_steps(&done),
         [
-            (alike, crate::engine::split::Step::Split),
-            (alike, crate::engine::split::Step::Repair),
+            (chain, crate::engine::split::Step::Split),
+            (chain, crate::engine::split::Step::Repair),
         ]
     );
     assert!(done.splits > 0, "the others split: {done:?}");
@@ -2156,7 +2173,7 @@ fn the_report_names_the_error_and_counts_the_work() {
     };
     done.unsplit.waiting = 2;
     done.failed.push(crate::engine::split::Failure {
-        entry: 7,
+        chain: 7,
         step: crate::engine::split::Step::Split,
         waits: true,
         caught,
@@ -2166,7 +2183,7 @@ fn the_report_names_the_error_and_counts_the_work() {
     })
     .expect_err("not an integer");
     done.failed.push(crate::engine::split::Failure {
-        entry: 7,
+        chain: 7,
         step: crate::engine::split::Step::Repair,
         waits: false,
         caught,
@@ -2176,7 +2193,7 @@ fn the_report_names_the_error_and_counts_the_work() {
     })
     .expect_err("out of range");
     done.failed.push(crate::engine::split::Failure {
-        entry: 9,
+        chain: 9,
         step: crate::engine::split::Step::Mark,
         waits: false,
         caught,
@@ -2198,16 +2215,17 @@ fn the_report_names_the_error_and_counts_the_work() {
 
     let said = format!("{said:?}");
     for part in [
-        "index public.split_report_idx: the split of list 7 stopped",
+        "index public.split_report_idx: the split of the list of \
+         chain 7 stopped",
         "SQLSTATE 22012",
         "cubelet.doctor()",
-        "cleaning up after list 7 stopped",
+        "cleaning up after the list of chain 7 stopped",
         "a later one frees the pages the split wrote",
         "SQLSTATE 22P02",
         "once it has grown a quarter",
         "index public.split_report_idx: 3 lists split",
         "2 not grown",
-        "marking list 9 to wait stopped",
+        "marking the list of chain 9 to wait stopped",
         "SQLSTATE 22003",
         "may try to split the list again",
         "1 by an error; the lists put in 41 new groups",
@@ -3095,6 +3113,7 @@ fn a_list_a_full_disk_stopped_is_split_by_the_next_vacuum() {
     };
     let oid = case.build(&vectors);
     let failing = split_largest(oid);
+    let chain = split_chain(oid, failing);
     let rows = split_longest(oid);
     crate::engine::split::TEST_FAIL_SPLIT
         .set(Some((failing, PgSqlErrorCode::ERRCODE_DISK_FULL)));
@@ -3106,7 +3125,7 @@ fn a_list_a_full_disk_stopped_is_split_by_the_next_vacuum() {
     crate::engine::split::TEST_FAIL_SPLIT.set(None);
     assert_eq!(
         split_steps(&done),
-        [(failing, crate::engine::split::Step::Split)]
+        [(chain, crate::engine::split::Step::Split)]
     );
     let warned = split_warning(&said);
     assert!(warned.detail.contains("the next VACUUM"), "{warned:?}");
@@ -3124,7 +3143,7 @@ fn a_list_a_full_disk_stopped_is_split_by_the_next_vacuum() {
 
 /// The WARNING of a split that stopped.
 fn split_warning(said: &[LogReport]) -> &LogReport {
-    split_said(said, "the split of list")
+    split_said(said, "the split of the list")
 }
 
 /// The report whose message holds `part`.

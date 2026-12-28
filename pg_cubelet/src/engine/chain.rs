@@ -12,7 +12,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::fmt;
+use std::{collections::HashSet, fmt};
 
 use pgrx::pg_sys;
 
@@ -158,23 +158,20 @@ impl<'rel> Walker<'rel> {
         meta: &MetaPage,
         hops: &mut Hops<'_>,
     ) -> Result<Vec<ChainRef>, Misread> {
-        let n_groups = meta.n_groups as usize;
-        let mut groups = Vec::with_capacity(n_groups);
-        self.dir_chain(centers(meta), meta, hops, |_, page| {
-            if groups.len() + page.n_entries > n_groups {
-                return Err(Misread::MoreGroups);
-            }
-            groups.extend((0..page.n_entries).map(|i| ChainRef {
+        let mut groups = Vec::with_capacity(meta.n_groups as usize);
+        self.center_entries(meta, hops, |page, i| {
+            groups.push(ChainRef {
                 head: page.list_head(i),
                 id: page.chain_id(i),
                 generation: meta.generation,
-            }));
-
-            Ok(())
+            });
         })?;
-
-        if groups.len() < n_groups {
-            return Err(Misread::FewerGroups);
+        // One named twice would stand in for another's lists.
+        let mut seen = HashSet::from([meta.centers_chain]);
+        if let Some(twice) =
+            groups.iter().find(|g| !seen.insert(g.id))
+        {
+            return Err(Misread::ChainTwice { chain: twice.id });
         }
 
         Ok(groups)
@@ -185,11 +182,27 @@ impl<'rel> Walker<'rel> {
     pub(crate) fn centers(
         &self,
         meta: &MetaPage,
+        visit: impl FnMut(&DirPage<'_>, usize),
+    ) -> Result<(), Misread> {
+        let mut hops = self.hops(Chain::Directory);
+
+        self.center_entries(meta, &mut hops, visit)
+    }
+
+    /// Visits each entry of the center pages, one a group.
+    fn center_entries(
+        &self,
+        meta: &MetaPage,
+        hops: &mut Hops<'_>,
         mut visit: impl FnMut(&DirPage<'_>, usize),
     ) -> Result<(), Misread> {
+        let centers = ChainRef {
+            head: meta.centers_start,
+            id: meta.centers_chain,
+            generation: meta.generation,
+        };
         let mut left = meta.n_groups as usize;
-        let mut hops = self.hops(Chain::Directory);
-        self.dir_chain(centers(meta), meta, &mut hops, |_, page| {
+        self.dir_chain(centers, meta, hops, |_, page| {
             left = left
                 .checked_sub(page.n_entries)
                 .ok_or(Misread::MoreGroups)?;
@@ -314,9 +327,9 @@ impl<'rel> Walker<'rel> {
         meta: &MetaPage,
     ) -> Vec<DirBlock> {
         let mut blocks = Vec::new();
-        self.dir_pages(meta, |group, block, page| {
+        self.dir_pages(meta, |chain, block, page| {
             blocks.push(DirBlock {
-                group,
+                chain,
                 block,
                 n_entries: page.n_entries,
             });
@@ -327,20 +340,11 @@ impl<'rel> Walker<'rel> {
     }
 }
 
-/// The chain of the center pages.
-fn centers(meta: &MetaPage) -> ChainRef {
-    ChainRef {
-        head: meta.centers_start,
-        id: meta.centers_chain,
-        generation: meta.generation,
-    }
-}
-
 /// A page of a group's directory chain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DirBlock {
-    /// The chain id of its group.
-    pub(crate) group: u32,
+    /// The chain's id, its group's own.
+    pub(crate) chain: u32,
     pub(crate) block: pg_sys::BlockNumber,
     pub(crate) n_entries: usize,
 }
@@ -412,6 +416,11 @@ pub(crate) enum Misread {
     EmptyGroup {
         chain: u32,
     },
+    /// Two groups, or one and the center pages, are of chain
+    /// `chain`.
+    ChainTwice {
+        chain: u32,
+    },
     /// Page `block` carries chain id `found`, not the one named.
     OtherChain {
         block: pg_sys::BlockNumber,
@@ -447,6 +456,9 @@ impl Misread {
             ),
             Misread::EmptyGroup { chain } => {
                 format!("the group of chain id {chain} has no page")
+            }
+            Misread::ChainTwice { chain } => {
+                format!("chain id {chain} is named twice")
             }
             Misread::OtherChain {
                 block,

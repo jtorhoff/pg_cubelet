@@ -92,7 +92,10 @@
 
 #![forbid(unsafe_code)]
 
-use std::{borrow::Cow, collections::HashSet};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+};
 
 // The test failure point's.
 #[cfg(feature = "pg_test")]
@@ -102,6 +105,7 @@ use pgrx::prelude::*;
 
 use super::{
     buffer::{self, Image, Index, Lock, PageBuf, PageImage, corrupt},
+    cache::Directory,
     chain::{Chain, ChainRef, DirBlock, Walker, place_of},
     heap::{Heap, SplitRead, tid_of},
     metapage::{self, INVALID_BLOCK, MetaPage, SplitFields},
@@ -157,8 +161,8 @@ pub(crate) struct Outcome {
 /// An error [`maintain`] went on after.
 #[derive(Debug)]
 pub(crate) struct Failure {
-    /// The list's directory entry.
-    pub(crate) entry: usize,
+    /// The list's chain id when it failed.
+    pub(crate) chain: u32,
     pub(crate) step: Step,
     /// Whether the list waits to grow before it is split again, not
     /// just for the next VACUUM.
@@ -172,16 +176,24 @@ impl Failure {
         &self,
         index: Index,
     ) {
-        let entry = self.entry;
+        let chain = self.chain;
         let what = match self.step {
             Step::Split => {
-                format!("the split of list {entry} stopped")
+                format!(
+                    "the split of the list of chain {chain} stopped"
+                )
             }
             Step::Mark => {
-                format!("marking list {entry} to wait stopped")
+                format!(
+                    "marking the list of chain {chain} to wait \
+                     stopped"
+                )
             }
             Step::Repair => {
-                format!("cleaning up after list {entry} stopped")
+                format!(
+                    "cleaning up after the list of chain {chain} \
+                     stopped"
+                )
             }
         };
         let next = match (self.waits, self.step) {
@@ -419,9 +431,10 @@ pub(crate) fn maintain_with(
 /// for a VACUUM to free.
 fn regroup_lists(index: Index) -> Option<u32> {
     let caught = match isolated(|| regroup(index)) {
-        Ok(None) => return None,
         Ok(regrouped) => {
-            set_running(index, false);
+            if regrouped.is_some() {
+                set_running(index, false);
+            }
 
             return regrouped;
         }
@@ -492,15 +505,20 @@ fn count_filter_values(
     let mut values = Values::new(memory, User::Vacuum);
     let mut batch = Vec::with_capacity(VALUES_BATCH);
     let mut nulls = 0;
-    for list in lists {
-        let chain = directory.chain(list.entry);
+    let rows: HashMap<u32, usize> =
+        lists.iter().map(|list| (list.chain, list.rows)).collect();
+    for entry in 0..directory.n_entries() {
+        let chain = directory.chain(entry);
+        let Some(&rows) = rows.get(&chain.id) else {
+            continue;
+        };
         let start = Cursor::start(chain);
         walk_records(
             index,
             chain,
             &geometry,
             start,
-            list.rows,
+            rows,
             |record| {
                 if record.fnull {
                     nulls += 1;
@@ -540,7 +558,7 @@ fn split_all(
     queue.sort_unstable();
     while let Some(list) = queue.pop() {
         check_for_interrupts();
-        let entry = list.entry;
+        let chain = list.chain;
         if metapage::read_split_state(index).n_lists >= MAX_N_LISTS {
             outcome.unsplit.full = queue.len() as u32 + 1;
             Notice::new(format!(
@@ -558,7 +576,7 @@ fn split_all(
         // Its own subtransaction: an error in one list (a heap row
         // it cannot read) leaves the others to split.
         let ended = isolated(|| {
-            let ended = split(index, heap, entry);
+            let ended = split(index, heap, chain);
             if let Ended::Nothing { list, wrote, .. } = &ended {
                 came_to_nothing(index, list, *wrote);
             }
@@ -572,7 +590,6 @@ fn split_all(
                     halves[0].rows + halves[1].rows + dead as usize;
                 outcome.splits += 1;
                 outcome.dead += dead;
-                make_room(&mut queue, halves[1].entry);
                 for half in halves {
                     if half.rows as f64 <= bound {
                         continue;
@@ -589,7 +606,7 @@ fn split_all(
                         });
                         if let Err(caught) = marked {
                             let failure = Failure {
-                                entry: half.entry,
+                                chain: half.chain,
                                 step: Step::Mark,
                                 waits: false,
                                 caught,
@@ -622,7 +639,7 @@ fn split_all(
                     }
                 });
                 let failure = Failure {
-                    entry,
+                    chain,
                     step: Step::Split,
                     waits: waits && repaired.is_ok(),
                     caught,
@@ -631,7 +648,7 @@ fn split_all(
                 if let Err(caught) = repaired {
                     stamped = false;
                     let failure = Failure {
-                        entry,
+                        chain,
                         step: Step::Repair,
                         waits: false,
                         caught,
@@ -679,19 +696,6 @@ fn due(
     due
 }
 
-/// Moves the numbers of `queue`'s lists for a new one, `entry`, at
-/// the end of its group: those of the groups after it go up.
-fn make_room(
-    queue: &mut [Pending],
-    entry: usize,
-) {
-    for list in queue {
-        if list.entry >= entry {
-            list.entry += 1;
-        }
-    }
-}
-
 /// After a split of `list` that came to nothing: its head keeps its
 /// rows, so it waits to grow, and pages it `wrote` are stamped, for a
 /// VACUUM to free.
@@ -716,9 +720,8 @@ fn came_to_nothing(
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Pending {
     rows: usize,
-    /// Its number now: a split of another list can move it
-    /// ([`make_room`]).
-    entry: usize,
+    /// Its chain's id: a split of another list can move its number.
+    chain: u32,
     /// Its rows when a split of it last came to nothing, 0 for none.
     tried: u32,
 }
@@ -799,7 +802,11 @@ fn survey(
                 crate::pg::vacuum_delay();
             }
 
-            Pending { rows, entry, tried }
+            Pending {
+                rows,
+                chain: chain.id,
+                tried,
+            }
         })
         .collect()
 }
@@ -827,16 +834,34 @@ enum Why {
     Busy,
 }
 
-/// Splits entry `entry`'s list (module docs), or leaves it whole.
+/// `directory`'s entry of the list of chain `chain`: only VACUUM
+/// takes one out of the directory.
+fn entry_of(
+    index: Index,
+    directory: &Directory,
+    chain: u32,
+) -> usize {
+    directory.entry_of(chain).unwrap_or_else(|| {
+        corrupt!(
+            index,
+            "pg_cubelet: corrupt centroid directory — no entry names \
+             chain {chain}"
+        )
+    })
+}
+
+/// Splits the list of chain `chain` (module docs), or leaves it
+/// whole.
 fn split(
     index: Index,
     heap: Heap,
-    entry: usize,
+    chain: u32,
 ) -> Ended {
     let meta = metapage::read(index);
     let directory = cached_directory(index, &meta);
     let walker = Walker::new(index);
     let geometry = walker.geometry(&meta);
+    let entry = entry_of(index, &directory, chain);
     let chain = directory.chain(entry);
 
     // 1.
@@ -844,7 +869,7 @@ fn split(
     walker.chain_pages(chain, &geometry, |_, page| rows += page.n);
     let list = Pending {
         rows,
-        entry,
+        chain: chain.id,
         tried: 0,
     };
     let nothing = |why, wrote| Ended::Nothing { list, why, wrote };
@@ -935,27 +960,24 @@ fn split(
 
         // 4.
         let whole = || end.tail_if_read(index, chain, &geometry);
-        let Some(new_entry) = publish(
+        let published = publish(
             index, &meta, &dir, entry, &centroids, &written, whole,
-        ) else {
+        );
+        if !published {
             let came = end.unread(index, chain, &geometry);
             if came > unread.max(geometry.capacity) {
                 break;
             }
             unread = came;
             continue;
-        };
-        let half = |rows, entry| Pending {
-            rows,
-            entry,
-            tried: 0,
-        };
+        }
 
         return Ended::Split {
-            halves: [
-                half(written[0].rows, entry),
-                half(written[1].rows, new_entry),
-            ],
+            halves: written.map(|half| Pending {
+                rows: half.rows,
+                chain: half.id,
+                tried: 0,
+            }),
             dead,
         };
     }
@@ -1408,7 +1430,9 @@ fn set_tried(
     meta: &MetaPage,
     list: &Pending,
 ) {
-    let chain = cached_directory(index, meta).chain(list.entry);
+    let directory = cached_directory(index, meta);
+    let chain =
+        directory.chain(entry_of(index, &directory, list.chain));
     let mut head =
         read_chain_page(index, chain, chain.head, Lock::Exclusive);
     let rows = u32::try_from(list.rows).unwrap_or(u32::MAX).max(1);
@@ -1445,8 +1469,8 @@ fn parsed<T>(
 /// `written[0]`, a new last entry of its group the other half, and
 /// the metapage counts them, in one WAL record; the old list's seal
 /// is a record of its own before it. The group's center page is left
-/// alone: it names the group's first page. Returns the new entry, or
-/// `None`, with nothing written, if `whole` gives no tail (rows are
+/// alone: it names the group's first page. True, or
+/// false, with nothing written, if `whole` gives no tail (rows are
 /// still unread). The locks: the old list's tail, held throughout,
 /// then a fresh directory page (if the group's last is full) that
 /// nothing names, then the metapage, then the group's pages in chain
@@ -1460,7 +1484,7 @@ fn publish(
     centroids: &[Vec<f32>; 2],
     written: &[Written; 2],
     whole: impl FnOnce() -> Option<PageBuf>,
-) -> Option<usize> {
+) -> bool {
     let dim = meta.dim as usize;
     let per_page = pages::dir_entries_per_page(dim);
     let Some((home, slot)) = place_of(blocks, entry) else {
@@ -1472,11 +1496,9 @@ fn publish(
     };
     let last = blocks
         .iter()
-        .rposition(|d| d.group == home.group)
+        .rposition(|d| d.chain == home.chain)
         .expect("the home page is of its group");
     let entries: usize = blocks.iter().map(|d| d.n_entries).sum();
-    let new_entry: usize =
-        blocks[..=last].iter().map(|d| d.n_entries).sum();
     let last = &blocks[last];
     let first_new = written[0].id;
     let [kept, added] = [0, 1].map(|i| {
@@ -1518,7 +1540,9 @@ fn publish(
 
     // From here to the record no insert appends to the list. The lock
     // order is an insert's: a list's tail, then block 0.
-    let mut old = whole()?;
+    let Some(mut old) = whole() else {
+        return false;
+    };
     buffer::write(index, [(&mut old, Image::Delta)], |[image]| {
         pages::seal_in_place(image.contents_mut())
     });
@@ -1542,7 +1566,7 @@ fn publish(
     let fresh_block = fresh.as_ref().map(PageBuf::block);
     let fresh_body = pages::dir_page_body(
         INVALID_BLOCK,
-        last.group,
+        last.chain,
         std::slice::from_ref(&added),
     );
     let mut head = index.read(0, Lock::Exclusive);
@@ -1629,7 +1653,7 @@ fn publish(
         corrupt!(index, "pg_cubelet: corrupt index — {problem}");
     }
 
-    Some(new_entry)
+    true
 }
 
 /// Stamps pages nothing names, for a VACUUM past the stamp to free.
@@ -1692,7 +1716,7 @@ fn directory_chains(
 ) -> HashSet<u32> {
     blocks
         .iter()
-        .map(|dir| dir.group)
+        .map(|dir| dir.chain)
         .chain([meta.centers_chain])
         .collect()
 }
@@ -1908,7 +1932,7 @@ pub(crate) fn test_set_tried(
 ) {
     let list = Pending {
         rows,
-        entry,
+        chain: cached_directory(index, meta).chain_id(entry),
         tried: 0,
     };
     set_tried(index, meta, &list);
@@ -2101,24 +2125,10 @@ mod tests {
 
     fn list(
         rows: usize,
-        entry: usize,
+        chain: u32,
         tried: u32,
     ) -> Pending {
-        Pending { rows, entry, tried }
-    }
-
-    /// A list in the first group splits: the numbers in the groups
-    /// after it go up, those before and in it stay.
-    #[test]
-    fn a_new_list_moves_the_numbers_after_it() {
-        let mut queue = [
-            list(9, 0, 0),
-            list(8, 2, 0),
-            list(7, 3, 0),
-            list(6, 5, 0),
-        ];
-        make_room(&mut queue, 3);
-        assert_eq!(queue.map(|l| l.entry), [0, 2, 4, 6]);
+        Pending { rows, chain, tried }
     }
 
     #[test]
@@ -2142,9 +2152,9 @@ mod tests {
             list(100, 3, 0),
             list(2_000, 4, 1_000),
         ];
-        let due: Vec<usize> = due(&lists, 100.0, &mut unsplit)
+        let due: Vec<u32> = due(&lists, 100.0, &mut unsplit)
             .iter()
-            .map(|l| l.entry)
+            .map(|l| l.chain)
             .collect();
         assert_eq!(due, [2, 4], "past the bound and grown");
         assert_eq!(unsplit.waiting, 1);

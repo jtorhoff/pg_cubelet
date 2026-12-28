@@ -200,8 +200,9 @@ fn refs(vectors: &[Vec<f32>]) -> Vec<&[f32]> {
 
 /// `centroids` clustered in about `n_groups` groups: the centers,
 /// and each one's lists, ascending. `parallelism` changes no group
-/// ([`TrainConfig::parallelism`]). `tick` runs before each pass
-/// over the centroids (a cancel check).
+/// ([`TrainConfig::parallelism`]). `tick` (a cancel check) runs
+/// before each pass over the centroids and, without threads, every
+/// few thousand of them: a million lists take minutes.
 pub(crate) fn clusters(
     centroids: &[&[f32]],
     n_groups: u32,
@@ -229,9 +230,14 @@ pub(crate) fn clusters(
         &mut tick,
         |_| false,
     );
-    tick();
     let mut group_of = vec![0usize; k];
-    top.assign_rows(centroids, metric, &mut group_of);
+    for (some, groups) in centroids
+        .chunks(BUCKET_ROWS)
+        .zip(group_of.chunks_mut(BUCKET_ROWS))
+    {
+        tick();
+        top.assign_rows(some, metric, groups);
+    }
     let mut lists = vec![Vec::new(); top.centroids.len()];
     for (list, &group) in group_of.iter().enumerate() {
         lists[group].push(list);
@@ -485,6 +491,27 @@ mod tests {
         });
         // An iteration at least, and the last assignment.
         assert!((2..=MAX_ITERATIONS + 1).contains(&ticks), "{ticks}");
+    }
+
+    /// A pass over many centroids asks for a cancel on its way too,
+    /// and gives the groups that one chunk after another does.
+    #[test]
+    fn clustering_ticks_during_a_long_pass() {
+        let centroids = random_rows(15, 2 * BUCKET_ROWS + 1, 4, 0.0);
+        let refs = refs(&centroids);
+        let mut ticks = 0;
+        let (centers, lists) =
+            clusters(&refs, 3, Metric::L2, 3, 0, || ticks += 1);
+
+        // Three a pass, of two passes at least.
+        assert!(ticks >= 6 && ticks % 3 == 0, "{ticks}");
+        let km = KMeans { centroids: centers };
+        for (group, lists) in lists.iter().enumerate() {
+            for &list in lists.iter().step_by(97) {
+                let nearest = km.assign(refs[list], Metric::L2);
+                assert_eq!(nearest, group, "list {list}");
+            }
+        }
     }
 
     /// Every list is in the group of its exact nearest center, and
