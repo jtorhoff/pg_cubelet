@@ -435,21 +435,27 @@ fn cpu_paths_check(paths: &CpuPaths) -> DoctorRow {
     )
 }
 
-/// `None`: not even the table of the shared directories found memory.
-fn shared_memory_check(usage: Option<Usage>) -> DoctorRow {
+/// `Err`, with Postgres's error: not even the table of the shared
+/// directories found memory.
+fn shared_memory_check(usage: Result<Usage, String>) -> DoctorRow {
     let name = "shared_memory";
     let memory_hint = "give the server more shared memory (a \
                        container's /dev/shm: docker run \
                        --shm-size=1g) and restart it; until then \
                        searches answer the same, but each session \
                        holds its own copy";
-    let Some(usage) = usage else {
-        return warn(
-            name,
-            "no dynamic shared memory for the centroid directories \
-             of large indexes",
-            memory_hint,
-        );
+    let usage = match usage {
+        Ok(usage) => usage,
+        Err(problem) => {
+            return warn(
+                name,
+                format!(
+                    "no dynamic shared memory for the centroid \
+                     directories of large indexes: {problem}"
+                ),
+                memory_hint,
+            );
+        }
     };
 
     let shared = format!(
@@ -477,7 +483,22 @@ fn shared_memory_check(usage: Option<Usage>) -> DoctorRow {
             ),
             "close idle sessions, which keep the directories of the \
              indexes they used; without a place searches answer the \
-             same, but each session holds its own copy",
+             same, but each session holds its own copy. This warning \
+             stays until the server restarts",
+        );
+    }
+    if usage.no_segment {
+        return warn(
+            name,
+            format!(
+                "{shared}; since the server started one found all \
+                 the shared memory segments of the server taken"
+            ),
+            "raise max_connections, which the number of segments \
+             grows with, or run fewer parallel queries at a time; \
+             without a segment searches answer the same, but each \
+             session holds its own copy. This warning stays until \
+             the server restarts",
         );
     }
 
@@ -1349,7 +1370,7 @@ mod tests {
             bytes: 100 << 20,
             ..Usage::default()
         };
-        let row = shared_memory_check(Some(usage));
+        let row = shared_memory_check(Ok(usage));
         assert_eq!((row.1.as_str(), &row.3), ("ok", &None));
         assert!(row.2.ends_with("share: 2, 100 MB"), "{row:?}");
 
@@ -1361,10 +1382,16 @@ mod tests {
             no_slot: true,
             ..usage
         };
+        let no_segment = Usage {
+            no_segment: true,
+            ..usage
+        };
+        let no_table = Err("out of tranches".to_string());
         for (usage, detail, hint) in [
-            (Some(no_memory), "no dynamic shared", "--shm-size"),
-            (None, "no dynamic shared memory", "--shm-size"),
-            (Some(no_slot), "all 64 places", "close idle"),
+            (Ok(no_memory), "no dynamic shared", "--shm-size"),
+            (no_table, "out of tranches", "--shm-size"),
+            (Ok(no_slot), "all 64 places", "until the server"),
+            (Ok(no_segment), "segments", "max_connections"),
         ] {
             let row = shared_memory_check(usage);
             assert_eq!(row.1, "warn");

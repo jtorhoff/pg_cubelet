@@ -28,9 +28,9 @@ pg_pinecone's history.
     needs a `REINDEX`.
 - **Sessions share an index's centroids in memory.** Every session that searched an index, or inserted into it, held
   its own copy of the list centroids: 6.4 MB for 1M rows of 768-d and 62 MB for 100M, at the automatic list count,
-  so 100 connections held 6 GB. From 1 MB on there is now one copy for all of them, in dynamic shared memory, and
-  only the first session reads it from the index. It goes with the last session that uses it; there is nothing to
-  set.
+  so 100 connections held 6 GB. From 1 MB on there is now one copy for all of them, in dynamic shared memory: the
+  first session reads it from the index, while the others wait, at most 10 s. It goes with the last session that
+  uses it; there is nothing to set.
   - The shared copies take at most half of `/dev/shm`, which leaves room for parallel queries. Where that is too little
     (a Docker container has 64 MB there unless started with `--shm-size`), each session holds a copy as before, and
     the new `shared_memory` row of `cubelet.doctor()` warns.

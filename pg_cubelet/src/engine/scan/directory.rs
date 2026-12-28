@@ -3,7 +3,12 @@
 //! too) into the backend's cache. A large directory is read by one
 //! session and shared with the others.
 
-use std::rc::Rc;
+use std::{
+    rc::Rc,
+    time::{Duration, Instant},
+};
+
+use pgrx::check_for_interrupts;
 
 use crate::engine::{
     buffer::{Index, LoadLock},
@@ -12,7 +17,7 @@ use crate::engine::{
     metapage::{self, MetaPage},
     pages::dir_entries_per_page,
     rotation::{self, Rotation},
-    shared,
+    shared::{self, Refusal},
 };
 
 /// The index's rotation, built on its first use per relcache
@@ -51,11 +56,54 @@ pub(crate) fn cached_directory(
     directory
 }
 
+/// How long a session waits for the one that reads a directory to
+/// share it, before it reads a copy of its own: past what 40 MB of
+/// page reads take from a slow disk, and an end where that session
+/// is stuck.
+const PATIENCE: Duration = Duration::from_secs(10);
+
+/// The longest nap of a wait.
+const LONGEST_NAP: Duration = Duration::from_millis(50);
+
+/// A wait for the session that reads the directory.
+struct Wait {
+    until: Instant,
+    nap: Duration,
+}
+
+impl Wait {
+    fn new() -> Self {
+        #[cfg(feature = "pg_test")]
+        let patience = TEST_PATIENCE.get().unwrap_or(PATIENCE);
+        #[cfg(not(feature = "pg_test"))]
+        let patience = PATIENCE;
+
+        Wait {
+            until: Instant::now() + patience,
+            nap: Duration::from_millis(1),
+        }
+    }
+
+    fn is_over(&self) -> bool {
+        Instant::now() >= self.until
+    }
+
+    /// Naps, twice as long each time, and takes a cancel.
+    fn nap(&mut self) {
+        crate::pg::nap(self.nap);
+        check_for_interrupts();
+        self.nap = (self.nap * 2).min(LONGEST_NAP);
+    }
+}
+
 /// The directory another session shares ([`shared`]), or else read
 /// from its page chains, to be shared if it is large: at 10,000 lists
 /// of 768 dimensions that is 40 MB of locked page reads. One session
 /// reads it and those that want it meanwhile wait, or a split would
-/// have each of them take the memory at once.
+/// have each of them take the memory at once. They wait for
+/// [`PATIENCE`] and in no lock's queue
+/// ([`Index::try_lock_directory_load`]): sharing saves memory, and
+/// is not worth a failed search or VACUUM.
 ///
 /// A split (`engine::split`) or new groups (`engine::regroup`)
 /// change the directory and bump the generation in one WAL record,
@@ -67,11 +115,17 @@ fn shared_or_read(
     mut meta: MetaPage,
 ) -> Directory {
     let mut alone: Option<LoadLock<'_>> = None;
+    let mut wait = Wait::new();
     loop {
         let shape = shape_of(index, &meta);
-        let mut room = None;
+        let (mut room, mut refused) = (None, None);
         if shared::is_worth(index, &shape) {
-            let found = shared::find(index, &shape, meta.generation);
+            let found = shared::find(index, &shape, meta.generation)
+                .unwrap_or_else(|refusal| {
+                    refused = Some(refusal);
+
+                    None
+                });
             if let Some(words) = found {
                 return Directory::whole(
                     shape,
@@ -81,13 +135,26 @@ fn shared_or_read(
                 .unwrap_or_else(|| out_of_memory(index, &meta));
             }
             if alone.is_none() {
-                alone = Some(index.lock_directory_load());
-                // Whoever had the lock may have shared it, of a
-                // later generation too.
-                meta = metapage::read(index);
-                continue;
+                alone = index.try_lock_directory_load();
+                if alone.is_some() || !wait.is_over() {
+                    if alone.is_none() {
+                        wait.nap();
+                    }
+                    // Whoever had the lock may have shared it, of a
+                    // later generation too.
+                    meta = metapage::read(index);
+                    continue;
+                }
             }
-            room = shared::create(index, &shape, meta.generation);
+            let made = if alone.is_some() {
+                shared::create(index, &shape, meta.generation)
+            } else {
+                Err(Refusal::unread())
+            };
+            match made {
+                Ok(words) => room = Some(words),
+                Err(refusal) => refused = refused.or(Some(refusal)),
+            }
         }
         let empty = match room {
             Some(words) => Directory::empty(
@@ -96,8 +163,13 @@ fn shared_or_read(
                 meta.generation,
             ),
             None => {
-                // Nothing for the others to wait for.
+                // Nothing for the others to wait for. First, as a
+                // client that does not read what it is told would
+                // hold them up.
                 alone = None;
+                if let Some(refusal) = refused {
+                    refusal.report();
+                }
 
                 Directory::private(shape, meta.generation)
             }
@@ -128,6 +200,10 @@ thread_local! {
     /// the metapage is read again.
     pub(crate) static TEST_DIRECTORY_READ:
         std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+    /// TEST-ONLY: [`PATIENCE`].
+    pub(crate) static TEST_PATIENCE:
+        std::cell::Cell<Option<Duration>> =
         const { std::cell::Cell::new(None) };
 }
 
@@ -197,8 +273,8 @@ fn read_into(
     })?;
     // A group can have several pages.
     let mut last = None;
-    walker.dir_pages(meta, |group, _, dir_page| {
-        if last.replace(group) != Some(group) {
+    walker.dir_pages(meta, |chain, _, dir_page| {
+        if last.replace(chain) != Some(chain) {
             directory.open_group();
         }
         for i in 0..dir_page.n_entries {

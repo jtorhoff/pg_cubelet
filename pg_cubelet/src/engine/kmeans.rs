@@ -206,9 +206,10 @@ impl KMeans {
     /// its order, continuing its `rng`: the same centroids, without
     /// every row at hand. `batch` holds the sample's first batch,
     /// and `next` puts the next in its place, `false` after the
-    /// last. Lloyd's iterations run on the first batch, `tick`
-    /// before each (a cancel check), and each further batch is one
-    /// mini-batch step ([`Training::step`]).
+    /// last. Lloyd's iterations run on the first batch, `tick` (a
+    /// cancel check) before and, without threads, during each, and
+    /// each further batch is one mini-batch step
+    /// ([`Training::step`]).
     ///
     /// Worker closures never call into Postgres: only the caller's
     /// thread may (`build/`), which `tick` and `next` run on.
@@ -337,8 +338,9 @@ impl Training {
     }
 
     /// Up to `config.iterations` of Lloyd's over `sample`, `tick`
-    /// before each: each assigns its rows and leaves every centroid
-    /// the mean of its own. `stop_early` stops at a fixed point.
+    /// before and during each ([`Bounds::assign`]): each assigns its
+    /// rows and leaves every centroid the mean of its own.
+    /// `stop_early` stops at a fixed point.
     /// After the first, an iteration compares a row only with the
     /// centroids that can have become its nearest ([`Bounds`]): its
     /// assignment is what comparing every one gives.
@@ -374,11 +376,11 @@ impl Training {
         // update: there is nothing to repeat yet.
         let mut restarted = true;
         for _ in 0..iterations {
-            tick();
             let moved = bounds.assign(
                 sample,
                 &centroids(&self.clusters),
                 parallelism,
+                &mut tick,
             );
             if stop_early && !restarted && !moved {
                 break;

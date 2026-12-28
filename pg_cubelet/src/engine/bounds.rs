@@ -209,12 +209,14 @@ impl Bounds {
     /// list of its nearest of `centroids`, by exact distance, ties
     /// to the lower list ([`Keyed::nearest_rows`]). Whether any row
     /// moved. A row's list and bound depend on no other row, so any
-    /// split across threads gives the same.
+    /// split across threads gives the same. `tick` runs before each
+    /// [`SORTED_ROWS`] rows, once with threads: they may not call it.
     pub(super) fn assign<S: Sample + ?Sized>(
         &mut self,
         sample: &S,
         centroids: &[impl AsRef<[f32]>],
         parallelism: usize,
+        mut tick: impl FnMut(),
     ) -> bool {
         assert_eq!(sample.len(), self.lists.len()); // internal
         assert_eq!(centroids.len(), self.drift.len()); // internal
@@ -243,8 +245,10 @@ impl Bounds {
                 sample,
                 0,
                 dim,
+                tick,
             );
         }
+        tick();
         let share = self.lists.len().div_ceil(parallelism).max(1);
 
         thread::scope(|scope| {
@@ -262,6 +266,7 @@ impl Bounds {
                             sample,
                             w * share,
                             dim,
+                            || (),
                         )
                     })
                 })
@@ -322,6 +327,7 @@ impl Moved<'_> {
         sample: &S,
         first: usize,
         dim: usize,
+        mut tick: impl FnMut(),
     ) -> bool {
         let mut any_moved = false;
         let mut bufs: [Vec<f32>; BLOCK_ROWS] =
@@ -333,6 +339,7 @@ impl Moved<'_> {
             .zip(least.chunks_mut(SORTED_ROWS))
             .enumerate()
         {
+            tick();
             let first = first + w * SORTED_ROWS;
             unsettled.clear();
             for (at, (&list, least)) in
@@ -567,6 +574,7 @@ pub(super) mod tests {
                     refs(&rows).as_slice(),
                     &centroids,
                     turn % 4,
+                    || (),
                 );
                 let lists = bounds.lists.clone();
                 let what = format!("{metric:?} {offset} {turn}");
@@ -631,6 +639,7 @@ pub(super) mod tests {
                         refs(&rows).as_slice(),
                         &centroids,
                         0,
+                        || (),
                     );
                     move_all(&mut bounds, &centroids, &centroids);
                 }
@@ -655,6 +664,7 @@ pub(super) mod tests {
                     sample.as_slice(),
                     &centroids,
                     parallelism,
+                    || (),
                 );
                 let want = nearest(&rows, &centroids, Metric::L2);
                 assert!(bounds.lists == want, "{parallelism}");
@@ -686,24 +696,24 @@ pub(super) mod tests {
             let sample = refs(&rows);
             let sample = sample.as_slice();
             let mut bounds = Bounds::new(metric, 16, 500, 20);
-            bounds.assign(sample, &first, 0);
+            bounds.assign(sample, &first, 0, || ());
             let before = bounds.lists[0];
             assert_ne!(before, 7, "premise");
 
             move_all(&mut bounds, &first, &first);
             COMPARED.set(0);
-            bounds.assign(sample, &first, 0);
+            bounds.assign(sample, &first, 0, || ());
             assert_eq!(COMPARED.get(), 0, "{metric:?}");
             move_all(&mut bounds, &first, &first);
-            bounds.assign(sample, &near, 0);
+            bounds.assign(sample, &near, 0, || ());
             assert_eq!(bounds.lists[0], before, "{metric:?}");
             move_all(&mut bounds, &first, &near);
-            bounds.assign(sample, &near, 0);
+            bounds.assign(sample, &near, 0, || ());
             assert_eq!(bounds.lists[0], 7, "{metric:?}");
 
             let mut bounds = Bounds::new(metric, 16, 500, 20);
-            bounds.assign(sample, &first, 0);
-            bounds.assign(sample, &near, 0);
+            bounds.assign(sample, &first, 0, || ());
+            bounds.assign(sample, &near, 0, || ());
             assert_eq!(bounds.lists[0], 7, "{metric:?}, not told");
         }
     }
@@ -720,13 +730,13 @@ pub(super) mod tests {
         let sample = rows.as_slice();
         let mut centroids = vec![first.to_vec(), path[0].to_vec()];
         let mut bounds = Bounds::new(metric, 2, 1, 2);
-        bounds.assign(sample, &centroids, 0);
+        bounds.assign(sample, &centroids, 0, || ());
         assert_eq!(bounds.lists, [0], "premise");
         for at in &path[1..] {
             let old = centroids.clone();
             centroids[1] = at.to_vec();
             move_all(&mut bounds, &old, &centroids);
-            bounds.assign(sample, &centroids, 0);
+            bounds.assign(sample, &centroids, 0, || ());
             let want = nearest(&[row.to_vec()], &centroids, metric);
             assert_eq!(bounds.lists, want, "{at:?}");
         }
@@ -782,7 +792,8 @@ pub(super) mod tests {
                 assert!(!bounds.assign(
                     rows.as_slice(),
                     &centroids,
-                    2
+                    2,
+                    || (),
                 ));
                 let old = centroids.clone();
                 centroids[0][1] += 0.5;

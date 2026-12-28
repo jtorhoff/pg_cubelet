@@ -12,7 +12,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::fmt;
+use std::{collections::HashSet, fmt};
 
 use pgrx::pg_sys;
 
@@ -166,6 +166,13 @@ impl<'rel> Walker<'rel> {
                 generation: meta.generation,
             });
         })?;
+        // One named twice would stand in for another's lists.
+        let mut seen = HashSet::from([meta.centers_chain]);
+        if let Some(twice) =
+            groups.iter().find(|g| !seen.insert(g.id))
+        {
+            return Err(Misread::ChainTwice { chain: twice.id });
+        }
 
         Ok(groups)
     }
@@ -320,9 +327,9 @@ impl<'rel> Walker<'rel> {
         meta: &MetaPage,
     ) -> Vec<DirBlock> {
         let mut blocks = Vec::new();
-        self.dir_pages(meta, |group, block, page| {
+        self.dir_pages(meta, |chain, block, page| {
             blocks.push(DirBlock {
-                group,
+                chain,
                 block,
                 n_entries: page.n_entries,
             });
@@ -336,8 +343,8 @@ impl<'rel> Walker<'rel> {
 /// A page of a group's directory chain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DirBlock {
-    /// The chain id of its group.
-    pub(crate) group: u32,
+    /// The chain's id, its group's own.
+    pub(crate) chain: u32,
     pub(crate) block: pg_sys::BlockNumber,
     pub(crate) n_entries: usize,
 }
@@ -409,6 +416,11 @@ pub(crate) enum Misread {
     EmptyGroup {
         chain: u32,
     },
+    /// Two groups, or one and the center pages, are of chain
+    /// `chain`.
+    ChainTwice {
+        chain: u32,
+    },
     /// Page `block` carries chain id `found`, not the one named.
     OtherChain {
         block: pg_sys::BlockNumber,
@@ -444,6 +456,9 @@ impl Misread {
             ),
             Misread::EmptyGroup { chain } => {
                 format!("the group of chain id {chain} has no page")
+            }
+            Misread::ChainTwice { chain } => {
+                format!("chain id {chain} is named twice")
             }
             Misread::OtherChain {
                 block,

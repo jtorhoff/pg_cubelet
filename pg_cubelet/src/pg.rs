@@ -1106,6 +1106,24 @@ pub(crate) fn vacuum_delay() {
     }
 }
 
+/// Sleeps for `time`, or until the backend's latch is set. Takes no
+/// cancel itself: check for one after.
+pub(crate) fn nap(time: std::time::Duration) {
+    let events = pg_sys::WL_LATCH_SET
+        | pg_sys::WL_TIMEOUT
+        | pg_sys::WL_EXIT_ON_PM_DEATH;
+    // SAFETY: the backend's own latch.
+    unsafe {
+        pg_sys::WaitLatch(
+            pg_sys::MyLatch,
+            events as i32,
+            time.as_millis() as std::ffi::c_long,
+            pg_sys::PG_WAIT_EXTENSION,
+        );
+        pg_sys::ResetLatch(pg_sys::MyLatch);
+    }
+}
+
 /// Reserves the `cubelet.` GUC prefix: `SET cubelet.<typo>` raises
 /// instead of creating a placeholder.
 pub(crate) fn reserve_guc_prefix() {

@@ -305,18 +305,22 @@ impl<'rel> Index<'rel> {
         ]
     }
 
-    /// Waits until no other session reads the centroid directory to
-    /// share it (`scan::directory`), and keeps others waiting. The
-    /// heavyweight lock of block 0, which nothing else takes and no
-    /// reader or writer of the page waits for: it can be cancelled,
-    /// and an error gives it back. Not under a page's lock.
-    pub(crate) fn lock_directory_load(self) -> LoadLock<'rel> {
+    /// The right to read the centroid directory for the others too
+    /// (`scan::directory`); `None` while another session has it. The
+    /// heavyweight lock of block 0, which nothing else takes and an
+    /// error gives back. Nobody may queue for it: Postgres cancels
+    /// an autovacuum others wait for, and `lock_timeout` would fail
+    /// a search. Not under a page's lock.
+    pub(crate) fn try_lock_directory_load(
+        self
+    ) -> Option<LoadLock<'rel>> {
         // SAFETY: an open relation (`from_raw`).
-        unsafe {
-            pg_sys::LockPage(self.rel, 0, LoadLock::MODE);
-        }
+        let locked = unsafe {
+            pg_sys::ConditionalLockPage(self.rel, 0, LoadLock::MODE)
+        };
 
-        LoadLock(self)
+        // Lazily: a dropped one unlocks.
+        locked.then(|| LoadLock(self))
     }
 
     /// The index's schema name; `None` for a schema dropped
@@ -677,7 +681,7 @@ impl Drop for OpenIndex {
     }
 }
 
-/// [`Index::lock_directory_load`]'s lock, released on drop.
+/// [`Index::try_lock_directory_load`]'s, released on drop.
 pub(crate) struct LoadLock<'rel>(Index<'rel>);
 
 impl LoadLock<'_> {
@@ -692,7 +696,7 @@ impl Drop for LoadLock<'_> {
             return;
         }
 
-        // SAFETY: taken by `lock_directory_load`.
+        // SAFETY: taken by `try_lock_directory_load`.
         unsafe { pg_sys::UnlockPage(self.0.rel, 0, Self::MODE) }
     }
 }

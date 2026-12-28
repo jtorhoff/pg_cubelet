@@ -129,10 +129,12 @@ least 256): 6.4 MB for 1,000 lists of 768 dimensions (1M rows at the automatic l
 rows).
 
 A directory of 1 MB or more is in dynamic shared memory, once for all sessions that use the index. The first
-session to need it reads it from the index, and those that need it meanwhile wait for that one (a `page` lock on the
-index in `pg_locks`). It goes with the last session that has it, so nothing is left of a dropped index. After a list
-split, new groups or a recalibration the next session reads a new one; a scan that is under way, and a session that
-has not used the index since, keep the old one. No setting is needed, nor the preload.
+session to need it reads it from the index, and those that need it meanwhile wait for that one, up to 10 seconds
+(`Extension` in `pg_stat_activity.wait_event`), then read a copy of their own. The wait is in no lock's queue, so
+`lock_timeout` does not end it; a cancel and `statement_timeout` do. The directory goes with the last session that has
+it, so nothing is left of a dropped index. After a list split, new groups or a recalibration the next session reads a
+new one; a scan that is under way, and a session that has not used the index since, keep the old one. No setting is
+needed, nor the preload.
 
 Each session has a copy of its own, as large, of:
 
@@ -143,7 +145,9 @@ Each session has a copy of its own, as large, of:
 - a directory past the 64 that are shared at a time, over all databases.
 
 The answers are the same. `cubelet.doctor()` shows how many directories the sessions of the database share and their
-size, and warns once one found no shared memory or no place; `SET client_min_messages = debug1` shows why.
+size, and warns once one found no shared memory, no place, or the server out of shared memory segments; the warning
+stays until the server restarts. The server log says why the first time (`LOG`), and `SET client_min_messages = debug1`
+shows it every time.
 
 **`STORAGE PLAIN` for the vector column.** pgvector declares `vector` `STORAGE EXTERNAL`: a 768-d vector (3,080 bytes) lives in the TOAST table, and each rescored row costs about 5 buffer accesses (heap 0.7, TOAST heap 1.05, TOAST index 3.15) and a detoast, 3.9 ms of the 11.45 ms default query on the box. With the column `STORAGE PLAIN` the vector sits in the heap tuple: fetching 200 rows took 0.62 ms against 1.1 to 1.3 ms, and the native query at pool 200 and 20 lists fell from 2.96 to 2.29 ms (box, pg_pinecone 0.9.0 library). `CREATE INDEX` and `cubelet.create_index(..)` print a NOTICE with the statement when the column is `EXTERNAL` or `EXTENDED`, the vector is wide enough to be moved out of line (over 500 dimensions) and a PLAIN row would fit a page. They never change the column.
 
@@ -420,7 +424,7 @@ pg_cubelet UPDATE` rewrites no index. pg_cubelet has written no other format.
 | `worker` | the launcher | `warn`: not running (`cubelet.worker_enabled` off, not preloaded, or down), or kept from this database by a `cubelet.databases` that does not name it, while `cubelet.auto_maintain` is on and an index is scheduled, or a flat index waits for the worker to schedule or rebuild it into lists ([runbook](runbook.md#index-maintenance)): the detail names it |
 | `maintenance` | `cubelet.index_maintenance` | `fail`: a schedule is parked; `warn`: the role cannot read the table, or `track_counts` is off, for the server or by a role's or database's setting, while an index is scheduled; or indexes are due for a rebuild that the worker leaves to you (with `cubelet.auto_maintain` on), which the detail names |
 | `cpu_paths` | the SIMD paths this backend runs: the scan kernel, the exact distances (list ranking, rescore, exact scans, inserts, calibration, k-means' norms), the dot-product tile (k-means' assignment, calibration's exact pass; listed as k-means), the `f16` conversion (`halfvec` rows), the E3M4 conversion (a build's k-means sample); and on x86_64 the features the build assumes and those the paths check at runtime (NEON is the aarch64 baseline) | `warn`: a path disagreed with the scalar one on its first-use check in this process and is not used (the next narrower path serves, scalar at worst), or a path takes the slower scalar code because the CPU (or VM) lacks its features (named per path: AVX, AVX2, FMA, F16C on x86_64) or, with them present, for a bug; the answers are the same either way. A library assumes every feature its build target enables, and the compiler may use them anywhere: on a CPU without one it crashes Postgres (SIGILL) instead of falling back, and preloaded, the server may not start. The Docker image's x86-64-v3 build assumes SSE4.2, POPCNT, AVX, AVX2, FMA, F16C and more (BMI2, MOVBE, ...), and checks AVX-512F, AVX-512BW and AVX-512 VPOPCNTDQ at runtime; an x86-64-v4 build also assumes AVX-512F and AVX-512BW |
-| `shared_memory` | the [centroid directories](#memory-of-the-centroid-directory) the sessions of this database share: how many, and their size | `warn`: since the server started a directory, of any database, found no shared memory, or all 64 places taken, so each session that uses that index held a copy of its own |
+| `shared_memory` | the [centroid directories](#memory-of-the-centroid-directory) the sessions of this database share: how many, and their size | `warn`: since the server started a directory, of any database, found no shared memory, all 64 places taken, or no shared memory segment left in the server, so each session that uses that index held a copy of its own |
 
 The function runs as the caller and does not raise for what a role cannot see: that is a `warn`.
 
@@ -432,7 +436,7 @@ Every error carries a SQLSTATE and, where there is a next step, a HINT line with
 |---|---|---|---|
 | 55000 | `pg_cubelet index '...' has format version N (this build reads M): REINDEX it` (`... has format version 3 with page layout N (this build reads layout 4): REINDEX it` for another page layout; `pg_cubelet: index metapage has unknown version N` for another metapage layout, as older development builds wrote) | An index of a format this build does not read: a newer release built it (a downgrade), or a development build. | `REINDEX INDEX ...`; see [Index format version](#index-format-version). |
 | 40001 | `pg_cubelet: index ... changed under this scan: a VACUUM that split a list reused block N` | A standby query read a page a replayed VACUUM had reused. | `retry the query; on a standby, hot_standby_feedback = on keeps the primary from reusing pages a query still reads` |
-| - | `pg_cubelet: index ...: the split of list N stopped: ...` (WARNING) | An error, most often a heap row that cannot be read, stopped one list's split. The list is whole, the others were split, and the VACUUM went on. The DETAIL has the SQLSTATE and when the list is tried again: at the next VACUUM after an error that is not the list's (a full disk, an I/O error), else once it has grown a quarter. | The error's own, or `if it comes back: SELECT * FROM cubelet.doctor(), or REINDEX INDEX ...` |
+| - | `pg_cubelet: index ...: the split of the list of chain N stopped: ...` (WARNING) | An error, most often a heap row that cannot be read, stopped one list's split. The list is whole, the others were split, and the VACUUM went on. The DETAIL has the SQLSTATE and when the list is tried again: at the next VACUUM after an error that is not the list's (a full disk, an I/O error), else once it has grown a quarter. | The error's own, or `if it comes back: SELECT * FROM cubelet.doctor(), or REINDEX INDEX ...` |
 | - | `pg_cubelet: index ...: counting the filter values stopped: ...` (WARNING) | Before `VACUUM` splits an index built flat with a filter column, it counts the filter values, in a sort. An error stopped that, most often a full disk or `temp_file_limit`. A flat index keeps its one list, searched exactly; one split before is split on, and filtered searches go by the last count. | See the HINT; the next `VACUUM` with a list to split counts again. |
 | - | `pg_cubelet: index ...: grouping the lists anew stopped: ...` (WARNING) | An error, most often a full disk, stopped `VACUUM` as it made [new groups](#ranking-by-groups) of an index's lists. The lists keep their groups: searches find the same rows, only comparing more lists. The DETAIL has the SQLSTATE. | The error's own, or `if it comes back: SELECT * FROM cubelet.doctor(), or REINDEX INDEX ...`; the next `VACUUM` tries again. |
 | 22000 | `pg_cubelet: the vector at heap tuple (b,o) has a non-finite value` / `cannot index a vector with a non-finite value` | A native build or insert met a vector with a NaN or infinite component (pgvector stores none; a scan errors the same way for such a query). | Fix or delete the row. |
