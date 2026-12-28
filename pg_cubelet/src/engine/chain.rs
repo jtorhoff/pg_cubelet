@@ -158,24 +158,14 @@ impl<'rel> Walker<'rel> {
         meta: &MetaPage,
         hops: &mut Hops<'_>,
     ) -> Result<Vec<ChainRef>, Misread> {
-        let n_groups = meta.n_groups as usize;
-        let mut groups = Vec::with_capacity(n_groups);
-        self.dir_chain(centers(meta), meta, hops, |_, page| {
-            if groups.len() + page.n_entries > n_groups {
-                return Err(Misread::MoreGroups);
-            }
-            groups.extend((0..page.n_entries).map(|i| ChainRef {
+        let mut groups = Vec::with_capacity(meta.n_groups as usize);
+        self.center_entries(meta, hops, |page, i| {
+            groups.push(ChainRef {
                 head: page.list_head(i),
                 id: page.chain_id(i),
                 generation: meta.generation,
-            }));
-
-            Ok(())
+            });
         })?;
-
-        if groups.len() < n_groups {
-            return Err(Misread::FewerGroups);
-        }
 
         Ok(groups)
     }
@@ -185,11 +175,27 @@ impl<'rel> Walker<'rel> {
     pub(crate) fn centers(
         &self,
         meta: &MetaPage,
+        visit: impl FnMut(&DirPage<'_>, usize),
+    ) -> Result<(), Misread> {
+        let mut hops = self.hops(Chain::Directory);
+
+        self.center_entries(meta, &mut hops, visit)
+    }
+
+    /// Visits each entry of the center pages, one a group.
+    fn center_entries(
+        &self,
+        meta: &MetaPage,
+        hops: &mut Hops<'_>,
         mut visit: impl FnMut(&DirPage<'_>, usize),
     ) -> Result<(), Misread> {
+        let centers = ChainRef {
+            head: meta.centers_start,
+            id: meta.centers_chain,
+            generation: meta.generation,
+        };
         let mut left = meta.n_groups as usize;
-        let mut hops = self.hops(Chain::Directory);
-        self.dir_chain(centers(meta), meta, &mut hops, |_, page| {
+        self.dir_chain(centers, meta, hops, |_, page| {
             left = left
                 .checked_sub(page.n_entries)
                 .ok_or(Misread::MoreGroups)?;
@@ -324,15 +330,6 @@ impl<'rel> Walker<'rel> {
         .unwrap_or_else(|misread| misread.raise(self.index, meta));
 
         blocks
-    }
-}
-
-/// The chain of the center pages.
-fn centers(meta: &MetaPage) -> ChainRef {
-    ChainRef {
-        head: meta.centers_start,
-        id: meta.centers_chain,
-        generation: meta.generation,
     }
 }
 

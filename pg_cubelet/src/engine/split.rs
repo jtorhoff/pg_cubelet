@@ -419,9 +419,10 @@ pub(crate) fn maintain_with(
 /// for a VACUUM to free.
 fn regroup_lists(index: Index) -> Option<u32> {
     let caught = match isolated(|| regroup(index)) {
-        Ok(None) => return None,
         Ok(regrouped) => {
-            set_running(index, false);
+            if regrouped.is_some() {
+                set_running(index, false);
+            }
 
             return regrouped;
         }
