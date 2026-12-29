@@ -218,6 +218,10 @@ pg_pinecone's history.
 - **`cubelet.doctor()` warns where `cubelet.databases` leaves the database out** while it needs the maintenance
   worker; `worker` was `ok` for as long as the launcher ran. The hint has the SQL that adds it. A
   `shared_preload_libraries` entry with a path (`$libdir/pg_cubelet`) no longer counts as not preloaded.
+- **`CREATE EXTENSION pg_cubelet` stores no operator of another role's.** A constraint of
+  `cubelet.index_maintenance` compared two types that Postgres has no operator of their own for, so a role allowed to
+  create objects in the schema the extension was installed in (`public`, for a database's owner) could make one
+  first. It then ran as the superuser who called `cubelet.schedule_maintenance()`, and as the maintenance worker.
 - **`CREATE INDEX` checks the filter column's collation in the index, not in the table.** It took a
   nondeterministic one that the index set itself (`tag COLLATE ci`), and a search filtered in that collation
   silently left out the rows that differ in bytes but compare equal. It refused a column of such a collation

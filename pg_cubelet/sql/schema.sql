@@ -310,7 +310,9 @@ AS $$MODULE_PATHNAME$$, $$install_opclasses_wrapper$$;
 -- requires:
 --   cubelet
 -- The search debt to warn at, in rebuilds
--- (`maintain::debt`).
+-- (`maintain::debt`). The cast: `pg_catalog` has no
+-- `float8 > int4`, so without it the CHECK would store
+-- one planted in the script's `search_path`.
 -- The role `cubelet.schedule_maintenance` verified as
 -- owning (or being superuser over) the index's table at
 -- scheduling time, or the worker's own for a flat index
@@ -349,7 +351,7 @@ AS $$MODULE_PATHNAME$$, $$install_opclasses_wrapper$$;
 CREATE TABLE cubelet.index_maintenance (
     index_relid regclass PRIMARY KEY,
     debt_threshold double precision NOT NULL DEFAULT 1
-        CHECK (debt_threshold > 0),
+        CHECK (debt_threshold > 0::double precision),
     scheduled_by regrole NOT NULL,
     queue_parked boolean NOT NULL DEFAULT false,
     parked_reason text,
