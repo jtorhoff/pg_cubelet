@@ -89,10 +89,10 @@ pub(super) fn regroup(index: Index) -> Option<u32> {
     });
     let dim = meta.dim as usize;
     // Their bytes, not made anew (`pages::Packed`).
-    let mut entries = Vec::with_capacity(n_lists);
+    let mut list_entries = Vec::with_capacity(n_lists);
     Walker::new(index)
         .dir_pages(&meta, |_, _, page| {
-            entries.extend(
+            list_entries.extend(
                 (0..page.n_entries).map(|i| page.entry(i).to_vec()),
             );
         })
@@ -103,7 +103,7 @@ pub(super) fn regroup(index: Index) -> Option<u32> {
         .zip(first..)
         .map(|((center, lists), id)| {
             let entries =
-                lists.iter().map(|&list| entries[list].clone());
+                lists.iter().map(|&list| list_entries[list].clone());
             let head = write_chain(index, dim, id, entries);
             #[cfg(feature = "pg_test")]
             test_after_group();

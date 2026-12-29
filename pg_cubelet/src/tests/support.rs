@@ -1706,8 +1706,9 @@ fn rq_block_geometry(
 /// records, byte-interleaved), rnorm f32, dot f32, rc f32, pb u16,
 /// tids (block u32 + offset u16), [fvals i64, fnulls u8], each with
 /// room for a full page, `n` live. Directory: `(next, n, chain_id)`
-/// then per entry `dim` f32, `list_head u32`, `chain_id u32`, in two
-/// levels: the center pages' entries name the groups' chains.
+/// then per entry `2 * dim` E3M4, scale f32, `list_head u32`,
+/// `chain_id u32`, in two levels: the center pages' entries name the
+/// groups' chains.
 fn rq_decode(
     index: &str,
     filtered: bool,
@@ -1944,12 +1945,6 @@ fn rq_tid_ids(
     })
 }
 
-/// Every live row is in exactly one list page record, and
-/// `sample` of them (spread over the lists), plus the rows
-/// `extra_ids` names, carry exactly the code, `rnorm`, `dot` and
-/// `rc` the f64 oracle derives from the stored vector and the
-/// list's centroid. Cosine indexes encode the unit vector `x
-/// / |x|`.
 /// `vectors` as a directory stores them.
 fn as_stored(vectors: &[Vec<f32>]) -> Vec<Vec<f32>> {
     vectors
@@ -1958,6 +1953,12 @@ fn as_stored(vectors: &[Vec<f32>]) -> Vec<Vec<f32>> {
         .collect()
 }
 
+/// Every live row is in exactly one list page record, and
+/// `sample` of them (spread over the lists), plus the rows
+/// `extra_ids` names, carry exactly the code, `rnorm`, `dot` and
+/// `rc` the f64 oracle derives from the stored vector and the
+/// list's centroid. Cosine indexes encode the unit vector `x
+/// / |x|`.
 fn rq_assert_pages_hold_reference_codes(
     index: &str,
     table: &str,

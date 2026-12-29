@@ -54,9 +54,10 @@ fn directory_groups(
 #[pg_test]
 fn a_directory_in_groups_reads_as_one_in_one_group() {
     install_am_opclasses();
-    let vectors = deterministic_clustered_vectors(311, 1_000, 960, 8);
+    let vectors =
+        deterministic_clustered_vectors(311, 1_000, 1_408, 8);
     let mut one = None;
-    // Two entries a page.
+    assert_eq!(crate::engine::pages::dir_entries_per_page(1_408), 2);
     for groups in [1, 3, 8] {
         let table = format!("dir_groups_{groups}");
         let case = SplitCase {
@@ -132,7 +133,7 @@ fn the_center_pages_hold_each_groups_center() {
             }
             for (&got, want) in center.iter().zip(want) {
                 assert!(
-                    // Both rounded: components to 1, or to 10.
+                    // Both are rounded, of components up to 10.
                     (f64::from(got) - want).abs() < 0.01,
                     "{opclass}: {center:?}, {want}"
                 );
@@ -626,7 +627,8 @@ fn a_group_of_several_pages_is_ranked_whole() {
     };
 
     install_am_opclasses();
-    let vectors = deterministic_clustered_vectors(379, 800, 960, 8);
+    let vectors = deterministic_clustered_vectors(379, 800, 1_408, 8);
+    assert_eq!(crate::engine::pages::dir_entries_per_page(1_408), 2);
     let case = SplitCase {
         built: 800,
         options: "n_lists = 8, small_n_threshold = 100, seed = 7",

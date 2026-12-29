@@ -435,6 +435,7 @@ Every error carries a SQLSTATE and, where there is a next step, a HINT line with
 | SQLSTATE | Message starts with | Cause | HINT |
 |---|---|---|---|
 | 55000 | `pg_cubelet index '...' has format version N (this build reads M): REINDEX it` (`... has format version 3 with page layout N (this build reads layout 4): REINDEX it` for another page layout; `pg_cubelet: index metapage has unknown version N` for another metapage layout, as older development builds wrote) | An index of a format this build does not read: a newer release built it (a downgrade), or a development build. | `REINDEX INDEX ...`; see [Index format version](#index-format-version). |
+| - | `pg_cubelet: N% of the rows are in lists over 1000 times as far from the origin as from their own rows: ...` (WARNING) | A build's lists are far from the origin for their width, and the rounding of their centroids can cost recall; see [Limits](#limits). | Leave components far larger than the rest out of the vectors; for L2 distance, subtracting the column's average from every row and query also helps. |
 | 40001 | `pg_cubelet: index ... changed under this scan: a VACUUM that split a list reused block N` | A standby query read a page a replayed VACUUM had reused. | `retry the query; on a standby, hot_standby_feedback = on keeps the primary from reusing pages a query still reads` |
 | - | `pg_cubelet: index ...: the split of the list of chain N stopped: ...` (WARNING) | An error, most often a heap row that cannot be read, stopped one list's split. The list is whole, the others were split, and the VACUUM went on. The DETAIL has the SQLSTATE and when the list is tried again: at the next VACUUM after an error that is not the list's (a full disk, an I/O error), else once it has grown a quarter. | The error's own, or `if it comes back: SELECT * FROM cubelet.doctor(), or REINDEX INDEX ...` |
 | - | `pg_cubelet: index ...: counting the filter values stopped: ...` (WARNING) | Before `VACUUM` splits an index built flat with a filter column, it counts the filter values, in a sort. An error stopped that, most often a full disk or `temp_file_limit`. A flat index keeps its one list, searched exactly; one split before is split on, and filtered searches go by the last count. | See the HINT; the next `VACUUM` with a list to split counts again. |
@@ -447,7 +448,7 @@ Every error carries a SQLSTATE and, where there is a next step, a HINT line with
 | 0A000 | `pg_cubelet: filter column ... of ... is indexed with a nondeterministic collation` | The text filter column's collation in the index, its own or the table column's, was made with `deterministic = false`. | Drop an index that has it, index the column as `<column> COLLATE "C"` and filter in that collation; see [Limits](#limits). |
 | 42804 | `pg_cubelet: column "..." of ... has type ..., not vector or halfvec` | The indexed column isn't `vector` or `halfvec`, nor a domain over one of them. | Index a `vector(n)` or `halfvec(n)` column. |
 | 53100 / 53400 | `pg_cubelet: the build's sort stopped: ...` | A build's sort (of its records, or of a k-means sample past its first batch), past its memory, writes runs to temporary files, and a full disk (53100) or `temp_file_limit` (53400) stopped it; the message ends with Postgres's reason. | 53100: free disk space or `SET temp_tablespaces` to a larger disk; 53400: `SET temp_file_limit = -1` (superuser) or larger. Then run the failed statement again. |
-| 54000 | `pg_cubelet: an index supports at most N dimensions (a block of codes must fit one ...-byte page)` | The vector column is wider than the native engine's page-format-derived cap, 3,776. | Reduce the dimension (pgvector's hnsw stops at 2,000 dimensions too). |
+| 54000 | `pg_cubelet: an index supports at most N dimensions (a block of codes must fit one ...-byte page)` | The vector column is wider than the native engine's page-format-derived cap, 3,776. | Reduce the dimension. |
 | 22023 | `unrecognized parameter "k_bits"` | `CREATE INDEX ... USING cubelet WITH (k_bits = ...)`: pg_pinecone's `k_bits` reloption is gone. | Drop `k_bits` from the `WITH` clause. |
 | 22023 | `value ... out of bounds for option "target_recall"` | `target_recall` outside 0.5 to 0.999, at `CREATE INDEX` or `ALTER INDEX .. SET`. | Pass a value in range; see [Calibrated defaults](#native-engine-calibrated-defaults). |
 | 22023 | `unrecognized parameter "mode"` | `CREATE INDEX ... USING cubelet WITH (mode = ...)`: pg_pinecone's `mode` reloption is gone. | Drop `mode` from the `WITH` clause. |
@@ -498,6 +499,14 @@ Every error carries a SQLSTATE and, where there is a next step, a HINT line with
 - **A native-engine index caps vector dimension at whatever leaves room for 16 rows' codes, with a
   filter column, on a list page** (3,776; page-format-derived) —
   enforced with a clear error at `CREATE INDEX`/`REINDEX` time, regardless of table size.
+- **Rows far from the origin for their spread lose recall.** The index stores each list's centroid rounded,
+  typically to within a 6,000th of its length, at worst about a 1,000th. Where a list is more than about 1,000
+  times farther from the origin than from its own rows, that blurs near lists into each other: searches miss near
+  rows, and far enough out all rows end up in one list. Embeddings are nowhere near that. Vectors with a component
+  far larger than the rest (an id, a timestamp), or with a large offset all rows share, can be. A build that puts a
+  tenth of the rows or more in such lists raises a WARNING (copies of one vector do not count); `VACUUM`'s splits
+  do not check. Leave such a component
+  out of the vector, or, for L2 distance, subtract the column's average from every row and query.
 - **A composite index takes at most one filter column** (`smallint`, `integer`, `bigint`, `text`
   or `varchar`, or a domain over one of them):
   `cubelet.create_index(..., filter_column => 'col')`,

@@ -115,13 +115,15 @@ impl Shape {
     /// `None` past `usize`.
     pub(crate) fn words(&self) -> Option<(usize, usize)> {
         // The centroid, its norm and its rotated copy's scale.
-        let list = self.dim.checked_add(2)?;
-        let lists = list.checked_mul(self.lists)?;
+        let values_each = self.dim.checked_add(2)?;
+        let lists = values_each.checked_mul(self.lists)?;
         let groups =
             self.dim.checked_add(1)?.checked_mul(self.groups)?;
-        let list = self.rotated_words().checked_add(2)?;
-        let numbers =
-            list.checked_mul(self.lists)?.checked_add(self.groups)?;
+        // The first block, chain id and rotated centroid.
+        let numbers_each = self.rotated_words().checked_add(2)?;
+        let numbers = numbers_each
+            .checked_mul(self.lists)?
+            .checked_add(self.groups)?;
 
         Some((lists.checked_add(groups)?, numbers))
     }
@@ -293,8 +295,8 @@ fn put_vector(
 
 /// An index's centroid directory: per entry the centroid, its norm,
 /// its list's first block and chain id, and the rotated centroid `P^T
-/// c` the per-list query prep subtracts, as E3M4s; and the groups the entries
-/// lie in, a center and a first entry each.
+/// c` the per-list query prep subtracts, as E3M4s; and the groups
+/// the entries lie in, a center and a first entry each.
 pub(crate) struct Directory {
     shape: Shape,
     words: Box<dyn Words>,
@@ -427,10 +429,8 @@ impl Directory {
         let mut rotated = vec![0.0; padded];
         rotate(centroid_to, &mut rotated);
         let packed = Packed::of(&rotated);
-        let (codes, scale) = packed.bytes().split_at(2 * padded);
-        scales[i] = f32::from_le_bytes(
-            scale.try_into().expect("four bytes"), // internal
-        );
+        let (codes, scale) = packed.parts();
+        scales[i] = scale;
         let to = &mut numbers[places.rotated + i * words..][..words];
         for (to, codes) in to.iter_mut().zip(codes.as_chunks().0) {
             *to = u32::from_ne_bytes(*codes);
@@ -503,9 +503,10 @@ impl Directory {
         self.centroids().at(i)
     }
 
-    /// Entry `i`'s rotated centroid, `D` floats: a 6,000th of its
-    /// length off (`pages::Packed`), far less than the query's own
-    /// rounding (`rabitq::prepare_query`).
+    /// Entry `i`'s rotated centroid, `D` floats, typically a 6,000th
+    /// of its length off (`pages::Packed`): far less than the query's
+    /// own rounding (`rabitq::prepare_query`), unless the list is far
+    /// from the origin for its width.
     pub(crate) fn rotated(
         &self,
         i: usize,
@@ -514,8 +515,8 @@ impl Directory {
         let places = self.shape.places();
         let (values, numbers) = self.words.read();
         let codes = &numbers[places.rotated + i * words..][..words];
-        // SAFETY: any four bytes of a `u32` are `u8`s, as `push` wrote
-        // them.
+        // SAFETY: any four bytes of a `u32` are `u8`s, as `push`
+        // wrote them.
         let (_, codes, _) = unsafe { codes.align_to::<u8>() };
 
         unpacked_by(codes, values[places.scales + i])

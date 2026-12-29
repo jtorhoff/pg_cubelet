@@ -7,8 +7,8 @@
 //! **Centroid directory page**: a header (`next_block: u32`,
 //! `n_entries: u32`, `chain_id: u32`), then `n_entries` entries of
 //! `[E3M4; 2 * dim]` + `scale: f32` (the centroid, [`Packed`]) +
-//! `list_head: u32` (the list's first
-//! page, or [`crate::engine::metapage::INVALID_BLOCK`] when empty) +
+//! `list_head: u32` (the list's first page, or
+//! [`crate::engine::metapage::INVALID_BLOCK`] when empty) +
 //! `chain_id: u32` (the id every page of that chain carries).
 //!
 //! The directory has two levels of these pages. Its lists are in

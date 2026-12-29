@@ -11,8 +11,10 @@ use crate::vector::E3M4;
 const REST: f32 = 64.0;
 
 /// A vector as two E3M4s a component, the second of what the first
-/// rounds away, and the scale of both: within about a 6,000th of its
-/// length. How the directory's pages store a centroid or a group's
+/// rounds away, and the scale of both: off by a 6,000th of its length
+/// typically, by about a 1,000th at worst, which only lists far from
+/// the origin for their width notice (`engine::build`'s warning). How
+/// the directory's pages store a centroid or a group's
 /// center, and `engine::cache` a rotated centroid. Rows are encoded
 /// about [`vector`](Self::vector), never about the vector it was
 /// made from: every reader must know the centroid the codes are of.
@@ -52,18 +54,30 @@ impl Packed {
         &self.0
     }
 
+    /// The E3M4s and the scale they are read times.
+    pub(crate) fn parts(&self) -> (&[u8], f32) {
+        parts(&self.0)
+    }
+
     /// What is stored: the vector every reader has.
     pub(crate) fn vector(&self) -> Vec<f32> {
         unpacked(&self.0)
     }
 }
 
-/// The vector of [`Packed`]'s `bytes`.
-fn unpacked(bytes: &[u8]) -> Vec<f32> {
+/// [`Packed`]'s `bytes` as its E3M4s and scale.
+fn parts(bytes: &[u8]) -> (&[u8], f32) {
     let (codes, scale) = bytes.split_at(bytes.len() - 4);
     let by = f32::from_le_bytes(
         scale.try_into().expect("four bytes"), // internal
     );
+
+    (codes, by)
+}
+
+/// The vector of [`Packed`]'s `bytes`.
+fn unpacked(bytes: &[u8]) -> Vec<f32> {
+    let (codes, by) = parts(bytes);
 
     unpacked_by(codes, by)
 }
@@ -277,11 +291,13 @@ mod writer_tests {
         }
     }
 
-    /// A 6,000th of a vector's length at any scale, an offset its
-    /// components share and one far larger than the rest included;
-    /// and what is read packs to itself.
+    /// Off, at 100 dimensions and any scale, by less than a 5,000th
+    /// of a vector's length, one component far larger than the rest
+    /// included, by less than a 3,000th with an offset all share, and
+    /// by less than a 2,000th where every component rounds as badly
+    /// as it can.
     #[test]
-    fn a_vector_is_held_within_a_6000th_of_its_length() {
+    fn a_vector_is_held_to_a_small_part_of_its_length() {
         let wave = |i: usize| (i as f32 * 0.7).sin();
         let length = |x: &[f32]| -> f64 {
             x.iter()
@@ -289,25 +305,34 @@ mod writer_tests {
                 .sum::<f64>()
                 .sqrt()
         };
+        let check = |x: &[f32], part: f64| {
+            let packed = Packed::of(x);
+            assert_eq!(packed.bytes().len(), Packed::size(x.len()));
+            let got = packed.vector();
+            let off: Vec<f32> =
+                got.iter().zip(x).map(|(g, x)| g - x).collect();
+            assert!(
+                length(&off) <= length(x) / part,
+                "{:?}...: {}",
+                &x[..8],
+                length(&off) / length(x)
+            );
+        };
         for scale in [1e-37f32, 1e-20, 1.0, 1e4, 1e30, 1e37] {
-            for (offset, spike) in
-                [(0.0, 1.0), (20.0, 1.0), (0.0, 50.0)]
-            {
+            for (offset, spike, part) in [
+                (0.0, 1.0, 5_000.0),
+                (20.0, 1.0, 3_000.0),
+                (0.0, 50.0, 5_000.0),
+            ] {
                 let mut x: Vec<f32> = (0..100)
                     .map(|i| (offset + wave(i)) * scale)
                     .collect();
                 x[7] *= spike;
-                let packed = Packed::of(&x);
-                assert_eq!(packed.bytes().len(), Packed::size(100));
-                let got = packed.vector();
-                let off: Vec<f32> =
-                    got.iter().zip(&x).map(|(g, x)| g - x).collect();
-                assert!(
-                    length(&off) <= length(&x) / 3_000.0,
-                    "{scale:e}, {offset}, {spike}: {}",
-                    length(&off) / length(&x)
-                );
+                check(&x, part);
             }
+        }
+        for i in 0..5_000 {
+            check(&[8.0 + i as f32 * 8.0 / 5_000.0; 9], 2_000.0);
         }
         assert_eq!(Packed::of(&[0.0; 9]).vector(), [0.0; 9]);
     }

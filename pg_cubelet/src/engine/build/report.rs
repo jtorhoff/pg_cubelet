@@ -6,7 +6,7 @@ use pgrx::prelude::*;
 
 use crate::engine::{
     buffer::Index, calibrate, calibration_queries::Drawn, kmeans,
-    options::Options, rebuild::Rebuild,
+    metric::l2_norm, options::Options, rebuild::Rebuild,
 };
 use crate::{errors::Notice, spi::format_sql};
 
@@ -80,6 +80,126 @@ fn rows_a_list(
         seen / kmeans::batch_lists(seen, n_lists),
         want.div_ceil(kmeans::batch_lists(live, n_lists)),
     )
+}
+
+/// A list whose centroid is this many times as far from the origin
+/// as from its rows is far: what the centroid's rounding is off by
+/// (`pages::Packed`) is then a sixth of that distance typically, and
+/// at worst all of it.
+const FAR: f64 = 1_000.0;
+
+/// The share of the rows in far lists that is worth a WARNING, in
+/// percent.
+const FAR_ROWS: u64 = 10;
+
+/// Rows this close to a list's nearest, as a share of its distance,
+/// count as its copies.
+const COPIES: f32 = 1e-3;
+
+/// How far a list's rows are from its centroid, without the copies of
+/// one vector that lie nearest: at the centroid but for its rounding,
+/// they would make any list narrow, and there is nothing to tell
+/// apart in them. (A cosine index's copies can differ in their last
+/// bits.)
+#[derive(Clone, Debug)]
+pub(super) struct Width {
+    /// The least distance, of `copies` rows about as near, `near`
+    /// the sum of theirs.
+    least: f32,
+    copies: u64,
+    near: f64,
+    /// The other rows, and the sum of their distances.
+    rows: u64,
+    sum: f64,
+}
+
+impl Default for Width {
+    fn default() -> Self {
+        Width {
+            least: f32::INFINITY,
+            copies: 0,
+            near: 0.0,
+            rows: 0,
+            sum: 0.0,
+        }
+    }
+}
+
+impl Width {
+    /// A row `distance` from the centroid.
+    pub(super) fn add(
+        &mut self,
+        distance: f32,
+    ) {
+        if distance > self.least * (1.0 + COPIES) {
+            self.rows += 1;
+            self.sum += f64::from(distance);
+
+            return;
+        }
+        if distance * (1.0 + COPIES) < self.least {
+            self.rows += self.copies;
+            self.sum += self.near;
+            (self.copies, self.near) = (0, 0.0);
+        }
+        self.least = self.least.min(distance);
+        self.copies += 1;
+        self.near += f64::from(distance);
+    }
+
+    /// Whether the rows lie [`FAR`] nearer to `centroid` than it to
+    /// the origin, on average.
+    fn is_far(
+        &self,
+        centroid: &[f32],
+    ) -> bool {
+        f64::from(l2_norm(centroid)) * self.rows as f64
+            > FAR * self.sum
+    }
+}
+
+/// The rows in far lists ([`FAR`]), in percent of the index's
+/// `total`, if they are worth a WARNING ([`FAR_ROWS`]).
+fn far_rows(
+    centroids: &[Vec<f32>],
+    total: u64,
+    widths: &[Width],
+) -> Option<u64> {
+    let far: u64 = centroids
+        .iter()
+        .zip(widths)
+        .filter(|(centroid, width)| width.is_far(centroid))
+        .map(|(_, width)| width.rows)
+        .sum();
+    let percent = 100 * far / total.max(1);
+
+    (percent >= FAR_ROWS).then_some(percent)
+}
+
+/// Warns if many rows are in lists far from the origin for their
+/// width: rounded, their centroids blur into each other.
+pub(super) fn report_far_lists(
+    centroids: &[Vec<f32>],
+    total: u64,
+    widths: &[Width],
+) {
+    let Some(far) = far_rows(centroids, total, widths) else {
+        return;
+    };
+
+    Notice::new(format!(
+        "pg_cubelet: {far}% of the rows are in lists over {FAR} \
+         times as far from the origin as from their own rows: the \
+         index rounds their centroids too coarsely, and searches can \
+         miss near rows"
+    ))
+    .hint(
+        "leave components far larger than the rest, such as an id or \
+         a timestamp, out of the vectors; for L2 distance, \
+         subtracting the column's average from every row and query \
+         also helps",
+    )
+    .warning();
 }
 
 /// What builds `index` after its build failed: the statement that
@@ -256,6 +376,62 @@ pub(crate) fn vacuum_hint(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn width(distances: impl IntoIterator<Item = f32>) -> Width {
+        let mut width = Width::default();
+        for distance in distances {
+            width.add(distance);
+        }
+
+        width
+    }
+
+    /// The share counts rows, not lists, and warns from a tenth on; a
+    /// flat index's centroid is the origin, so never far.
+    #[test]
+    fn a_tenth_of_the_rows_in_far_lists_is_worth_a_warning() {
+        let centroids =
+            [vec![3_000.0, 4_000.0], vec![3.0, 4.0], vec![0.0; 2]];
+        // A nearest row, which counts as its own copies, and `n`.
+        let list = |n, at: f32| {
+            width([at / 2.0].into_iter().chain(vec![at; n]))
+        };
+        let far = |n, at| {
+            let widths = [list(n, at), list(50, 1.0), list(9, 1.0)];
+
+            far_rows(&centroids, 100, &widths)
+        };
+
+        assert_eq!(far(9, 4.9), None);
+        assert_eq!(far(10, 4.9), Some(10));
+        assert_eq!(far(30, 4.9), Some(30));
+        assert_eq!(far(30, 5.1), None);
+        assert_eq!(far_rows(&centroids, 0, &[]), None);
+    }
+
+    /// Copies of a vector at the centroid say nothing of the list's
+    /// width, whichever rows come first; nor is a list of nothing
+    /// else far.
+    #[test]
+    fn copies_do_not_make_a_list_narrow() {
+        let centroid = [1.0];
+        // Rounding puts the copies a 6,000th from the centroid, the
+        // last bits of a normalized one a little apart.
+        let copies =
+            |n: usize| (0..n).map(|i| [1.6e-4, 1.600_01e-4][i % 2]);
+
+        assert!(!width(copies(1_000)).is_far(&centroid));
+        for mut rows in [
+            copies(1_000).chain([0.6]).collect::<Vec<f32>>(),
+            copies(1_000).chain(vec![0.6; 9]).collect(),
+        ] {
+            assert!(!width(rows.iter().copied()).is_far(&centroid));
+            rows.reverse();
+            assert!(!width(rows).is_far(&centroid));
+        }
+        let narrow = (0..1_000).map(|i| 1e-4 + i as f32 * 1e-6);
+        assert!(width(narrow).is_far(&centroid), "no copies");
+    }
 
     /// The rows a list are the sample over the lists a batch
     /// trains (at most 100,000, at most the rows seen); the want

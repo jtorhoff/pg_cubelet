@@ -1092,7 +1092,7 @@ fn am_code_bits_follow_the_dimension() {
     );
 }
 
-/// The directory dimension cap (`pages::max_dimension`) is
+/// The dimension cap (`pages::max_dimension`) is
 /// checked at `ambuild` whatever the row count: this 5-row table
 /// would otherwise build flat and only meet the cap at a later
 /// REINDEX at scale.
@@ -1126,10 +1126,8 @@ fn am_dim_cap_rejected_even_for_a_flat_size_table() {
     })
     .catch_others(|caught| Err(error_message(caught)))
     .execute();
-    let message = outcome.expect_err(
-        "a dimension above the centroid-directory cap must be \
-         rejected",
-    );
+    let message = outcome
+        .expect_err("a dimension above the cap must be rejected");
     assert!(
         message.contains("supports at most")
             && message.contains(&cap.to_string()),

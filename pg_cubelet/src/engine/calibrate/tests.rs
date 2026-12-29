@@ -2,6 +2,7 @@ use super::*;
 use std::borrow::Cow;
 
 use crate::engine::{
+    cache::{Directory, Shape},
     kmeans::KMeans,
     metapage::INVALID_BLOCK,
     metric::{exact_distance, in_index_space},
@@ -313,6 +314,8 @@ struct Fixture {
     vectors: Vec<Vec<f32>>,
     queries: Vec<Vec<f32>>,
     centroids: Vec<Vec<f32>>,
+    /// The centroids rotated, as a scan has them.
+    rotated: Vec<Vec<f32>>,
     grouping: Grouping,
     lists: Vec<Vec<u32>>,
     codes: Vec<u8>,
@@ -340,6 +343,27 @@ fn spec(
     }
 }
 
+/// The rotated centroids a scan's directory holds.
+fn rotated_for_a_scan(
+    centroids: &[Vec<f32>],
+    rotation: &Rotation,
+) -> Vec<Vec<f32>> {
+    let shape = Shape {
+        dim: centroids[0].len(),
+        padded: rotation.padded(),
+        lists: centroids.len(),
+        groups: 1,
+    };
+    let mut directory = Directory::private(shape, 0).unwrap();
+    for centroid in centroids {
+        directory.push(centroid.iter().copied(), 1, 1, |c, out| {
+            out.copy_from_slice(&rotation.apply(c))
+        });
+    }
+
+    (0..centroids.len()).map(|i| directory.rotated(i)).collect()
+}
+
 fn fixture_of(
     vectors: Vec<Vec<f32>>,
     queries: Vec<Vec<f32>>,
@@ -356,6 +380,7 @@ fn fixture_of(
         vectors: Vec::new(),
         queries,
         centroids: km.centroids.clone(),
+        rotated: rotated_for_a_scan(&km.centroids, &rotation),
         grouping: Grouping::cut(
             &km.centroids,
             vec![km.centroids.len()],
@@ -708,13 +733,12 @@ fn naive_hits_without(
     let mut cands: Vec<(f32, u32)> = Vec::new();
     for &(list, _) in ranked.iter().take(nprobe) {
         let centroid = &f.centroids[list];
-        let ptc = rotation.apply(centroid);
         let prep = rabitq::prepare_query(
             f.metric,
             &q,
             &ptq,
             centroid,
-            &ptc,
+            &f.rotated[list],
             f.seed,
             list as u32,
         );
@@ -1183,6 +1207,27 @@ fn a_resumed_scan_gets_the_hits_of_a_naive_scan_at_every_probe_count_and_pool()
     );
 }
 
+/// Far from the origin for their width, the lists' rotated centroids
+/// are off by enough to change what a scan finds: calibration counts
+/// with them as a scan reads them.
+#[test]
+fn calibration_reads_a_rotated_centroid_as_a_scan_does() {
+    let weak = MixtureSpec {
+        noise_norm: 2.0,
+        ..spec(32, 40)
+    };
+    let mut data = tk::mixture(&weak, 1_200, 0, 0x5CA8);
+    data.vectors
+        .iter_mut()
+        .flatten()
+        .for_each(|x| *x += 1_000.0);
+    let f = fixture_of(data.vectors, Vec::new(), 35, Metric::L2);
+
+    let imperfect = assert_sweep_is_naive(&f, &[], &[10, 12, 100]);
+
+    assert!(imperfect > 0, "premise: a scan misses rows");
+}
+
 /// A dead row is scanned and ranked as any other, but no query's
 /// true neighbour.
 #[test]
@@ -1557,6 +1602,7 @@ fn without_row(
         vectors,
         queries: Vec::new(),
         centroids: f.centroids.clone(),
+        rotated: f.rotated.clone(),
         grouping: Grouping::cut(
             &f.centroids,
             f.grouping.sizes.clone(),
@@ -2333,7 +2379,7 @@ fn places_at_once_fit_the_bytes() {
 /// the nearest groups' first, empty lists left out.
 #[test]
 fn calibration_ranks_the_lists_as_a_scan() {
-    use crate::engine::cache::{Directory, Ranking, Shape};
+    use crate::engine::cache::Ranking;
 
     for metric in [Metric::L2, Metric::Ip] {
         let mut f = mixture_fixture(32, 1_200, 160, metric);

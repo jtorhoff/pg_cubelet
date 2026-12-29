@@ -271,8 +271,9 @@ fn split_rows(oid: pg_sys::Oid) -> usize {
     tids.len()
 }
 
-/// Splits, then checks each row is in one list, every list within
-/// the bound, the probe count, recall, and that a cleanup past the
+/// Splits, then checks each row is in one list, encoded about the
+/// centroid the directory holds, every list within the bound, the
+/// probe count, recall, and that a cleanup past the
 /// stamp frees the retired pages and no row. Returns the split's
 /// outcome.
 fn split_and_check(
@@ -295,6 +296,18 @@ fn split_and_check(
     assert!(!state.interrupted);
     assert!(state.recycle.is_some(), "the retired chains wait");
     assert_eq!(split_rows(oid), vectors.len(), "every row listed");
+    let metric = [RQ_L2, RQ_COSINE, RQ_IP]
+        .into_iter()
+        .find(|metric| metric.opclass == case.opclass)
+        .expect("one of the opclasses");
+    rq_assert_pages_hold_reference_codes(
+        &case.index(),
+        case.table,
+        metric,
+        case.tenant.is_some(),
+        100,
+        &[],
+    );
     let bound = crate::engine::split::split_bound(
         vectors.len() as u64,
         before.total_vectors,
