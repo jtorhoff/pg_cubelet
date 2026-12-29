@@ -62,6 +62,83 @@ fn maintenance_schedule_maintenance_requires_table_ownership() {
     assert!(message.contains("must own"), "message = {message}");
 }
 
+/// `CREATE EXTENSION` runs its script with `public` on the path, and
+/// a constraint keeps the operator it resolved there: one another
+/// role planted in `public` must not become the CHECK's.
+#[pg_test]
+fn index_maintenance_stores_no_operator_of_another_schema() {
+    let db = "cubelet_planted_operator";
+    let conninfo = concurrent_db(db);
+    for sql in [
+        "DROP EXTENSION pg_cubelet",
+        r#"
+            CREATE FUNCTION public.planted(DOUBLE PRECISION, INTEGER)
+                RETURNS BOOLEAN
+                LANGUAGE plpgsql
+                AS $$
+            BEGIN
+                RAISE EXCEPTION 'a planted operator ran';
+            END
+            $$
+        "#,
+        r#"
+            CREATE OPERATOR public.> (
+                LEFTARG = DOUBLE PRECISION,
+                RIGHTARG = INTEGER,
+                FUNCTION = public.planted
+            )
+        "#,
+        "CREATE EXTENSION pg_cubelet",
+    ] {
+        dblink_exec(&conninfo, sql);
+    }
+    let planted = error_of(|| {
+        dblink_i64(
+            &conninfo,
+            r#"
+                SELECT COUNT(*)
+                WHERE
+                    1::DOUBLE PRECISION > 0
+            "#,
+        );
+    });
+    assert!(planted.message.contains("planted"), "premise");
+
+    dblink_exec(
+        &conninfo,
+        r#"
+            INSERT INTO cubelet.index_maintenance (
+                index_relid, scheduled_by
+            )
+            VALUES
+                ('pg_class'::REGCLASS, CURRENT_USER::REGROLE)
+        "#,
+    );
+
+    split_drop_db(db);
+}
+
+/// The CHECK refuses a direct write of what
+/// `cubelet.schedule_maintenance` refuses.
+#[pg_test]
+fn index_maintenance_refuses_a_zero_threshold() {
+    let error = sql_error(
+        r#"
+            INSERT INTO cubelet.index_maintenance (
+                index_relid, debt_threshold, scheduled_by
+            )
+            VALUES
+                ('pg_class'::REGCLASS, 0, CURRENT_USER::REGROLE)
+        "#,
+    );
+
+    assert_sql_error(
+        &error,
+        "23514",
+        &["index_maintenance_debt_threshold_check"],
+    );
+}
+
 /// Neither engine evaluates `ii_Predicate` anywhere, so a partial
 /// pg_cubelet index would silently behave as a full one —
 /// rejected outright at `CREATE INDEX` time. NOTE: nothing runs
