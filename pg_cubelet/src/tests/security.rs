@@ -464,3 +464,98 @@ fn metapage_read_rejects_corrupt_n_lists() {
         "message = {message}"
     );
 }
+
+/// Plants, in the first schema of the `search_path`, operators for
+/// exactly the types of `oid = regclass` and `'...' || oid`, which
+/// `pg_catalog` has only through a cast: unpinned, a query of a
+/// superuser's would run them. Each raises.
+fn plant_operators() {
+    run_sql(
+        r#"
+            CREATE FUNCTION planted(OID, REGCLASS) RETURNS BOOLEAN
+                LANGUAGE plpgsql
+                AS $$
+            BEGIN
+                RAISE EXCEPTION 'a planted operator ran';
+            END
+            $$;
+
+            CREATE FUNCTION planted(OID, OID) RETURNS TEXT
+                LANGUAGE plpgsql
+                AS $$
+            BEGIN
+                RAISE EXCEPTION 'a planted operator ran';
+            END
+            $$;
+
+            CREATE OPERATOR = (
+                LEFTARG = OID,
+                RIGHTARG = REGCLASS,
+                FUNCTION = planted
+            );
+
+            CREATE OPERATOR || (
+                LEFTARG = OID,
+                RIGHTARG = OID,
+                FUNCTION = planted
+            );
+        "#,
+    );
+}
+
+/// `cubelet.doctor()` runs no operator of another role's, for a
+/// parked schedule and for one whose index is gone, and leaves the
+/// caller's `search_path` as it was.
+#[pg_test]
+fn doctor_runs_no_operator_on_the_callers_search_path() {
+    am_format_native("doctor_path", false);
+    run_sql("SELECT cubelet.schedule_maintenance('doctor_path_idx')");
+    run_sql(
+        r#"
+            INSERT INTO cubelet.index_maintenance (
+                index_relid, scheduled_by
+            )
+            VALUES
+                (4294967295::OID::REGCLASS, CURRENT_USER::REGROLE);
+
+            UPDATE cubelet.index_maintenance
+            SET
+                queue_parked = TRUE
+        "#,
+    );
+    plant_operators();
+    let planted = error_of(|| {
+        run_sql(
+            r#"
+                SELECT oid = 'pg_class'::REGCLASS
+                FROM pg_class
+            "#,
+        )
+    });
+    assert!(planted.message.contains("planted"), "premise");
+    let path = || Spi::get_one::<String>("SHOW search_path");
+    let before = path();
+
+    let (status, detail, _) =
+        doctor_check(&doctor_rows(), "maintenance");
+
+    assert_eq!(status, "fail", "{detail}");
+    assert!(detail.contains("public.doctor_path_idx"), "{detail}");
+    assert!(detail.contains("<dropped:4294967295>"), "{detail}");
+    assert_eq!(path(), before);
+}
+
+/// Nor does `cubelet._install_opclasses()`, run by hand.
+#[pg_test]
+fn install_opclasses_runs_no_operator_on_the_callers_search_path() {
+    create_extension_vector();
+    let before = cubelet_opclasses();
+    drop_opclass("vector_l2_ops");
+    plant_operators();
+
+    run_sql("SELECT cubelet._install_opclasses()");
+
+    run_sql("DROP OPERATOR = (OID, REGCLASS)");
+    run_sql("DROP OPERATOR || (OID, OID)");
+    assert_eq!(cubelet_opclasses(), before);
+}

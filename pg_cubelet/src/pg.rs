@@ -185,6 +185,28 @@ pub(crate) unsafe fn count_index_scan(index: pg_sys::Relation) {
     }
 }
 
+/// Runs `body` with `search_path` set to `pg_catalog, pg_temp`. For
+/// a function a superuser calls: an operator another role made in
+/// a schema on the caller's path, for exactly the types of one of our
+/// queries, would run in place of the built-in one.
+pub(crate) fn with_safe_search_path<T>(
+    body: impl FnOnce() -> T
+) -> T {
+    // SAFETY: backend state, set back below; an error in `body` has
+    // the (sub)transaction's abort set it back.
+    let nest = unsafe {
+        let nest = pg_sys::NewGUCNestLevel();
+        pg_sys::RestrictSearchPath();
+
+        nest
+    };
+    let out = body();
+    // SAFETY: as above.
+    unsafe { pg_sys::AtEOXact_GUC(false, nest) };
+
+    out
+}
+
 /// Runs `body` as `owner` under the restrictions a build puts on
 /// what it calls (`index_build`): the worker is a superuser, and
 /// `body` may run a view's functions.
@@ -195,23 +217,16 @@ pub(crate) fn as_table_owner<T>(
     let (mut user, mut context) = (pg_sys::InvalidOid, 0);
     // SAFETY: backend state, set back below; an error in `body` has
     // the (sub)transaction's abort set it back.
-    let nest = unsafe {
+    unsafe {
         pg_sys::GetUserIdAndSecContext(&mut user, &mut context);
         pg_sys::SetUserIdAndSecContext(
             owner,
             context | pg_sys::SECURITY_RESTRICTED_OPERATION as i32,
         );
-        let nest = pg_sys::NewGUCNestLevel();
-        pg_sys::RestrictSearchPath();
-
-        nest
-    };
-    let out = body();
-    // SAFETY: as above.
-    unsafe {
-        pg_sys::AtEOXact_GUC(false, nest);
-        pg_sys::SetUserIdAndSecContext(user, context);
     }
+    let out = with_safe_search_path(body);
+    // SAFETY: as above.
+    unsafe { pg_sys::SetUserIdAndSecContext(user, context) };
 
     out
 }

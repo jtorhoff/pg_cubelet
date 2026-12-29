@@ -60,6 +60,10 @@ fn fail(
 }
 
 pub(crate) fn doctor() -> Vec<DoctorRow> {
+    crate::pg::with_safe_search_path(checks)
+}
+
+fn checks() -> Vec<DoctorRow> {
     let mut rows = vec![version_check(
         env!("CARGO_PKG_VERSION"),
         extension_version("pg_cubelet"),
