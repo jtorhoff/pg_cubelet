@@ -866,19 +866,20 @@ fn rabitq_reindex_with_a_new_seed_refreshes_the_cached_rotation_state()
     );
 }
 
-/// The widest column the native engine takes (a centroid must fit
-/// one page: 2,037 dimensions, D = 2,048, 256-byte codes)
+/// The widest column the native engine takes (a block of codes
+/// must fit a page with a filter column: 3,776 dimensions, 472-byte
+/// codes)
 /// builds, stores the reference codes and answers.
 #[pg_test]
 fn rabitq_max_dimension_builds_and_scans() {
     install_am_opclasses();
-    let dim = crate::engine::pages::max_centroid_dimension();
+    let dim = crate::engine::pages::max_dimension();
     assert!(
         dim > 2000,
         "the page-derived cap this test is named after: {dim}"
     );
     let table = "rq_maxdim";
-    // Not `rq_table`: a 2,037-d row cannot be STORAGE PLAIN, the
+    // Not `rq_table`: a 3,776-d row cannot be STORAGE PLAIN, the
     // vector is TOASTed.
     run_fmt(
         r#"
@@ -925,8 +926,8 @@ fn rabitq_max_dimension_builds_and_scans() {
             .expect("a record")
             .bits
             .len(),
-        2048 / 64,
-        "D = 2,048 bits"
+        3776 / 64,
+        "D = 3,776 bits"
     );
 
     let queries: Vec<String> =

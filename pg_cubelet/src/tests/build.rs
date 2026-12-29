@@ -1536,7 +1536,7 @@ fn a_build_in_batches_trains_as_its_batches_do() {
                 );
             }
             assert!(
-                built.centroids == want,
+                built.centroids == as_stored(&want),
                 "{column} {ops}, {grouped_from}, {parallelism}"
             );
             Spi::run(&format_sql(
@@ -1779,7 +1779,7 @@ fn an_e3m4_build_trains_as_its_rounded_sample_does() {
             TEST_NEVER_HOLD.set(false);
             assert_eq!(
                 rq_decode("e3m4_oracle_idx", false).centroids,
-                want.centroids,
+                as_stored(&want.centroids),
                 "{column} {ops}, streamed {never_hold}"
             );
             Spi::run("DROP INDEX e3m4_oracle_idx").expect("drop");
@@ -3855,4 +3855,86 @@ fn the_filter_values_sort_stops_at_temp_file_limit() {
         &["sort stopped", "temp_file_limit"],
     );
     assert_sql_hint(&error, "SET temp_file_limit = -1");
+}
+
+/// A build warns where the centroids' rounding blurs the lists: rows
+/// far from the origin for the lists' width, or with one component
+/// far larger than the rest, even where that puts every row in one
+/// list, all as far from its centroid. Not for rows near the origin.
+#[pg_test]
+fn a_build_warns_of_lists_far_from_the_origin_for_their_width() {
+    install_am_opclasses();
+    let near = deterministic_clustered_vectors(401, 1_000, 16, 8);
+    let moved = |by: &dyn Fn(usize) -> f32| -> Vec<Vec<f32>> {
+        let shift = |(i, x): (usize, &f32)| x + by(i);
+
+        near.iter()
+            .map(|v| v.iter().enumerate().map(shift).collect())
+            .collect()
+    };
+    let all = moved(&|_| 100_000.0);
+    let one = moved(&|i| {
+        if i == 0 {
+            1_000_000.0
+        } else {
+            0.0
+        }
+    });
+    let unit: Vec<Vec<f32>> =
+        deterministic_clustered_vectors(409, 1_000, 768, 8)
+            .iter()
+            .map(|v| tk::unit_f32(v))
+            .collect();
+    let blurred: Vec<Vec<f32>> = unit
+        .iter()
+        .map(|v| v.iter().copied().chain([10_000.0]).collect())
+        .collect();
+    for (table, vectors, warned) in [
+        ("far_near", &near, false),
+        ("far_unit", &unit, false),
+        ("far_all", &all, true),
+        ("far_one", &one, true),
+        ("far_blurred", &blurred, true),
+    ] {
+        run_fmt(
+            r#"
+                CREATE TABLE %I (
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR(%L)
+                )
+            "#,
+            &[&table, &vectors[0].len()],
+        );
+        bulk_insert_vectors(table, vectors);
+        let index = format!("{table}_idx");
+
+        let (_, warnings) = capture_warnings(|| {
+            run_fmt(
+                r#"
+                    CREATE INDEX %I ON %I
+                    USING cubelet (embedding vector_l2_ops)
+                    WITH (
+                        n_lists = 8,
+                        small_n_threshold = 100,
+                        seed = 7
+                    )
+                "#,
+                &[&index, &table],
+            )
+        });
+
+        let far: Vec<&String> = warnings
+            .iter()
+            .filter(|w| w.contains("far from the origin"))
+            .collect();
+        assert_eq!(
+            far.len(),
+            usize::from(warned),
+            "{table}: {far:?}"
+        );
+        if table == "far_blurred" {
+            let longest = split_longest(split_oid(&index));
+            assert_eq!(longest, 1_000, "premise: one list has all");
+        }
+    }
 }

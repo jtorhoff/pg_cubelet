@@ -15,20 +15,21 @@ fn dir_page_count_matches_naive_division() {
     assert_eq!(dir_page_count(10 * per_page, 8), 10);
 }
 
-/// Pages of `usable` bytes: a 12-byte header, then entries of `dim`
-/// f32s, a list head and a chain id. At 8 dimensions an entry is
-/// 40 bytes, so 132 bytes hold 3 and 131 hold 2.
+/// Pages of `usable` bytes: a 12-byte header, then entries of two
+/// bytes a dimension, a scale, a list head and a chain id. At 8
+/// dimensions an entry is 28 bytes, so 96 bytes hold 3 and 95 hold
+/// 2.
 #[test]
 fn dir_page_count_within_counts_whole_entries_after_the_header() {
     for (n_lists, usable, pages) in [
-        (0, 132, 1),
-        (1, 132, 1),
-        (3, 132, 1),
-        (4, 132, 2),
-        (6, 132, 2),
-        (3, 131, 2),
-        (1, 52, 1),
-        (2, 52, 2),
+        (0, 96, 1),
+        (1, 96, 1),
+        (3, 96, 1),
+        (4, 96, 2),
+        (6, 96, 2),
+        (3, 95, 2),
+        (1, 40, 1),
+        (2, 40, 2),
     ] {
         assert_eq!(
             dir_page_count_within(n_lists, 8, usable),
@@ -36,8 +37,8 @@ fn dir_page_count_within_counts_whole_entries_after_the_header() {
             "{n_lists} lists in {usable} bytes"
         );
     }
-    // 8,168 bytes: two 768-d entries a page.
-    assert_eq!(dir_page_count_within(1000, 768, USABLE), 500);
+    // 8,168 bytes: five 768-d entries a page.
+    assert_eq!(dir_page_count_within(1000, 768, USABLE), 200);
 }
 
 #[test]
@@ -243,7 +244,7 @@ fn layout_arrays_sit_at_a_full_pages_offsets_whatever_the_count() {
 #[test]
 fn a_full_page_fits_and_one_more_record_does_not_at_every_supported_dimension()
  {
-    for dim in (256..=2048usize).step_by(64) {
+    for dim in (256..=max_dimension()).step_by(64) {
         for has_filter in [false, true] {
             let geo =
                 Geometry::new(Format::CURRENT, dim / 8, has_filter);
@@ -261,11 +262,14 @@ fn a_full_page_fits_and_one_more_record_does_not_at_every_supported_dimension()
             );
         }
     }
-    let engine_max = padded_dim(max_centroid_dimension());
-    assert!(
-        engine_max <= 2048,
-        "the largest padded dimension is {engine_max}"
-    );
+    // The largest dimension is the last to fit a block and a filter.
+    let max = max_dimension();
+    assert_eq!((max, padded_dim(max)), (3_776, 3_776));
+    let fits = |dim: usize| {
+        Geometry::new(Format::CURRENT, dim / 8, true).capacity >= 16
+    };
+    assert!(fits(max) && !fits(max + 64));
+    assert_eq!(dir_entries_per_page(max), 1);
 }
 
 #[test]
@@ -973,7 +977,7 @@ fn dir_page_parse_survives_random_and_mutated_pages() {
     let mut rng = Rng::new(0xD1F);
     let (mut parsed_ok, mut refused) = (0usize, 0usize);
     for round in 0..10_000 {
-        let dim = [1usize, 8, 128, 768, 2037][rng.below(5)];
+        let dim = [1usize, 8, 128, 768, 3776][rng.below(5)];
         let entry = dir_entry_size(dim);
         let capacity = (USABLE - DIR_HEADER_SIZE) / entry;
         let mut page = Box::new(Page([0; 8192]));

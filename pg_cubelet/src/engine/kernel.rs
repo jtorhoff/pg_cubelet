@@ -1978,8 +1978,7 @@ mod block_tests {
                 }
             }
         }
-        // The widest block a page holds (D = 2,048) and one a 16-bit
-        // sum could not.
+        // D = 2,048, and more rows than a 16-bit sum could take.
         assert_eq!(
             run(Isa::Scalar, &[63; 256 * 32], &[0xFF; 256 * 16], 16)
                 [0],

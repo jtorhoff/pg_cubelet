@@ -26,7 +26,7 @@ use super::{
     kernel::Kernel,
     metapage::Format,
     metric::{Metric, exact_distance},
-    pages::{Geometry, ListPage},
+    pages::{Geometry, ListPage, Packed},
     rng::{SplitMix64, domain},
     rotation::Rotation,
     scorer::Scorer,
@@ -1166,8 +1166,11 @@ impl<'a> Sweep<'a> {
                     .filter(|p| (first..end).contains(&p.1));
                 let mut ptc: Option<Vec<f32>> = None;
                 for &(_, q, position) in mine {
+                    // As a scan reads it (`cache::Directory`).
                     let ptc = ptc.get_or_insert_with(|| {
-                        rotation.apply(&centroids[list as usize])
+                        let centroid = &centroids[list as usize];
+
+                        Packed::of(&rotation.apply(centroid)).vector()
                     });
                     let state = &mut states[q - first];
                     state.scorer.prepare(

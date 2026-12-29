@@ -2,7 +2,7 @@
 //! fields mean is in the parent module.
 
 /// The payload's layout tag, its first word.
-pub(super) const META_TAG: u32 = 7;
+pub(super) const META_TAG: u32 = 8;
 /// Offset of the `format_version` word in the metapage payload: the
 /// last of its 120 bytes.
 pub(crate) const FORMAT_OFFSET: usize = 116;

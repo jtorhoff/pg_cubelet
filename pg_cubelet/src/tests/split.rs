@@ -271,7 +271,8 @@ fn split_rows(oid: pg_sys::Oid) -> usize {
     tids.len()
 }
 
-/// Splits, then checks each row is in one list, every list within
+/// Splits, then checks each row is in one list, a sample of them
+/// encoded about the centroid the directory holds, every list within
 /// the bound, the probe count, recall, and that a cleanup past the
 /// stamp frees the retired pages and no row. Returns the split's
 /// outcome.
@@ -295,6 +296,18 @@ fn split_and_check(
     assert!(!state.interrupted);
     assert!(state.recycle.is_some(), "the retired chains wait");
     assert_eq!(split_rows(oid), vectors.len(), "every row listed");
+    let metric = [RQ_L2, RQ_COSINE, RQ_IP]
+        .into_iter()
+        .find(|metric| metric.opclass == case.opclass)
+        .expect("one of the opclasses");
+    rq_assert_pages_hold_reference_codes(
+        &case.index(),
+        case.table,
+        metric,
+        case.tenant.is_some(),
+        100,
+        &[],
+    );
     let bound = crate::engine::split::split_bound(
         vectors.len() as u64,
         before.total_vectors,
@@ -438,14 +451,15 @@ fn a_filtered_index_keeps_its_filter_values_through_a_split() {
     .unwrap();
 }
 
-/// At 960 dimensions a directory page holds two entries: splits
+/// At 1,408 dimensions a directory page holds two entries: splits
 /// append directory pages and replace entries on earlier ones, every
 /// way a publish writes the directory.
 #[pg_test]
 fn splits_grow_a_directory_of_two_entries_a_page() {
     install_am_opclasses();
-    assert_eq!(crate::engine::pages::dir_entries_per_page(960), 2);
-    let vectors = deterministic_clustered_vectors(19, 1_600, 960, 16);
+    assert_eq!(crate::engine::pages::dir_entries_per_page(1_408), 2);
+    let vectors =
+        deterministic_clustered_vectors(19, 1_600, 1_408, 16);
     let case = SplitCase {
         built: 200,
         ..SplitCase::new("split_wide")

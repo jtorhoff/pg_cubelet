@@ -203,9 +203,9 @@ pub(crate) static BUILD_PARALLELISM: GucSetting<i32> =
 
 /// `SHOW cubelet.build_work_mem`'s default, in kB: the most a build
 /// holds (`engine::build`). 256 MB fits a full batch of the
-/// k-means sample held as E3M4 at 1,000 lists for any column an
-/// index takes (250 MB at 2,000 dimensions, with the sample's draw
-/// and sort); more lists make a batch smaller.
+/// k-means sample held as E3M4 at 1,000 lists of up to about 1,800
+/// dimensions, with the sample's draw and sort; more lists or
+/// dimensions make a batch smaller.
 pub(crate) static BUILD_WORK_MEM: GucSetting<i32> =
     GucSetting::<i32>::new(DEFAULT_BUILD_WORK_MEM);
 

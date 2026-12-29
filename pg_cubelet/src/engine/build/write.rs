@@ -11,7 +11,7 @@ use crate::engine::{
         self, Fallback, Format, INVALID_BLOCK, MetaPage,
         QueriesSource,
     },
-    pages::{self, ListBody},
+    pages::{self, ListBody, Packed},
     sorter::Records,
     stats::FilterStats,
 };
@@ -22,6 +22,7 @@ use crate::engine::chain::{Walker, place_of};
 use super::{
     BuildCtx, Encoded, Trained, Written,
     phases::{Phase, Phases},
+    report::report_far_lists,
 };
 
 /// Returns each list's head block (`INVALID_BLOCK` if it has no
@@ -152,12 +153,12 @@ pub(super) fn write_index(
         write_page(idx, &stats.page_body());
     }
     directory.write(
-        &trained.grouping.centers,
-        &km.centroids,
+        &trained.centers,
+        &trained.centroids,
         &heads,
         |body| write_page(idx, body),
     );
-    write_lists(
+    let widths = write_lists(
         idx,
         &mut records,
         &heads,
@@ -171,6 +172,7 @@ pub(super) fn write_index(
         phases,
     );
     drop(records);
+    report_far_lists(&km.centroids, &counts, &widths);
     phases.end();
 
     Written {
@@ -220,7 +222,7 @@ pub(crate) fn empty_index(built: &MetaPage) -> Vec<Vec<u8>> {
         let none = FilterStats::from_sorted(std::iter::empty(), 0);
         out.push(none.page_body());
     }
-    let zero = [vec![0.0; dim]];
+    let zero = [Packed::of(&vec![0.0; dim])];
     directory
         .write(&zero, &zero, &heads, |body| out.push(body.to_vec()));
     out.push(
@@ -240,7 +242,8 @@ fn chain_id(list: usize) -> u32 {
 
 /// Writes each list's chain from `records`, which come list by list
 /// (`counts[l]` for list `l`), `lengths[l]` pages from `heads[l]`:
-/// the pages the directory names and calibration reads.
+/// the pages the directory names and calibration reads. Returns each
+/// list's rows' mean distance from the centroid.
 fn write_lists(
     index: Index,
     records: &mut Records,
@@ -249,8 +252,9 @@ fn write_lists(
     geometry: &pages::Geometry,
     lengths: &[u32],
     phases: &Phases,
-) {
+) -> Vec<f64> {
     let capacity = geometry.capacity;
+    let mut widths = vec![0.0; counts.len()];
     let mut written = 0u64;
     for (list, (&head, &count)) in
         heads.iter().zip(counts).enumerate()
@@ -280,6 +284,8 @@ fn write_lists(
                          inside list {list}"
                     );
                 }
+                widths[list] +=
+                    f64::from(record.rnorm) / count as f64;
                 body.push(&record);
             }
             // The list's pages are sequential from `head` (module
@@ -301,6 +307,8 @@ fn write_lists(
             "pg_cubelet: the build's sort holds more records"
         );
     }
+
+    widths
 }
 
 /// Where a build puts the centroid directory (`pages` module docs):
@@ -358,8 +366,8 @@ impl DirLayout {
     /// Hands each page's body to `write`, in block order.
     fn write(
         &self,
-        centers: &[Vec<f32>],
-        centroids: &[Vec<f32>],
+        centers: &[Packed],
+        centroids: &[Packed],
         list_heads: &[u32],
         mut write: impl FnMut(&[u8]),
     ) {
@@ -463,16 +471,12 @@ pub(crate) fn test_overwrite_directory_entry(
     let (dir, slot) = place_of(&blocks, entry_idx).expect("an entry");
     let offset =
         pages::DIR_HEADER_SIZE + slot * pages::dir_entry_size(dim);
+    let mut entry = Packed::of(centroid).bytes().to_vec();
+    entry.extend_from_slice(&list_head.to_le_bytes());
     let mut page = index.read(dir.block, buffer::Lock::Exclusive);
     buffer::write(index, [(&mut page, Image::Delta)], |[image]| {
-        let contents = image.contents_mut();
-        for (i, &f) in centroid.iter().enumerate() {
-            let at = offset + i * 4;
-            contents[at..at + 4].copy_from_slice(&f.to_le_bytes());
-        }
-        let at = offset + dim * 4;
-        contents[at..at + 4]
-            .copy_from_slice(&list_head.to_le_bytes());
+        image.contents_mut()[offset..offset + entry.len()]
+            .copy_from_slice(&entry);
     });
     drop(page);
     index.invalidate_relcache();

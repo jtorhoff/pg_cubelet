@@ -3,9 +3,9 @@
 //! two-mode filtered scan needs.
 //!
 //! **The layout tag is checked first**: a metapage's first 4 bytes
-//! are a `u32` tag, and only [`MetaPageRaw`] (`layout`, tag 7) is
+//! are a `u32` tag, and only [`MetaPageRaw`] (`layout`, tag 8) is
 //! decoded. Any other tag — pg_pinecone's 2 and 3, a development
-//! build's 4 to 6, a corrupt page — is a clear `ERROR` naming
+//! build's 4 to 7, a corrupt page — is a clear `ERROR` naming
 //! REINDEX rather than a guess.
 //!
 //! ## Format version
@@ -841,10 +841,10 @@ fn stats_place_problem(meta: &MetaPage) -> Option<String> {
 
 /// What is wrong with `meta`'s bounded fields, if anything.
 fn untrusted_field_problem(meta: &MetaPage) -> Option<String> {
-    let max_dim = super::pages::max_centroid_dimension() as u32;
+    let max_dim = super::pages::max_dimension() as u32;
     if meta.dim > max_dim {
         return Some(format!(
-            "dim {} exceeds the maximum centroid dimension {max_dim}",
+            "dim {} exceeds the maximum dimension {max_dim}",
             meta.dim
         ));
     }

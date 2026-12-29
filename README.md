@@ -17,7 +17,7 @@ network access.
   rescores all of them, so the result is exact.
 - **pgvector compatible**: index existing `vector` and `halfvec` columns as they are, with pgvector's
   distance operators and operator classes of the same names: `vector_cosine_ops`, `vector_l2_ops` and
-  `vector_ip_ops` (`halfvec_..._ops` for `halfvec`). Up to 2,037 dimensions.
+  `vector_ip_ops` (`halfvec_..._ops` for `halfvec`). Up to 3,776 dimensions.
 - **Maintenance built in**: inserts join the nearest list, and `VACUUM` splits lists that have grown too
   long. An optional background worker looks after scheduled indexes: it measures again how many lists a
   search needs as new rows come in, rebuilds an index at a few sizes as it grows, and warns when another
@@ -87,13 +87,44 @@ refer to the [papers](#papers); the [SQL reference](docs/reference.md) has the s
 - **Metapage**: the index's parameters, its random seed and its calibrated search defaults.
 - **Filter statistics**: one page with the counts of the most frequent filter values, if the index has a filter
   column.
-- **Centroid directory**: the lists in groups of close ones, on two levels of pages: each group's center, then the
-  centroid and first page of each of its lists. An index built with fewer than 1,000 lists has a single group.
-  In memory, sessions share one copy of a directory of 1 MB or more, where
-  [shared memory allows](docs/reference.md#memory-of-the-centroid-directory).
+- **Centroid directory**: where each list is and what its centroid is, with the lists in
+  [groups](#the-centroid-directory-and-its-groups).
 - **List pages**: a record for each row, with its code, four correction terms, its location in the table and its
   filter value, if any. At 768 dimensions a record is 116 bytes (125 with a filter column), against about 3 KB
   for the `vector` itself.
+
+### The centroid directory and its groups
+
+Finding the lists nearest a vector means comparing it with centroids, and a large index has thousands of them. So
+the directory is a tree of two levels [12, 13]: it keeps lists with close centroids together in a group, and gives
+each group a center.
+
+```
+metapage ─> center pages             directory pages, a chain a group       list pages, a chain a list
+
+            center of group 1 ─────> centroid of list 1 ──────────────────> codes of its rows
+                                     centroid of list 2 ──────────────────> ...
+            center of group 2 ─────> centroid of list 3 ──────────────────> ...
+            ...                      ...
+```
+
+- **Finding lists**: the vector is compared with every group's center first, then only with the centroids in the
+  nearest groups: 64 of them for a search, 16 for an insert. 100 million rows get 10,000 lists in 200 groups of
+  about 50, so a search makes about 3,400 comparisons, not 10,000, and an insert about 1,000.
+- **When there are groups**: an index of 1,000 lists or more has about `2 * sqrt(lists)`. A smaller one has a single
+  group, and compares every centroid. So does a search of an index of up to 64 groups.
+- **What it costs**: the nearest list can lie in a group that is not among the nearest. Calibration searches by groups
+  too, so the number of lists to probe makes up for it.
+- **Stored centroids**: a centroid or center takes two bytes a dimension, two 8-bit floats [5], the second for what
+  the first rounds away. Rows are assigned to and encoded against the centroid as stored, so the rounding hardly
+  affects their codes. A centroid must fit one page, and so must 16 codes, which limits an index to 3,776
+  dimensions.
+- **In memory**: sessions read the directory once and compare centroids there, as 32-bit floats. They share one copy
+  if it takes 1 MB or more, where [shared memory allows](docs/reference.md#memory-of-the-centroid-directory).
+- **As the index grows**: a list that `VACUUM` splits leaves both halves in its group, so groups fill up. Once they are
+  about twice as crowded as even ones, or a single group reaches 1,000 lists, `VACUUM` groups the lists anew: it
+  writes a new directory beside the old one and switches to it in one step. No row moves, and searches and inserts
+  go on meanwhile.
 
 ### Build
 
@@ -104,10 +135,10 @@ refer to the [papers](#papers); the [SQL reference](docs/reference.md) has the s
    iteration compares a row only with the centroids that moved far enough to have become its nearest: the triangle
    inequality rules out the rest [8, 9]. Cosine indexes use spherical k-means [10]. Inner-product indexes cluster by
    L2, a simpler variant of [11], as the centroid with the largest norm would otherwise attract most rows.
-3. **Assign.** Each row joins the list of its nearest centroid. From 1,000 lists on, the centroids are themselves
-   clustered into about `2 * sqrt(lists)` groups, and a row is compared only with those in its 16 nearest groups
-   [12, 13]. This is much faster, but can miss the nearest centroid. The index keeps the groups for inserts and
-   searches.
+3. **Group and assign.** From 1,000 lists on, the centroids are themselves clustered into the directory's
+   [groups](#the-centroid-directory-and-its-groups). Each row joins the list of its nearest centroid, looked for in
+   its 16 nearest groups. This is much faster than comparing every centroid, but misses the nearest for some rows:
+   about 1.5% of them at 10,000 lists.
 4. **Encode.** The row's offset from its centroid is padded with zeros to a multiple of 64 dimensions (at least 256)
    and randomly rotated. The signs of the result are the row's code [2]. The rotation is four rounds of random
    signs, 64-point Walsh-Hadamard transforms [14] and a permutation, after [15, 16, 17]. It is not stored, but
@@ -124,8 +155,9 @@ uncalibrated defaults until a rebuild.
 
 ### Search
 
-1. **Pick lists.** The lists whose centroids are nearest the query are probed. With more than 64 groups, only the
-   centroids in the 64 nearest are compared [12, 13], unless those hold too few lists. Searches that filter on the
+1. **Pick lists.** The lists whose centroids are nearest the query are probed. With more than 64
+   [groups](#the-centroid-directory-and-its-groups), only the centroids in the 64 nearest are compared, unless those
+   hold too few lists. Searches that filter on the
    filter column or go on past the first batch, and all under `relaxed_order` or `strict_order`
    (`cubelet.iterative_scan`), compare every centroid.
 2. **Score codes.** The query is rotated like the rows and quantized to 4 bits per dimension, with random rounding.
@@ -151,7 +183,7 @@ rescores up to 1,000 rows by default.
 - **`VACUUM`** removes dead rows and splits a list over 1.5 times its expected length in two, by 2-means with k-means++
   seeding [20]. This is the split step of SPFresh [21], without its reassignment of rows in neighboring lists. The
   default number of lists to probe grows with the square root of the number of lists. From 1,000 lists on, `VACUUM`
-  also groups the lists anew once splits have made the groups about twice as crowded as even ones.
+  also [groups the lists anew](#the-centroid-directory-and-its-groups) once splits have crowded the groups.
 - **Recalibration**: rows unlike those the index was built on lower its recall. `cubelet.recalibrate()` measures again
   how many lists to probe for the target recall, without a rebuild.
 - **Rebuild**: only a `REINDEX` clusters all rows anew. `cubelet.index_overread()` tests how much more a search reads

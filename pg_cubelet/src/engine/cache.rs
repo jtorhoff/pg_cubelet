@@ -44,6 +44,7 @@ use super::{
     distance, groups,
     metapage::{INVALID_BLOCK, MetaPage},
     metric::{Metric, exact_distance, l2_norm},
+    pages::{Packed, unpacked_by},
     rotation::Rotation,
 };
 
@@ -113,14 +114,23 @@ impl Shape {
     /// The `f32`s and the `u32`s a directory takes ([`Places`]);
     /// `None` past `usize`.
     pub(crate) fn words(&self) -> Option<(usize, usize)> {
-        let list = self.dim.checked_add(self.padded)?;
-        let lists = list.checked_add(1)?.checked_mul(self.lists)?;
+        // The centroid, its norm and its rotated copy's scale.
+        let values_each = self.dim.checked_add(2)?;
+        let lists = values_each.checked_mul(self.lists)?;
         let groups =
             self.dim.checked_add(1)?.checked_mul(self.groups)?;
-        let numbers =
-            self.lists.checked_mul(2)?.checked_add(self.groups)?;
+        // The first block, chain id and rotated centroid.
+        let numbers_each = self.rotated_words().checked_add(2)?;
+        let numbers = numbers_each
+            .checked_mul(self.lists)?
+            .checked_add(self.groups)?;
 
         Some((lists.checked_add(groups)?, numbers))
+    }
+
+    /// The `u32`s a rotated centroid's E3M4s take, two a float.
+    fn rotated_words(&self) -> usize {
+        self.padded.div_ceil(2)
     }
 
     pub(crate) fn bytes(&self) -> Option<usize> {
@@ -131,10 +141,7 @@ impl Shape {
 
     fn places(&self) -> Places {
         let Shape {
-            dim,
-            padded,
-            lists,
-            groups,
+            dim, lists, groups, ..
         } = *self;
         let center_norms = groups * dim;
         let centroids = center_norms + groups;
@@ -144,27 +151,28 @@ impl Shape {
             center_norms,
             centroids,
             norms,
-            rotated: norms + lists,
-            end: norms + lists + lists * padded,
+            scales: norms + lists,
             heads: groups,
             chains: groups + lists,
+            rotated: groups + 2 * lists,
         }
     }
 }
 
 /// Where a [`Directory`]'s arrays begin: among the `f32`s the
 /// centers, their norms, the centroids, their norms and the rotated
-/// centroids; among the `u32`s each group's first entry, then each
-/// list's first block and chain id. Not to change without the name of
+/// centroids' scales; among the `u32`s each group's first entry, each
+/// list's first block and chain id, then the rotated centroids' E3M4s
+/// ([`Packed`]). Not to change without the name of
 /// `engine::shared`'s table (`a_segments_layout_is_its_tables`).
 struct Places {
     center_norms: usize,
     centroids: usize,
     norms: usize,
-    rotated: usize,
-    end: usize,
+    scales: usize,
     heads: usize,
     chains: usize,
+    rotated: usize,
 }
 
 /// A [`Directory`]'s memory: [`Shape::words`] `f32`s and `u32`s, of
@@ -287,8 +295,8 @@ fn put_vector(
 
 /// An index's centroid directory: per entry the centroid, its norm,
 /// its list's first block and chain id, and the rotated centroid `P^T
-/// c` the per-list query prep subtracts; and the groups the entries
-/// lie in, a center and a first entry each.
+/// c` the per-list query prep subtracts, as E3M4s; and the groups
+/// the entries lie in, a center and a first entry each.
 pub(crate) struct Directory {
     shape: Shape,
     words: Box<dyn Words>,
@@ -410,14 +418,23 @@ impl Directory {
              for"
         ); // internal
         let Shape { dim, padded, .. } = self.shape;
+        let words = self.shape.rotated_words();
         let places = self.shape.places();
         let (values, numbers) = self.words.fill();
-        let (before, rotated) = values.split_at_mut(places.rotated);
+        let (before, scales) = values.split_at_mut(places.scales);
         let (vectors, norms) = before.split_at_mut(places.norms);
         let centroid_to =
             &mut vectors[places.centroids + i * dim..][..dim];
         put_vector(centroid, centroid_to, &mut norms[i]);
-        rotate(centroid_to, &mut rotated[i * padded..][..padded]);
+        let mut rotated = vec![0.0; padded];
+        rotate(centroid_to, &mut rotated);
+        let packed = Packed::of(&rotated);
+        let (codes, scale) = packed.parts();
+        scales[i] = scale;
+        let to = &mut numbers[places.rotated + i * words..][..words];
+        for (to, codes) in to.iter_mut().zip(codes.as_chunks().0) {
+            *to = u32::from_ne_bytes(*codes);
+        }
         numbers[places.heads + i] = head;
         numbers[places.chains + i] = chain_id;
         self.entries += 1;
@@ -430,7 +447,7 @@ impl Directory {
         Vectors {
             dim: self.shape.dim,
             values: &values[places.centroids..places.norms],
-            norms: &values[places.norms..places.rotated],
+            norms: &values[places.norms..places.scales],
         }
     }
 
@@ -486,17 +503,23 @@ impl Directory {
         self.centroids().at(i)
     }
 
-    /// Entry `i`'s rotated centroid, `D` floats.
+    /// Entry `i`'s rotated centroid, `D` floats, typically a 6,000th
+    /// of its length off (`pages::Packed`): far less than the query's
+    /// own rounding (`rabitq::prepare_query`), unless the list is far
+    /// from the origin for its width.
     pub(crate) fn rotated(
         &self,
         i: usize,
-    ) -> &[f32] {
-        let Shape { padded, .. } = self.shape;
+    ) -> Vec<f32> {
+        let words = self.shape.rotated_words();
         let places = self.shape.places();
-        let rotated =
-            &self.words.read().0[places.rotated..places.end];
+        let (values, numbers) = self.words.read();
+        let codes = &numbers[places.rotated + i * words..][..words];
+        // SAFETY: any four bytes of a `u32` are `u8`s, as `push`
+        // wrote them.
+        let (_, codes, _) = unsafe { codes.align_to::<u8>() };
 
-        &rotated[i * padded..(i + 1) * padded]
+        unpacked_by(codes, values[places.scales + i])
     }
 
     /// The first block of entry `i`'s list, `INVALID_BLOCK` if empty.
@@ -988,23 +1011,23 @@ mod tests {
             center_norms,
             centroids,
             norms,
-            rotated,
-            end,
+            scales,
             heads,
             chains,
+            rotated,
         } = shape.places();
 
         assert_eq!(
-            [center_norms, centroids, norms, rotated, end],
-            [6, 8, 23, 28, 48],
+            [center_norms, centroids, norms, scales],
+            [6, 8, 23, 28],
             "give engine::shared's TABLE_NAME a new version"
         );
         assert_eq!(
-            [heads, chains],
-            [2, 7],
+            [heads, chains, rotated],
+            [2, 7, 12],
             "give engine::shared's TABLE_NAME a new version"
         );
-        assert_eq!(shape.words(), Some((48, 12)), "to the last word");
+        assert_eq!(shape.words(), Some((33, 22)), "to the last word");
     }
 
     #[test]

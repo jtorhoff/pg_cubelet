@@ -9,6 +9,7 @@ use crate::engine::{
     heap::{IndexRow, ScanRange},
     kmeans::{self, KMeans, TrainConfig},
     metric::Metric,
+    pages::Packed,
     rebuild::Rebuild,
     rows::{Fit, Held, Sample},
     sorter::SampleRows,
@@ -47,14 +48,32 @@ pub(super) fn train(
     let mut km = km.unwrap_or_else(|| KMeans {
         centroids: vec![vec![0.0; ctx.dim_n]],
     });
-    let grouping = group_lists(ctx, &mut km);
+    let mut grouping = group_lists(ctx, &mut km);
+    let centroids = rounded(&mut km.centroids);
+    let centers = rounded(&mut grouping.centers);
 
     Trained {
         km,
         grouping,
+        centroids,
+        centers,
         found,
         is_flat,
     }
+}
+
+/// `vectors` packed, and left as every reader of the pages will have
+/// them: rows are assigned to those and encoded about them.
+fn rounded(vectors: &mut [Vec<f32>]) -> Vec<Packed> {
+    vectors
+        .iter_mut()
+        .map(|vector| {
+            let packed = Packed::of(vector);
+            *vector = packed.vector();
+
+            packed
+        })
+        .collect()
 }
 
 /// The groups the directory keeps the lists in, and `km`'s lists put

@@ -1039,8 +1039,8 @@ fn the_rotation_is_cached_until_an_invalidation() {
         "the directory's read kept it"
     );
     assert_eq!(
-        directory.rotated(0),
-        first.apply(directory.centroid(0)),
+        vec![directory.rotated(0)],
+        as_stored(&[first.apply(directory.centroid(0))]),
         "the rotation of this index"
     );
 

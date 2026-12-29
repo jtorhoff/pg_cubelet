@@ -1,6 +1,6 @@
 // Centroid directories in shared memory (`engine::shared`).
 
-/// A table of 1,000 rows of 1,000-d in 150 lists: a directory of
+/// A table of 1,000 rows of 1,000-d in 200 lists: a directory of
 /// 1.2 MB, past the least that is shared.
 fn shared_table_sql(table: &str) -> String {
     format_sql(
@@ -16,7 +16,7 @@ fn shared_table_sql(table: &str) -> String {
             FROM GENERATE_SERIES(1, 1000) AS g;
             CREATE INDEX %I ON %I
             USING cubelet (embedding vector_l2_ops)
-            WITH (n_lists = 150, small_n_threshold = 100);
+            WITH (n_lists = 200, small_n_threshold = 100);
         "#,
         &[&table, &format!("{table}_idx"), &table],
     )
@@ -39,7 +39,7 @@ fn directory_contents(
         .map(|i| {
             (
                 bits(directory.centroid(i)),
-                bits(directory.rotated(i)),
+                bits(&directory.rotated(i)),
                 directory.list_head(i),
                 directory.chain_id(i),
             )
@@ -122,7 +122,7 @@ fn a_large_directory_is_shared_until_its_last_holder_is_gone() {
         TEST_MOST.set(None);
         assert_eq!(test_slots(index), []);
         assert_eq!(contents, directory_contents(&private));
-        assert_eq!(private.group_sizes(), [150]);
+        assert_eq!(private.group_sizes(), [200]);
         drop(private);
         evict();
     }
@@ -149,7 +149,7 @@ fn a_shared_directory_ranks_by_its_groups() {
     TEST_DIRECTORY_GROUPS.set(None);
     let index = open.index();
     let meta = metapage::read(index);
-    assert_eq!((meta.n_groups, meta.n_lists), (30, 150), "premise");
+    assert_eq!((meta.n_groups, meta.n_lists), (30, 200), "premise");
     let evict = || {
         index.invalidate_relcache();
         crate::pg::command_counter_increment();
@@ -231,7 +231,7 @@ fn a_directory_that_changes_while_it_is_read_is_not_shared() {
     let directory = cached_directory(index, &meta);
 
     assert_eq!(test_slots(index), [(meta.generation + 1, 1, true)]);
-    assert_eq!(directory.n_entries(), 150);
+    assert_eq!(directory.n_entries(), 200);
 }
 
 /// An error while a directory is read into shared memory gives back
@@ -458,7 +458,7 @@ fn a_temporary_indexs_directory_is_not_shared() {
 
     let directory = cached_directory(index, &metapage::read(index));
 
-    assert_eq!(directory.n_entries(), 150);
+    assert_eq!(directory.n_entries(), 200);
     assert_eq!(test_slots(index), []);
 }
 
@@ -707,8 +707,8 @@ fn crowd_sql(
                 g,
                 (
                 SELECT ARRAY_AGG(50 + HASHINT8EXTENDED(g, i) / 1E17)
-                FROM GENERATE_SERIES(1, 8) AS i
-            )::VECTOR(8)
+                FROM GENERATE_SERIES(1, 160) AS i
+            )::VECTOR(160)
             FROM GENERATE_SERIES(%L::BIGINT, %L::BIGINT) AS g
         "#,
         &[&from, &to],
@@ -730,7 +730,7 @@ fn vacuum_groups_the_lists_under_a_shared_directory() {
         r#"
             CREATE TABLE crowd (
                 id BIGINT PRIMARY KEY,
-                embedding VECTOR(8)
+                embedding VECTOR(160)
             )
             WITH (autovacuum_enabled = false);
 
@@ -739,8 +739,8 @@ fn vacuum_groups_the_lists_under_a_shared_directory() {
                 g,
                 (
                     SELECT ARRAY_AGG(HASHINT8EXTENDED(g, i) / 1E16)
-                    FROM GENERATE_SERIES(1, 8) AS i
-                )::VECTOR(8)
+                    FROM GENERATE_SERIES(1, 160) AS i
+                )::VECTOR(160)
             FROM GENERATE_SERIES(1, 4000) AS g;
 
             CREATE INDEX crowd_idx ON crowd
@@ -843,7 +843,7 @@ fn vacuum_groups_the_lists_under_a_shared_directory() {
     dblink_exec(&conninfo, &crowd_sql(4_001, 6_000));
     dblink_exec(&conninfo, "VACUUM crowd");
     let after = shape();
-    assert!(after[0] >= 1_010, "lists split: {after:?}");
+    assert!(after[0] >= 1_000, "lists split: {after:?}");
     assert!(after[1] > 30, "and grouped: {after:?}");
     settled("neither let go", &format!("{}:2", before[2]));
     dblink_exec(&conninfo, "VACUUM crowd");

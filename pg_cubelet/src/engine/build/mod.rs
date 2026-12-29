@@ -68,7 +68,7 @@ use super::{
     metapage::{MetaPage, QueriesSource},
     metric::Metric,
     options::Options,
-    pages,
+    pages::{self, Packed},
     sorter::{Records, Values},
     source::{BatchRow, Count, runs},
 };
@@ -365,6 +365,10 @@ struct Trained {
     km: KMeans,
     /// The groups its lists lie in.
     grouping: Grouping,
+    /// `km`'s centroids and `grouping`'s centers as the pages hold
+    /// them; those are what these read as.
+    centroids: Vec<Packed>,
+    centers: Vec<Packed>,
     /// The rows the sampler kept for calibration.
     found: Vec<(calibrate::Tid, Vec<f32>)>,
     /// Planned flat, or the counted rows were gone by the sample.
@@ -498,17 +502,18 @@ pub(crate) unsafe fn build_index(
     (heap_rows, total as f64)
 }
 
-/// Raises for more dimensions than a centroid page holds. Checked
+/// Raises for more dimensions than a list page holds. Checked
 /// whatever the table's size, and before the heap scan: a table
 /// that builds flat today becomes clustered at a later REINDEX,
 /// which would fail then instead of now
-/// (`pages::max_centroid_dimension`).
+/// (`pages::max_dimension`).
 fn check_dimension(dim: u32) {
-    if pages::dir_entries_per_page(dim as usize) == 0 {
+    if dim as usize > pages::max_dimension() {
         crate::errors::limit(format!(
             "pg_cubelet: an index supports at most {} dimensions (a \
-             centroid must fit one {}-byte page); column has {dim}",
-            pages::max_centroid_dimension(),
+             block of codes must fit one {}-byte page); column has \
+             {dim}",
+            pages::max_dimension(),
             pg_sys::BLCKSZ,
         ))
         .hint("reduce the dimension")

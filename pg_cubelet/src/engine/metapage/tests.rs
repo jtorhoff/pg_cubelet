@@ -21,11 +21,11 @@ fn the_format_word_is_the_low_byte() {
     }
 }
 
-/// pg_pinecone's tags 2 and 3 and a development build's 4 to 6 are
+/// pg_pinecone's tags 2 and 3 and a development build's 4 to 7 are
 /// unknown, like any tag no build of this extension lists.
 #[test]
 fn an_unknown_tag_has_no_format() {
-    for tag in [0, 2, 3, 4, 5, 6, 8, u32::MAX] {
+    for tag in [0, 2, 3, 4, 5, 6, 7, 9, u32::MAX] {
         let page = payload(tag, 2);
         assert_eq!(format_of(&page), None);
     }
@@ -54,7 +54,7 @@ fn decode_reads_fields_only_of_this_format_and_layout() {
             "{stored:?}"
         );
     }
-    for tag in [0, 2, 3, 4, 5, 6, 8, u32::MAX] {
+    for tag in [0, 2, 3, 4, 5, 6, 7, 9, u32::MAX] {
         let mut page = written;
         page[..4].copy_from_slice(&tag.to_ne_bytes());
         assert!(
@@ -387,7 +387,7 @@ pub(super) fn meta(dim: u32) -> MetaPage {
 
 #[test]
 fn a_page_of_this_format_must_carry_this_builds_codec() {
-    for dim in [1, 8, 64, 65, 768, 2037] {
+    for dim in [1, 8, 64, 65, 768, 2037, 3776] {
         let good = meta(dim);
         assert_eq!(untrusted_field_problem(&good), None, "d = {dim}");
         assert_eq!(good.code_bytes() * 8, good.code_bits as usize);
@@ -416,7 +416,7 @@ fn dimension_and_list_bounds_still_apply() {
     m.n_lists = super::super::options::MAX_N_LISTS + 1;
     assert!(untrusted_field_problem(&m).unwrap().contains("n_lists"));
     let mut m = meta(8);
-    m.dim = super::super::pages::max_centroid_dimension() as u32 + 1;
+    m.dim = super::super::pages::max_dimension() as u32 + 1;
     assert!(untrusted_field_problem(&m).unwrap().contains("dim"));
     for (n_groups, fine) in [(0, false), (10, true), (11, false)] {
         let mut m = meta(8);

@@ -107,6 +107,19 @@ impl<const E: i32, const M: i32> FP8<E, M> {
         self.0
     }
 
+    /// The codes `bits` are, for as long as `bits`.
+    pub(crate) fn from_bits_of(bits: &[u8]) -> &[Self] {
+        let () = Self::VALID;
+
+        // SAFETY: `FP8` is a transparent `u8`, and every `u8` is one.
+        unsafe {
+            std::slice::from_raw_parts(
+                bits.as_ptr().cast(),
+                bits.len(),
+            )
+        }
+    }
+
     /// `held`'s bits, for as long as `held`.
     fn bits(held: &[Self]) -> &[u8] {
         // SAFETY: `FP8` is a transparent `u8`: the same size, bits

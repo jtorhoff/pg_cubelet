@@ -111,7 +111,7 @@ use super::{
     metapage::{self, INVALID_BLOCK, MetaPage, SplitFields},
     metric::{Metric, exact_key, in_index_space},
     options::{self, MAX_N_LISTS},
-    pages::{self, Geometry, ListBody, ListPage, ListRecord},
+    pages::{self, Geometry, ListBody, ListPage, ListRecord, Packed},
     rabitq,
     regroup::regroup,
     rng::{SplitMix64, domain},
@@ -911,9 +911,13 @@ fn split(
         check_for_interrupts()
     });
     drop(sample);
-    let Some(centroids) = parted else {
+    let Some(parted) = parted else {
         return nothing(Why::Unparted, false);
     };
+    // The rows are divided and encoded by what the entries will read
+    // as.
+    let packed = parted.each_ref().map(|c| Packed::of(c));
+    let centroids = packed.each_ref().map(Packed::vector);
 
     // 2.
     let first =
@@ -961,7 +965,7 @@ fn split(
         // 4.
         let whole = || end.tail_if_read(index, chain, &geometry);
         let published = publish(
-            index, &meta, &dir, entry, &centroids, &written, whole,
+            index, &meta, &dir, entry, &packed, &written, whole,
         );
         if !published {
             let came = end.unread(index, chain, &geometry);
@@ -1481,7 +1485,7 @@ fn publish(
     meta: &MetaPage,
     blocks: &[DirBlock],
     entry: usize,
-    centroids: &[Vec<f32>; 2],
+    centroids: &[Packed; 2],
     written: &[Written; 2],
     whole: impl FnOnce() -> Option<PageBuf>,
 ) -> bool {
@@ -1996,7 +2000,7 @@ pub(crate) fn test_set_entry_chain_id(
     let (dir, slot) = place_of(&blocks, entry).expect("an entry");
     let at = pages::DIR_HEADER_SIZE
         + slot * pages::dir_entry_size(dim)
-        + dim * 4
+        + Packed::size(dim)
         + 4;
     let mut page = index.read(dir.block, Lock::Exclusive);
     buffer::write(index, [(&mut page, Image::Delta)], |[image]| {

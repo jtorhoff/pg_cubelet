@@ -1,12 +1,12 @@
 //! What the build tells the user: the NOTICEs and WARNINGs of a
-//! fallback or a short sample, calibration's result, and the hints
-//! that name the SQL to run next.
+//! fallback, a short sample or lists far from the origin,
+//! calibration's result, and the hints that name the SQL to run next.
 
 use pgrx::prelude::*;
 
 use crate::engine::{
     buffer::Index, calibrate, calibration_queries::Drawn, kmeans,
-    options::Options, rebuild::Rebuild,
+    metric::l2_norm, options::Options, rebuild::Rebuild,
 };
 use crate::{errors::Notice, spi::format_sql};
 
@@ -80,6 +80,70 @@ fn rows_a_list(
         seen / kmeans::batch_lists(seen, n_lists),
         want.div_ceil(kmeans::batch_lists(live, n_lists)),
     )
+}
+
+/// A list whose centroid is this many times as far from the origin
+/// as from its rows is far: what the centroid's rounding is off by
+/// (`pages::Packed`) is then a sixth of that distance typically, and
+/// at worst all of it.
+const FAR: f64 = 1_000.0;
+
+/// The share of the rows in far lists that is worth a WARNING, in
+/// percent.
+const FAR_ROWS: u64 = 10;
+
+/// The rows in far lists ([`FAR`]), in percent of all, if they are
+/// worth a WARNING ([`FAR_ROWS`]). `widths` are the lists' rows' mean
+/// distances from the centroid. A list of one row is not far: its
+/// centroid is the row but for the rounding, whatever its place.
+/// Copies of a vector count, for their distances look like those of
+/// different rows that rounding put in one list.
+fn far_rows(
+    centroids: &[Vec<f32>],
+    counts: &[u32],
+    widths: &[f64],
+) -> Option<u64> {
+    let rows = |n: &u32| u64::from(*n);
+    let far: u64 = centroids
+        .iter()
+        .zip(counts)
+        .zip(widths)
+        .filter(|((centroid, n), width)| {
+            **n > 1 && f64::from(l2_norm(centroid)) > FAR * **width
+        })
+        .map(|((_, n), _)| rows(n))
+        .sum();
+    let all: u64 = counts.iter().map(rows).sum();
+    let percent = 100 * far / all.max(1);
+
+    (percent >= FAR_ROWS).then_some(percent)
+}
+
+/// Warns if many rows are in lists far from the origin for their
+/// width: rounded, their centroids blur into each other.
+pub(super) fn report_far_lists(
+    centroids: &[Vec<f32>],
+    counts: &[u32],
+    widths: &[f64],
+) {
+    let Some(far) = far_rows(centroids, counts, widths) else {
+        return;
+    };
+
+    Notice::new(format!(
+        "pg_cubelet: {far}% of the rows are in lists over {FAR} \
+         times as far from the origin as from their own rows: the \
+         index rounds their centroids too coarsely, and searches can \
+         miss near rows"
+    ))
+    .hint(
+        "leave components far larger than the rest, such as an id or \
+         a timestamp, out of the vectors; for L2 distance, \
+         subtracting the column's average from every row and query \
+         also helps. If that many rows are copies of a few \
+         vectors, nothing is wrong",
+    )
+    .warning();
 }
 
 /// What builds `index` after its build failed: the statement that
@@ -256,6 +320,40 @@ pub(crate) fn vacuum_hint(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The share is of rows, whatever the lists they are in, and
+    /// warns from a tenth on; a flat index's centroid is the origin,
+    /// so never far.
+    #[test]
+    fn a_tenth_of_the_rows_in_far_lists_is_worth_a_warning() {
+        let far = vec![3_000.0, 4_000.0];
+        let centroids =
+            [far.clone(), far, vec![3.0, 4.0], vec![0.0; 2]];
+        let share = |counts: [u32; 4], width| {
+            far_rows(&centroids, &counts, &[width, width, 1.0, 1.0])
+        };
+
+        assert_eq!(share([9, 0, 80, 11], 4.9), None);
+        assert_eq!(share([10, 0, 80, 10], 4.9), Some(10));
+        assert_eq!(share([5, 5, 80, 10], 4.9), Some(10), "together");
+        assert_eq!(share([30, 30, 30, 10], 5.1), None);
+        assert_eq!(share([0; 4], 4.9), None);
+    }
+
+    /// Rows all at one distance from the centroid, as where rounding
+    /// put every row in one list, are warned of; a row alone in its
+    /// list is not.
+    #[test]
+    fn rows_all_as_far_from_the_centroid_are_warned_of() {
+        let centroids = vec![vec![1.0]; 2];
+        let rounding = [1.6e-4; 2];
+
+        assert_eq!(
+            far_rows(&centroids, &[500, 500], &rounding),
+            Some(100)
+        );
+        assert_eq!(far_rows(&centroids, &[1, 1], &rounding), None);
+    }
 
     /// The rows a list are the sample over the lists a batch
     /// trains (at most 100,000, at most the rows seen); the want
