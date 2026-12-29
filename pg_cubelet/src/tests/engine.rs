@@ -347,6 +347,128 @@ fn am_null_vectors_are_skipped() {
     assert!(!returned.contains(&1003));
 }
 
+/// `ORDER BY v <op> NULL` orders by nothing and leaves no row out:
+/// the index returns rows as a sequential scan does, probed or flat,
+/// behind a filter key and as a join's inner side.
+#[pg_test]
+fn a_null_query_vector_leaves_no_row_out() {
+    install_am_opclasses();
+    let vectors = deterministic_clustered_vectors(311, 300, 8, 6);
+    run_sql(
+        r#"
+            CREATE TABLE null_query (
+                id BIGINT PRIMARY KEY,
+                embedding VECTOR(8),
+                tenant BIGINT
+            )
+        "#,
+    );
+    bulk_insert_vectors_with_tenant("null_query", &vectors, |i| {
+        Some((i % 3).to_string())
+    });
+    run_sql("SET enable_seqscan = OFF");
+    run_sql("SET enable_sort = OFF");
+    // Two of the lists a batch: a scan of every row takes several.
+    run_sql("SET cubelet.scan_fraction = 0.15");
+    let count = |sql: &str| {
+        let plan = explain_lines(sql).join("\n");
+        assert!(plan.contains("null_query_idx"), "{plan}");
+
+        Spi::get_one::<i64>(sql)
+            .expect("count query")
+            .expect("count is never NULL")
+    };
+
+    for (op, opclass) in [
+        ("<->", "vector_l2_ops"),
+        ("<=>", "vector_cosine_ops"),
+        ("<#>", "vector_ip_ops"),
+    ] {
+        for (threshold, mode) in [(100, "h"), (1_000, "l")] {
+            run_fmt(
+                "CREATE INDEX null_query_idx ON null_query USING \
+                 cubelet (embedding %I, tenant) WITH \
+                 (small_n_threshold = %L, n_lists = 12, seed = 311)",
+                &[&opclass, &threshold],
+            );
+            // No row has id -1: the query vector is NULL.
+            for (scan, limit, want) in [
+                ("auto", 5, 5),
+                ("auto", 1_000, 300),
+                ("strict_order", 1_000, 300),
+            ] {
+                run_fmt("SET cubelet.iterative_scan = %L", &[&scan]);
+                let got = count(&format_sql(
+                    r#"
+                        SELECT COUNT(*)
+                        FROM (
+                            SELECT id
+                            FROM null_query
+                            ORDER BY embedding %s (
+                                              SELECT embedding
+                                              FROM null_query
+                                              WHERE
+                                                  id = - 1
+                                          )
+                            LIMIT %L
+                        ) AS s
+                    "#,
+                    &[&op, &limit],
+                ));
+                assert_eq!(got, want, "{op} {mode} {scan} {limit}");
+                assert_eq!(last_scan_mode(), mode, "{op}");
+            }
+            let filtered = count(&format_sql(
+                r#"
+                    SELECT COUNT(*)
+                    FROM (
+                        SELECT id
+                        FROM null_query
+                        WHERE
+                            tenant = 1
+                        ORDER BY embedding %s (
+                                          SELECT embedding
+                                          FROM null_query
+                                          WHERE
+                                              id = - 1
+                                      )
+                        LIMIT 1000
+                    ) AS s
+                "#,
+                &[&op],
+            ));
+            assert_eq!(filtered, 100, "{op} {mode}");
+            let joined = count(&format_sql(
+                r#"
+                    SELECT COUNT(*)
+                    FROM
+                        (
+                        VALUES
+                            (1),
+                            (- 1),
+                            (2)
+                    ) AS q(id)
+                    CROSS JOIN
+                        LATERAL (
+                        SELECT r.id
+                        FROM null_query AS r
+                        ORDER BY r.embedding %s (
+                                            SELECT v.embedding
+                                            FROM null_query AS v
+                                            WHERE
+                                                v.id = q.id
+                                        )
+                        LIMIT 3
+                    ) AS s
+                "#,
+                &[&op],
+            ));
+            assert_eq!(joined, 9, "{op} {mode}");
+            run_sql("DROP INDEX null_query_idx");
+        }
+    }
+}
+
 #[pg_test]
 fn am_reindex_rebuilds_and_still_scans_correctly() {
     install_am_opclasses();

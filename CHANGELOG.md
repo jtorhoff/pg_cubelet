@@ -91,6 +91,10 @@ pg_pinecone's history.
 - **`ORDER BY` two distances on one column no longer fails.** The planner took the index for `ORDER BY embedding
   <-> a, embedding <-> b`, and the scan, which takes one distance, raised an error (0A000). Such a query now
   sorts.
+- **A search with a NULL query vector returns rows.** `ORDER BY embedding <-> NULL` leaves no row out in SQL, but
+  a scan of the index returned none where the vector turned out NULL only as the query ran: a subquery that
+  found no row, a parameter, a lateral join. It now returns rows, as pgvector's indexes do; their order
+  means nothing.
 - **`strict_order` no longer loses its place at a NaN distance.** After a batch that ended in one, which a vector
   whose distance overflows can have, the scan could return rows closer than the last number before it.
 - **`VACUUM VERBOSE` counts every index row it removed.** When a VACUUM ran out of memory for dead rows and swept

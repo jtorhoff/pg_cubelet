@@ -285,7 +285,7 @@ impl<'a> Scan<'a> {
             .collect()
     }
 
-    /// The query vector, `None` for NULL (which matches nothing).
+    /// The query vector, `None` for NULL.
     fn query(&self) -> Option<Vec<f32>> {
         (self.order_by.sk_flags & pg_sys::SK_ISNULL as i32 == 0).then(
             || {
@@ -327,95 +327,90 @@ pub(crate) fn amgettuple(
     if state.results.is_none() {
         state.more = None;
         reset_scan_stats();
-        let results = match scan.query() {
-            // A NULL query vector matches nothing.
-            None => Vec::new(),
-            Some(query) => {
-                // Every scan path uses the distance kernel (mode L
-                // through `heap`'s `exact_key`), not only IVF's.
-                cpu_paths::report_rejected_paths();
-                let (index, heap) = (scan.index, scan.heap);
-                let meta = metapage::read(index);
-                // The scan paths index per-record data by `meta.dim`
-                // unchecked (the kernels' length asserts are
-                // debug-only), so a query of another dimension must
-                // fail here; pgvector's operators raise the same
-                // message.
-                if query.len() != meta.dim as usize {
-                    crate::errors::bad_data(format!(
-                        "pg_cubelet: different vector dimensions {} \
-                         and {}",
-                        meta.dim,
-                        query.len()
-                    ))
-                    .hint(format!(
-                        "pass a query vector of {} elements",
-                        meta.dim
-                    ))
-                    .raise();
-                }
-                let filter = extract_filter(
-                    &scan.filter_keys(&meta),
-                    meta.filter_kind == FilterKind::Text,
+        // Every scan path uses the distance kernel (mode L
+        // through `heap`'s `exact_key`), not only IVF's.
+        cpu_paths::report_rejected_paths();
+        let (index, heap) = (scan.index, scan.heap);
+        let meta = metapage::read(index);
+        // Every distance to NULL is NULL: no row is left out and any
+        // order will do, so scan as for the zero vector.
+        let query = scan.query();
+        let ordered = query.is_some();
+        let query =
+            query.unwrap_or_else(|| vec![0.0; meta.dim as usize]);
+        // The scan paths index per-record data by `meta.dim`
+        // unchecked (the kernels' length asserts are
+        // debug-only), so a query of another dimension must
+        // fail here; pgvector's operators raise the same
+        // message.
+        if query.len() != meta.dim as usize {
+            crate::errors::bad_data(format!(
+                "pg_cubelet: different vector dimensions {} \
+                 and {}",
+                meta.dim,
+                query.len()
+            ))
+            .hint(format!(
+                "pass a query vector of {} elements",
+                meta.dim
+            ))
+            .raise();
+        }
+        let filter = extract_filter(
+            &scan.filter_keys(&meta),
+            meta.filter_kind == FilterKind::Text,
+        );
+        state.recheck = matches!(
+            filter,
+            FilterState::Match(p) if p.recheck
+        );
+        let results = match &filter {
+            FilterState::None if meta.is_flat() => {
+                record_scan_mode(ScanPath::L);
+                let rows =
+                    mode_l_scan(index, heap, &meta, &query, None);
+                record_scan_batch(rows.len() as u64);
+                rows
+            }
+            FilterState::None => {
+                record_scan_mode(ScanPath::H);
+                let (rows, more) = ivf_first_batch(
+                    index, heap, &meta, query, None, ordered,
                 );
-                state.recheck = matches!(
-                    filter,
-                    FilterState::Match(p) if p.recheck
-                );
-
-                match &filter {
-                    FilterState::None if meta.is_flat() => {
+                state.more = more;
+                rows
+            }
+            FilterState::MatchNothing => {
+                // Nothing can match; recorded as L, the exact
+                // mode.
+                record_scan_mode(ScanPath::L);
+                Vec::new()
+            }
+            FilterState::Match(pred) => {
+                let planned =
+                    plan::filtered_mode(index, &meta, pred.point());
+                planned.log(&meta);
+                match planned.mode {
+                    ScanMode::L => {
                         record_scan_mode(ScanPath::L);
                         let rows = mode_l_scan(
-                            index, heap, &meta, &query, None,
+                            index,
+                            heap,
+                            &meta,
+                            &query,
+                            Some(pred),
                         );
                         record_scan_batch(rows.len() as u64);
                         rows
                     }
-                    FilterState::None => {
+                    ScanMode::H => {
                         record_scan_mode(ScanPath::H);
+                        let pred = Some(*pred);
                         let (rows, more) = ivf_first_batch(
-                            index, heap, &meta, query, None,
+                            index, heap, &meta, query, pred, ordered,
                         );
                         state.more = more;
                         rows
-                    }
-                    FilterState::MatchNothing => {
-                        // Nothing can match; recorded as L, the exact
-                        // mode.
-                        record_scan_mode(ScanPath::L);
-                        Vec::new()
-                    }
-                    FilterState::Match(pred) => {
-                        let planned = plan::filtered_mode(
-                            index,
-                            &meta,
-                            pred.point(),
-                        );
-                        planned.log(&meta);
-                        match planned.mode {
-                            ScanMode::L => {
-                                record_scan_mode(ScanPath::L);
-                                let rows = mode_l_scan(
-                                    index,
-                                    heap,
-                                    &meta,
-                                    &query,
-                                    Some(pred),
-                                );
-                                record_scan_batch(rows.len() as u64);
-                                rows
-                            }
-                            ScanMode::H => {
-                                record_scan_mode(ScanPath::H);
-                                let pred = Some(*pred);
-                                let (rows, more) = ivf_first_batch(
-                                    index, heap, &meta, query, pred,
-                                );
-                                state.more = more;
-                                rows
-                            }
-                        }
                     }
                 }
             }

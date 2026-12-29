@@ -609,20 +609,26 @@ impl More {
 /// [`Restart`]; one that drains it starts the `relaxed_order` scan in
 /// [`More::next`], unless the batch fetched every record of every
 /// list.
+///
+/// `ordered`: the query is not NULL. Of one that is, `strict_order`
+/// has no order to keep, so it drops no row.
 pub(super) fn ivf_first_batch(
     index: Index,
     heap: Heap,
     meta: &MetaPage,
     query: Vec<f32>,
     pred: Option<Predicate>,
+    ordered: bool,
 ) -> (Vec<(pg_sys::ItemPointerData, f32)>, Option<More>) {
     let setting = iterative_scan();
     let order = match setting {
         IterativeScan::Auto | IterativeScan::Off => {
             Order::single(early_stop(setting, scan_prune()))
         }
-        IterativeScan::RelaxedOrder => Order::relaxed(),
-        IterativeScan::StrictOrder => Order::strict(),
+        IterativeScan::StrictOrder if ordered => Order::strict(),
+        IterativeScan::RelaxedOrder | IterativeScan::StrictOrder => {
+            Order::relaxed()
+        }
     };
     let mut cont = IvfCont::begin(index, meta, query, pred, order);
     let first = cont.next_batch(index, heap);
