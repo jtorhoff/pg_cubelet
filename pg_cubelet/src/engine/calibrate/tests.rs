@@ -1221,11 +1221,25 @@ fn calibration_reads_a_rotated_centroid_as_a_scan_does() {
         .iter_mut()
         .flatten()
         .for_each(|x| *x += 1_000.0);
-    let f = fixture_of(data.vectors, Vec::new(), 35, Metric::L2);
+    let mut f = fixture_of(data.vectors, Vec::new(), 35, Metric::L2);
 
-    let imperfect = assert_sweep_is_naive(&f, &[], &[10, 12, 100]);
+    assert_sweep_is_naive(&f, &[], &[10, 12, 100]);
 
-    assert!(imperfect > 0, "premise: a scan misses rows");
+    let found = |f: &Fixture| -> Vec<usize> {
+        (0..1_200)
+            .step_by(24)
+            .map(|row| {
+                let query = &f.vectors[row as usize];
+
+                naive_hits(f, query, Some(row), 35, 12)
+            })
+            .collect()
+    };
+    let as_read = found(&f);
+    let rotation = Rotation::new(f.seed, 32);
+    f.rotated =
+        f.centroids.iter().map(|c| rotation.apply(c)).collect();
+    assert_ne!(found(&f), as_read, "premise: the rounding matters");
 }
 
 /// A dead row is scanned and ranked as any other, but no query's

@@ -293,9 +293,9 @@ mod writer_tests {
 
     /// Off, at 100 dimensions and any scale, by less than a 5,000th
     /// of a vector's length, one component far larger than the rest
-    /// included, by less than a 3,000th with an offset all share, and
-    /// by less than a 2,000th where every component rounds as badly
-    /// as it can.
+    /// included, and by less than a 3,000th with an offset all share.
+    /// Equal components, which all round as badly as each other, are
+    /// off by less than a 2,000th.
     #[test]
     fn a_vector_is_held_to_a_small_part_of_its_length() {
         let wave = |i: usize| (i as f32 * 0.7).sin();

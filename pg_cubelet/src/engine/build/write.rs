@@ -22,7 +22,7 @@ use crate::engine::chain::{Walker, place_of};
 use super::{
     BuildCtx, Encoded, Trained, Written,
     phases::{Phase, Phases},
-    report::{Width, report_far_lists},
+    report::report_far_lists,
 };
 
 /// Returns each list's head block (`INVALID_BLOCK` if it has no
@@ -172,7 +172,7 @@ pub(super) fn write_index(
         phases,
     );
     drop(records);
-    report_far_lists(&km.centroids, total, &widths);
+    report_far_lists(&km.centroids, &counts, &widths);
     phases.end();
 
     Written {
@@ -243,7 +243,7 @@ fn chain_id(list: usize) -> u32 {
 /// Writes each list's chain from `records`, which come list by list
 /// (`counts[l]` for list `l`), `lengths[l]` pages from `heads[l]`:
 /// the pages the directory names and calibration reads. Returns each
-/// list's width.
+/// list's rows' mean distance from the centroid.
 fn write_lists(
     index: Index,
     records: &mut Records,
@@ -252,9 +252,9 @@ fn write_lists(
     geometry: &pages::Geometry,
     lengths: &[u32],
     phases: &Phases,
-) -> Vec<Width> {
+) -> Vec<f64> {
     let capacity = geometry.capacity;
-    let mut widths = vec![Width::default(); counts.len()];
+    let mut widths = vec![0.0; counts.len()];
     let mut written = 0u64;
     for (list, (&head, &count)) in
         heads.iter().zip(counts).enumerate()
@@ -284,7 +284,8 @@ fn write_lists(
                          inside list {list}"
                     );
                 }
-                widths[list].add(record.rnorm);
+                widths[list] +=
+                    f64::from(record.rnorm) / count as f64;
                 body.push(&record);
             }
             // The list's pages are sequential from `head` (module

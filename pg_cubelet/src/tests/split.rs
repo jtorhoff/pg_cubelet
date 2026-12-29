@@ -271,9 +271,9 @@ fn split_rows(oid: pg_sys::Oid) -> usize {
     tids.len()
 }
 
-/// Splits, then checks each row is in one list, encoded about the
-/// centroid the directory holds, every list within the bound, the
-/// probe count, recall, and that a cleanup past the
+/// Splits, then checks each row is in one list, a sample of them
+/// encoded about the centroid the directory holds, every list within
+/// the bound, the probe count, recall, and that a cleanup past the
 /// stamp frees the retired pages and no row. Returns the split's
 /// outcome.
 fn split_and_check(

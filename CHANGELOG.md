@@ -418,7 +418,7 @@ pg_pinecone's history.
 - **Renamed: pg_cubelet, a fork of pg_pinecone (native engine only).** Extension, library and crate
   `pg_cubelet`; access method `USING cubelet`; schema `cubelet`; settings `cubelet.*`; message prefix
   `pg_cubelet:`; default index name `<table>_<column>_cubelet_idx`. Operator class names are unchanged; the
-  on-disk format is not: one metapage layout (tag 7, no `mode` byte) for filtered and unfiltered indexes,
+  on-disk format is not: one metapage layout (tag 8, no `mode` byte) for filtered and unfiltered indexes,
   and the list page layout below. A pg_pinecone index's metapage is an unknown version: every scan and
   insert refuses it until a `REINDEX`. There is no `ALTER EXTENSION UPDATE` from pg_pinecone: drop it and
   build the indexes again ([runbook](docs/runbook.md#moving-from-pg_pinecone)). In-place upgrades start at

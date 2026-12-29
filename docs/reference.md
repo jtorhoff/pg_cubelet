@@ -435,7 +435,7 @@ Every error carries a SQLSTATE and, where there is a next step, a HINT line with
 | SQLSTATE | Message starts with | Cause | HINT |
 |---|---|---|---|
 | 55000 | `pg_cubelet index '...' has format version N (this build reads M): REINDEX it` (`... has format version 3 with page layout N (this build reads layout 4): REINDEX it` for another page layout; `pg_cubelet: index metapage has unknown version N` for another metapage layout, as older development builds wrote) | An index of a format this build does not read: a newer release built it (a downgrade), or a development build. | `REINDEX INDEX ...`; see [Index format version](#index-format-version). |
-| - | `pg_cubelet: N% of the rows are in lists over 1000 times as far from the origin as from their own rows: ...` (WARNING) | A build's lists are far from the origin for their width, and the rounding of their centroids can cost recall; see [Limits](#limits). | Leave components far larger than the rest out of the vectors; for L2 distance, subtracting the column's average from every row and query also helps. |
+| - | `pg_cubelet: N% of the rows are in lists over 1000 times as far from the origin as from their own rows: ...` (WARNING) | A build's lists are far from the origin for their width, and the rounding of their centroids can cost recall; see [Limits](#limits). | Leave components far larger than the rest out of the vectors; for L2 distance, subtracting the column's average from every row and query also helps. If that many rows are copies of a few vectors, nothing is wrong. |
 | 40001 | `pg_cubelet: index ... changed under this scan: a VACUUM that split a list reused block N` | A standby query read a page a replayed VACUUM had reused. | `retry the query; on a standby, hot_standby_feedback = on keeps the primary from reusing pages a query still reads` |
 | - | `pg_cubelet: index ...: the split of the list of chain N stopped: ...` (WARNING) | An error, most often a heap row that cannot be read, stopped one list's split. The list is whole, the others were split, and the VACUUM went on. The DETAIL has the SQLSTATE and when the list is tried again: at the next VACUUM after an error that is not the list's (a full disk, an I/O error), else once it has grown a quarter. | The error's own, or `if it comes back: SELECT * FROM cubelet.doctor(), or REINDEX INDEX ...` |
 | - | `pg_cubelet: index ...: counting the filter values stopped: ...` (WARNING) | Before `VACUUM` splits an index built flat with a filter column, it counts the filter values, in a sort. An error stopped that, most often a full disk or `temp_file_limit`. A flat index keeps its one list, searched exactly; one split before is split on, and filtered searches go by the last count. | See the HINT; the next `VACUUM` with a list to split counts again. |
@@ -504,8 +504,8 @@ Every error carries a SQLSTATE and, where there is a next step, a HINT line with
   times farther from the origin than from its own rows, that blurs near lists into each other: searches miss near
   rows, and far enough out all rows end up in one list. Embeddings are nowhere near that. Vectors with a component
   far larger than the rest (an id, a timestamp), or with a large offset all rows share, can be. A build that puts a
-  tenth of the rows or more in such lists raises a WARNING (copies of one vector do not count); `VACUUM`'s splits
-  do not check. Leave such a component
+  tenth of the rows or more in such lists raises a WARNING; so many copies of a few vectors raise it too, where nothing
+  is wrong. `VACUUM`'s splits do not check. Leave such a component
   out of the vector, or, for L2 distance, subtract the column's average from every row and query.
 - **A composite index takes at most one filter column** (`smallint`, `integer`, `bigint`, `text`
   or `varchar`, or a domain over one of them):
