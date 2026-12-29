@@ -382,12 +382,6 @@ CREATE TABLE cubelet.index_maintenance (
 
 REVOKE ALL ON cubelet.index_maintenance FROM public;
 
--- State (an operator's standing maintenance policy per
--- index): dumped.
-SELECT pg_catalog.pg_extension_config_dump(
-    'cubelet.index_maintenance',
-    '');
-
 -- requires:
 --   cubelet
 --   _debug_list_pages

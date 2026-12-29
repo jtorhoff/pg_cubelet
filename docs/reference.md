@@ -342,7 +342,8 @@ inserted twice the threshold's worth of rows and the table's statistics show the
 rows deleted again or rolled back are not in. Of an index larger than `cubelet.auto_rebuild_at` allows the
 worker only warns. From then on the index is rebuilt like any scheduled one as it grows past a size of
 `cubelet.auto_rebuild_at`, by the statistics too. Only a role that may `DELETE` from
-`cubelet.index_maintenance` ends such a schedule.
+`cubelet.index_maintenance` ends such a schedule (a dump and restore
+[does not carry it over](runbook.md#index-maintenance)).
 
 ## Functions
 

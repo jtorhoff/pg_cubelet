@@ -212,6 +212,11 @@ pg_pinecone's history.
   SQL, and so is one edge case that differed: between the names a blank is only an ASCII one (U+00A0 next
   to a bare name is now part of it, as in a statement; the old parser skipped it).
 
+- **A database with a scheduled index can be restored from a dump.** `pg_dump` wrote the rows of
+  `cubelet.index_maintenance`, which a restore loads before it creates the indexes they name: it lost every
+  schedule with an error, and `pg_restore -1` or `--exit-on-error` stopped there. The schedules are no longer
+  dumped. The [runbook](docs/runbook.md#index-maintenance) has a query that prints the calls to schedule them
+  again; `pg_upgrade` keeps them, as before.
 - **`cubelet.schedule_maintenance` refuses an index on a temporary table** (0A000), which only its own session
   can read. Such a schedule failed each of the worker's rounds until it parked, and
   `cubelet.maintenance_status()` in every other session.
