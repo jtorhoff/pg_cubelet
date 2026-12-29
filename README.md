@@ -77,130 +77,275 @@ AVX2 or NEON at runtime, so no `target-cpu` flag is needed. For running the test
 
 ## How the index works
 
-`cubelet` is an inverted-file (IVF) index [1] of RaBitQ codes [2]. The rows are clustered into lists, and each
-list stores its vectors as codes of about one bit per dimension. A search scores the codes in the lists nearest
-the query, then ranks the best candidates by their exact distance, read from the table. Numbers in brackets
-refer to the [papers](#papers); the [SQL reference](docs/reference.md) has the settings and measurements.
+`cubelet` combines an inverted-file (IVF) index [1] with RaBitQ vector quantization [2]. IVF reduces the search
+space by partitioning vectors into clusters, while RaBitQ provides a compact representation that allows approximate
+distances to be evaluated efficiently. Together, they make it possible to search large vector collections without
+repeatedly loading and comparing every full-dimensional vector.
+
+The index follows a two-stage search strategy: it first estimates distances using compressed representations to
+identify promising candidates, then retrieves the original vectors and computes their exact distances to determine
+the final ranking. This separates the inexpensive work of finding candidates from the more expensive work of
+evaluating them precisely.
+
+Numbers in brackets refer to the [papers](#papers) listed at the end; the [SQL reference](docs/reference.md) has
+the settings and measurements.
 
 ### What is stored
 
-- **Metapage**: the index's parameters, its random seed and its calibrated search defaults.
-- **Filter statistics**: one page with the counts of the most frequent filter values, if the index has a filter
-  column.
-- **Centroid directory**: where each list is and what its centroid is, with the lists in
-  [groups](#the-centroid-directory-and-its-groups).
-- **List pages**: a record for each row, with its code, four correction terms, its location in the table and its
-  filter value, if any. At 768 dimensions a record is 116 bytes (125 with a filter column), against about 3 KB
-  for the `vector` itself.
+The index is organized into several types of pages:
+
+- **Metapage:** Stores the index configuration, random seed and calibrated search parameters, including the default
+  number of lists to probe and candidates to rescore.
+- **Filter statistics:** One page that stores counts of the most frequent values in the optional filter column,
+  allowing the search to estimate filter selectivity.
+- **Centroid directory:** Maps each list to its centroid and its location in the index. For larger indexes, it also
+  organizes lists into [groups](#the-centroid-directory-and-its-groups) to accelerate centroid lookup.
+- **List pages:** Store one record per indexed row. Each record contains its RaBitQ code, four correction terms
+  used by the distance estimator, the corresponding tuple location in the PostgreSQL table and, optionally, its
+  filter value.
+
+The compressed representation substantially reduces the amount of data that must be read during search. For
+example, at 768 dimensions, a record occupies 116 bytes, or 125 bytes with a filter column, compared with
+approximately 3 KB for the original `vector`.
 
 ### The centroid directory and its groups
 
-Finding the lists nearest a vector means comparing it with centroids, and a large index has thousands of them. So
-the directory is a tree of two levels [12, 13]: it keeps lists with close centroids together in a group, and gives
-each group a center.
+An IVF index partitions the vector space into regions represented by centroids. During index construction, each
+vector is assigned to its nearest centroid and stored in the corresponding inverted list. At query time, only
+selected lists are searched, rather than the entire dataset.
+
+Finding the nearest centroids can itself become expensive as the number of lists grows. To address this, `cubelet`
+introduces a two-level centroid directory, inspired by hierarchical vocabulary trees and scalable nearest-neighbor
+search structures [12, 13].
+
+The directory first organizes nearby list centroids into groups. Each group has a representative center, allowing
+the search to identify promising groups before examining their individual centroids. The hierarchy is therefore:
+
+1. **Group centers:** Represent collections of nearby list centroids.
+2. **List centroids:** Represent individual IVF partitions.
+3. **Inverted lists:** Contain the compressed records assigned to each centroid.
 
 ```
-metapage ─> center pages             directory pages, a chain a group       list pages, a chain a list
-
-            center of group 1 ─────> centroid of list 1 ──────────────────> codes of its rows
-                                     centroid of list 2 ──────────────────> ...
-            center of group 2 ─────> centroid of list 3 ──────────────────> ...
-            ...                      ...
+Metapage
+   |
+   v
+Center-page chain
+   |
+   +----------------------+----------------------+
+   |                      |                      |
+   v                      v                      v
+Group center 1        Group center 2        ... more group centers
+   |                      |
+   v                      v
+Directory-page chain  Directory-page chain
+for group 1           for group 2
+   |                      |
+   +----------+           |
+   |          |           |
+   v          v           v
+Centroid    Centroid    Centroid
+(list 1)    (list 2)    (list 3)
+   |          |           |
+   v          v           v
+List-page   List-page   List-page
+chain       chain       chain
+for list 1  for list 2  for list 3
+   |          |           |
+   v          v           v
+RaBitQ      RaBitQ      RaBitQ
+records     records     records
 ```
 
-- **Finding lists**: the vector is compared with every group's center first, then only with the centroids in the
-  nearest groups: 64 of them for a search, 16 for an insert. 100 million rows get 10,000 lists in 200 groups of
-  about 50, so a search makes about 3,400 comparisons, not 10,000, and an insert about 1,000.
-- **When there are groups**: an index of 1,000 lists or more has about `2 * sqrt(lists)`. A smaller one has a single
-  group, and compares every centroid. So does a search of an index of up to 64 groups.
-- **What it costs**: the nearest list can lie in a group that is not among the nearest. Calibration searches by groups
-  too, so the number of lists to probe makes up for it.
-- **Stored centroids**: a centroid or center takes two bytes a dimension, two 8-bit floats [5], the second for what
-  the first rounds away. Rows are assigned to and encoded against the centroid as stored, so the rounding hardly
-  affects their codes. A centroid must fit one page, and so must 16 codes, which limits an index to 3,776
-  dimensions.
-- **In memory**: sessions read the directory once and compare centroids there, as 32-bit floats. They share one copy
-  if it takes 1 MB or more, where [shared memory allows](docs/reference.md#memory-of-the-centroid-directory).
-- **As the index grows**: a list that `VACUUM` splits leaves both halves in its group, so groups fill up. Once they are
-  about twice as crowded as even ones, or a single group reaches 1,000 lists, `VACUUM` groups the lists anew: it
-  writes a new directory beside the old one and switches to it in one step. No row moves, and searches and inserts
-  go on meanwhile.
+For an index with at least 1,000 lists, the number of groups is approximately twice the square root of the number
+of lists. Smaller indexes use a single group, and compare every centroid. So does a search of an index with up to
+64 groups.
+
+A search first compares the query with the group centers and then examines the centroids belonging to the 64
+nearest groups. An insertion uses the 16 nearest groups. This reduces the number of centroid comparisons
+considerably: 100 million rows get 10,000 lists in 200 groups of about 50, so a search makes about 3,400
+comparisons instead of 10,000, and an insertion about 1,000. However, it can occasionally overlook the globally
+nearest centroid. The search calibration accounts for this approximation by measuring how many lists need to be
+probed to achieve the desired recall.
+
+Centroids are stored using two 8-bit floating-point values per dimension, a variant of [5]. The second value
+captures the rounding error of the first, improving the accuracy of the stored representation. Rows are assigned to
+and encoded against the centroid as stored, so the rounding hardly affects their codes, unless the vectors lie
+[very far from the origin](docs/reference.md#limits) for their spread. A centroid must fit within a single
+PostgreSQL page, and so must a block of 16 vector codes, together with the other fields of its records; this
+imposes the current maximum dimensionality of 3,776.
+
+Sessions read the directory into memory, and again after a list split, a regrouping or a recalibration, and compare
+centroids there as 32-bit floats. They share one copy if it takes 1 MB or more, where
+[shared memory allows](docs/reference.md#memory-of-the-centroid-directory).
 
 ### Build
 
-1. **Sample.** K-means trains on a random sample [3, 4] of 250 rows per list, but at least 100,000 (every row of a
-   smaller table). From 32 dimensions on, the sample is held in memory as 8-bit floats, a variant of [5].
-2. **Cluster.** By default there are `sqrt(rows)` lists (`n_lists`). Up to ten Lloyd iterations [6] run on the first
-   100,000 sample rows (fewer if `cubelet.build_work_mem` is too small), then mini-batch steps on the others [7]. An
-   iteration compares a row only with the centroids that moved far enough to have become its nearest: the triangle
-   inequality rules out the rest [8, 9]. Cosine indexes use spherical k-means [10]. Inner-product indexes cluster by
-   L2, a simpler variant of [11], as the centroid with the largest norm would otherwise attract most rows.
-3. **Group and assign.** From 1,000 lists on, the centroids are themselves clustered into the directory's
-   [groups](#the-centroid-directory-and-its-groups). Each row joins the list of its nearest centroid, looked for in
-   its 16 nearest groups. This is much faster than comparing every centroid, but misses the nearest for some rows:
-   about 1.5% of them at 10,000 lists.
-4. **Encode.** The row's offset from its centroid is padded with zeros to a multiple of 64 dimensions (at least 256)
-   and randomly rotated. The signs of the result are the row's code [2]. The rotation is four rounds of random
-   signs, 64-point Walsh-Hadamard transforms [14] and a permutation, after [15, 16, 17]. It is not stored, but
-   regenerated from the seed with SplitMix64 [18].
-5. **Write.** The records are sorted by list, and their codes interleaved in blocks of 16, 32 or 64 rows, which SIMD
-   instructions score together [19].
-6. **Calibrate.** Up to 200 sample queries (rows of the table, or your own with `calibration_queries`) search the new
-   lists. The index keeps the cheapest number of lists to probe and rows to rescore that reaches the target
-   recall@10 (`target_recall`, 0.95 by default) with a safety margin.
+Index construction consists of clustering the data, assigning vectors to lists, encoding them with RaBitQ and
+calibrating the resulting index.
 
-A table of fewer than 1,000 rows (`small_n_threshold`) gets a flat index: one list, which a search reads whole, so
-its results are exact. Once it has grown past that, `VACUUM` splits the list, and searches become approximate, with
-uncalibrated defaults until a rebuild.
+1. **Sampling.** A random sample [3, 4] is collected for clustering, containing approximately 250 rows per list,
+   with a minimum of 100,000 rows. Smaller tables are sampled in full. For vectors with at least 32 dimensions, the
+   sample is held in memory using an 8-bit floating-point representation, a variant of [5], to reduce memory
+   consumption.
+
+2. **Clustering.** K-means determines the IVF centroids. By default, the number of lists is approximately the
+   square root of the number of rows (`n_lists`). Up to ten Lloyd iterations [6] are performed on the first 100,000
+   sampled vectors, subject to the available build memory. The remaining sample is processed using mini-batch
+   k-means [7]. To avoid unnecessary distance calculations, the implementation uses triangle-inequality-based
+   pruning: a vector only needs to be compared with centroids that have moved sufficiently to potentially become
+   its nearest centroid [8, 9]. Cosine indexes use spherical k-means, which rescales the centroids to unit length
+   after every update [10].
+
+   Inner-product indexes use L2-based clustering instead. Directly clustering by inner product can cause centroids
+   with large norms to attract disproportionate numbers of vectors, resulting in poorly balanced partitions.
+   L2-based clustering avoids this problem. It is a simpler variant of the approach in [11], which first reduces
+   inner-product search to cosine search and then clusters.
+
+3. **Grouping and assignment.** For indexes with at least 1,000 lists, the centroids are themselves clustered into
+   [groups](#the-centroid-directory-and-its-groups) to construct the hierarchical directory. Each data vector is
+   then assigned to its nearest list centroid, identified by searching within its 16 nearest groups. This avoids
+   comparing the vector against every centroid, at the cost of occasionally missing its globally nearest centroid.
+   For example, with 10,000 lists, approximately 1.5% of assignments may not use the globally nearest centroid.
+
+4. **RaBitQ encoding.** Each vector is represented relative to its assigned centroid. The residual (the difference
+   between the vector and its centroid) is padded with zeros to a dimension divisible by 64, with a minimum of 256
+   dimensions. It is then transformed using a deterministic random rotation.
+
+   The rotation consists of four rounds of random sign changes, 64-point Walsh-Hadamard transforms and permutations
+   [14–17]. The transformation spreads information across dimensions, making a compact binary representation more
+   effective. After rotation, the sign of each component determines one bit of the RaBitQ code. The resulting
+   representation requires approximately one bit per dimension, rather than storing a full floating-point value for
+   every dimension.
+
+   The random transformation is not stored explicitly. Instead, it is regenerated from the index's random seed
+   using SplitMix64 [18]. This ensures that the same transformation can be reproduced during searches.
+
+5. **Writing the index.** Encoded records are sorted by their assigned list and stored in blocks of 16, 32 or 64
+   rows. This layout allows the implementation to evaluate multiple codes together using SIMD instructions,
+   improving memory access patterns and computational throughput [19].
+
+6. **Calibration.** Finally, the index is tested using up to 200 sample queries, taken either from the table itself
+   or from user-supplied `calibration_queries`. The calibration process measures recall@10 for different
+   combinations of lists to probe and candidates to rescore. It selects the least expensive combination that
+   achieves the requested `target_recall` (0.95 by default), with an additional safety margin. These measurements
+   provide the default search parameters stored in the index.
+
+For tables below `small_n_threshold` (1,000 rows by default), construction produces a flat index consisting of a
+single list. Searches read the entire list and rescore every row using its original vector, so their results are
+exact. If the table subsequently grows beyond the threshold, `VACUUM` can split the list into smaller partitions.
+The resulting index then uses approximate search, with uncalibrated defaults until it is rebuilt.
 
 ### Search
 
-1. **Pick lists.** The lists whose centroids are nearest the query are probed. With more than 64
-   [groups](#the-centroid-directory-and-its-groups), only the centroids in the 64 nearest are compared, unless those
-   hold too few lists. Searches that filter on the
-   filter column or go on past the first batch, and all under `relaxed_order` or `strict_order`
-   (`cubelet.iterative_scan`), compare every centroid.
-2. **Score codes.** The query is rotated like the rows and quantized to 4 bits per dimension, with random rounding.
-   Table lookups then score every code in the lists, a block at a time [2, 19]. The estimated distance is unbiased
-   and comes with an error bound.
-3. **Rescore.** The best candidates are fetched from the table, best estimate first, and sorted by exact distance.
-   By default the first batch can stop early, after at least 100 rows, once the error bound (doubled, for safety)
-   shows that the remaining candidates are very unlikely to reach the top results [2].
+A search uses the centroid directory to select promising lists, evaluates their compressed records, and retrieves
+the most promising original vectors for exact reranking.
 
-So a search can miss a row, but never ranks one by its estimate. If the query needs more rows, the scan goes on with
-further batches, and by default the order then holds only within each batch. It ends after rescoring 20,000 rows
-(`cubelet.max_scan_tuples`), even if the `LIMIT` is not filled.
+1. **Selecting lists.** The query vector is compared with group centers and then with the centroids of the selected
+   groups. The lists with the nearest centroids are chosen for probing (for inner product, those whose centroids
+   have the largest inner product with the query). For indexes with more than 64 groups, the search normally
+   examines the centroids in the 64 nearest groups, unless those groups contain too few lists. Certain searches
+   compare against all centroids to avoid missing relevant partitions: those with a less selective
+   [filter](#filtered-search), those that go on past the first batch, and all under `relaxed_order` or
+   `strict_order` (`cubelet.iterative_scan`). Searches that rescore every matching row read all lists, and compare
+   no centroids.
 
-An equality filter on the filter column is applied while the codes are read. If the statistics put the matching rows
-at 1% or less (`cubelet.mode_l_threshold`), the search finds all of them in the lists and rescores every one, which
-is exact. Otherwise it goes as above with only matching rows as candidates, but probes more lists (up to half) and
-rescores up to 1,000 rows by default.
+2. **Estimating distances.** The query is transformed using the same random rotation as the indexed vectors. Unlike
+   the indexed vectors, however, the query is quantized to 4 bits per dimension using randomized rounding.
+
+   The implementation then evaluates the query against the stored binary codes using lookup tables and SIMD
+   operations. Records are processed in blocks, allowing many approximate distances to be calculated together. This
+   is the core RaBitQ operation.
+
+   RaBitQ is designed to provide an unbiased distance estimator with a theoretical probabilistic error bound [2].
+   The estimator uses the binary code together with correction terms that account for information lost during
+   quantization. This is an important distinction from conventional binary quantization: the code is not simply
+   treated as an approximate copy of the original vector. Instead, the distance estimator explicitly compensates
+   for quantization error and provides information about the reliability of its estimate.
+
+3. **Exact reranking.** Candidates are ordered by their estimated distances, and the original vectors are fetched
+   from the PostgreSQL table. Their actual distances to the query are then computed using the selected metric. The
+   final ranking is based on these exact distances, not on the compressed estimates.
+
+   The error bound also allows the search to avoid rescoring candidates that are very unlikely to enter the top
+   results. By default, the first batch can stop early once at least 100 candidates have been evaluated and the
+   error bound, doubled for safety, indicates that the remaining candidates are unlikely to affect the result.
+
+The distinction between candidate selection and final ranking is important: quantization can cause the index to
+overlook a true nearest neighbor, but an approximate distance is never used as the final ranking distance. Search
+accuracy therefore depends on how effectively the selected lists and candidates cover the true nearest neighbors.
+
+If more results are required, the scan continues in additional batches. By default, ordering is guaranteed within
+each batch, rather than globally across all batches. Such a scan stops after rescoring 20,000 rows
+(`cubelet.max_scan_tuples`), even if the requested `LIMIT` has not been satisfied. The limit never cuts the first
+batch short, and it does not apply to searches that rescore every matching row: those of a flat index and those
+with a [highly selective filter](#filtered-search).
+
+### Filtered search
+
+An index can optionally include one integer or text filter column, such as a tenant identifier. Unlike
+post-filtering, where a conventional vector search retrieves its nearest neighbors before discarding rows that do
+not match a condition, `cubelet` applies an equality condition on this column while reading the compressed records.
+Any other `WHERE` condition is applied after the index returns its rows.
+
+The filter statistics help estimate how many rows match a given value and determine the appropriate search
+strategy:
+
+- **Highly selective filters:** If the estimated matching fraction is at or below `cubelet.mode_l_threshold` (1% by
+  default), the search scans the lists to identify all matching rows and rescores every one. Because every matching
+  row is evaluated using its original vector, the result is exact.
+- **Less selective filters:** The search follows the approximate-search strategy, but considers more lists (up to
+  half of the index) and rescores only matching candidates, by default up to 1,000 per batch. If the query needs
+  more rows, the scan continues with further batches, as described above.
+
+This approach allows filtered vector search to remain efficient even when a query operates on a relatively small
+subset of a larger dataset.
 
 ### Changes over time
 
-- **Insert**: the row is encoded and appended to the list of its nearest centroid, found by groups as in the build.
-  Centroids do not move.
-- **`VACUUM`** removes dead rows and splits a list over 1.5 times its expected length in two, by 2-means with k-means++
-  seeding [20]. This is the split step of SPFresh [21], without its reassignment of rows in neighboring lists. The
-  default number of lists to probe grows with the square root of the number of lists. From 1,000 lists on, `VACUUM`
-  also [groups the lists anew](#the-centroid-directory-and-its-groups) once splits have crowded the groups.
-- **Recalibration**: rows unlike those the index was built on lower its recall. `cubelet.recalibrate()` measures again
-  how many lists to probe for the target recall, without a rebuild.
-- **Rebuild**: only a `REINDEX` clusters all rows anew. `cubelet.index_overread()` tests how much more a search reads
-  than it would after one, by comparing the index with a small sample of the table [22], freshly clustered.
+`cubelet` supports incremental maintenance: insertions and deletions do not require a rebuild.
 
-The optional background worker (`shared_preload_libraries = 'pg_cubelet'`) maintains the indexes scheduled with
-`cubelet.schedule_maintenance()`, and schedules by itself a flat index that its table has outgrown (at 2,000 rows by
-default):
+- **Insertions.** A new vector is assigned to its nearest centroid using the grouped directory, encoded with the
+  index's existing RaBitQ transformation and appended to the corresponding list. Insertions do not move centroids.
 
-- It recalibrates an index once a fifth of its rows are new.
-- It rebuilds an outgrown flat index, and any other that passes 100,000 or 1,000,000 rows
-  (`cubelet.auto_rebuild_at`) and has at least doubled since its last build. If the index holds more than twice the
-  largest of those sizes, it only warns.
-- It also warns of an index not built flat once the extra work of its searches adds up to the cost of a rebuild (by
-  default), a rent-or-buy rule [23].
+- **VACUUM and list splitting.** `VACUUM` removes dead index entries and splits lists that exceed approximately 1.5
+  times their expected size. Splitting uses two-means clustering with k-means++ initialization [20] and replaces
+  the list's centroid with two new ones. This follows the partition-splitting approach of SPFresh [21], but does
+  not reassign vectors in neighboring lists. The new lists retain their original group, so repeated splits can
+  gradually make the directory unbalanced. The default number of lists to probe grows with the square root of the
+  number of lists.
 
-The [runbook](docs/runbook.md#index-maintenance) has the details.
+- **Directory reorganization.** Once groups become sufficiently crowded (approximately twice the expected
+  occupancy), or an index with only one group reaches 1,000 lists, `VACUUM` rebuilds the
+  [grouping](#the-centroid-directory-and-its-groups) of list centroids. A new directory is written alongside the
+  existing one and replaces it in a single switch. Since the vectors themselves do not move, searches and
+  insertions can continue while the directory is reorganized.
+
+- **Recalibration.** As new data accumulates, the distribution of indexed vectors may diverge from the distribution
+  used during construction. This can reduce recall at the original search settings. `cubelet.recalibrate()`
+  measures how many lists must be probed to achieve the target recall again, without rebuilding the index. The
+  number of candidates to rescore stays as the build set it. An index built flat has to be rebuilt instead.
+
+- **Rebuilding.** Only a rebuild (`REINDEX`, or a `VACUUM FULL` or `CLUSTER` of the table) reclusters the complete
+  dataset and assigns all vectors to new centroids. The function `cubelet.index_overread()` estimates how much
+  additional search work the current index performs compared with a freshly clustered index, using a sample of the
+  table [22].
+
+An optional background worker can automate recalibration and rebuilding when `pg_cubelet` is loaded through
+`shared_preload_libraries` and indexes are scheduled with `cubelet.schedule_maintenance()`. The worker also
+schedules a flat index by itself once insertions have grown it to twice `small_n_threshold` (2,000 rows by default)
+and the table's statistics confirm that it has outgrown the threshold.
+
+The worker rebuilds flat indexes that have outgrown their intended size, and can rebuild larger indexes once they
+pass configured size thresholds (`cubelet.auto_rebuild_at`, 100,000 and 1,000,000 rows by default) and have at
+least doubled since their previous build. It does not rebuild an index holding more than twice the largest of these
+sizes, but warns that a rebuild is due. An index that was not built flat it also recalibrates once a fifth of its
+rows are new, and it warns when the accumulated extra cost of searching an increasingly inefficient index has
+reached the cost of rebuilding it (by default; `debt_threshold` sets how many rebuilds' worth). This last decision
+follows a rent-or-buy principle: continue using the existing index while its additional search overhead remains
+cheaper than paying for a rebuild [23].
+
+The [operator runbook](docs/runbook.md#index-maintenance) describes the maintenance procedures and monitoring in
+more detail.
 
 ### Papers
 
