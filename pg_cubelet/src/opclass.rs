@@ -73,6 +73,10 @@ macro_rules! vector_opclass_ddl {
     requires = [cubelet, am_handler]
 )]
 fn install_opclasses() {
+    crate::pg::with_safe_search_path(install_missing_opclasses);
+}
+
+fn install_missing_opclasses() {
     let mut made: Vec<&str> = Vec::new();
     let Ok(ns) = catalog::pgvector_namespace() else {
         warning!(

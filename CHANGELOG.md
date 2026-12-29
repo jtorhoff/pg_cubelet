@@ -224,6 +224,11 @@ pg_pinecone's history.
 - **`cubelet.schedule_maintenance` refuses an index on a temporary table** (0A000), which only its own session
   can read. Such a schedule failed each of the worker's rounds until it parked, and
   `cubelet.maintenance_status()` in every other session.
+- **`cubelet.doctor()` runs no operator of another role's.** A query of its compared two types that Postgres has
+  no operator of their own for, so a role allowed to create objects in a schema on the caller's `search_path`
+  (`public`, for a database's owner) could make one, which ran as the superuser who called `doctor()` while a
+  schedule was parked. It now runs under `pg_catalog, pg_temp`, and names a parked index with its schema.
+  `cubelet._install_opclasses()`, run by hand, likewise.
 - **`cubelet.doctor()` warns where `cubelet.databases` leaves the database out** while it needs the maintenance
   worker; `worker` was `ok` for as long as the launcher ran. The hint has the SQL that adds it. A
   `shared_preload_libraries` entry with a path (`$libdir/pg_cubelet`) no longer counts as not preloaded.
