@@ -12,6 +12,9 @@ use crate::{
     pg::{self, DbText},
 };
 
+// Not a `pg_extension_config_dump` table: a restore loads such rows
+// before it creates the indexes they name, so `regclass` input fails
+// and takes the whole restore with it (`pg_restore -1`).
 extension_sql!(
     r#"
         CREATE TABLE cubelet.index_maintenance (
@@ -89,11 +92,6 @@ extension_sql!(
         );
 
         REVOKE ALL ON cubelet.index_maintenance FROM PUBLIC;
-
-        -- State (an operator's standing maintenance policy per
-        -- index): dumped.
-        SELECT pg_catalog.pg_extension_config_dump(
-            'cubelet.index_maintenance', '');
     "#,
     name = "pg_cubelet_index_maintenance",
     requires = [cubelet],

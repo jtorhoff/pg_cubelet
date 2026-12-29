@@ -246,10 +246,9 @@ pub(crate) fn check(
                         index_relid,
                         &format_sql(
                             "pg_cubelet: %s is not a pg_cubelet \
-                             index (schedules are restored by name): \
-                             DELETE FROM cubelet.index_maintenance \
-                             WHERE index_relid = \
-                             %L::pg_catalog.regclass;",
+                             index: DELETE FROM \
+                             cubelet.index_maintenance WHERE \
+                             index_relid = %L::pg_catalog.regclass;",
                             &[&name, &name],
                         ),
                     );

@@ -224,6 +224,19 @@ tests, so a fresh index shows about 0. It is `NULL` before a reading and, as
 noise and adds no debt; below 0.10 where the tests ran on table rows: without `calibration_queries`, or with
 one the worker cannot use.
 
+**A dump does not hold the schedules**, as a restore could not load them before it has made the indexes
+(`pg_upgrade` keeps them). To carry them over, run this in the old database, as a superuser, and what it prints
+in the new one once it is restored, as each table's owner or a superuser:
+
+```sql
+SET search_path = pg_catalog;   -- prints the names with their schemas
+SELECT format('SELECT cubelet.schedule_maintenance(%L, %L);', m.index_relid, m.debt_threshold)
+FROM cubelet.index_maintenance AS m
+JOIN pg_class AS c ON c.oid = m.index_relid::oid;   -- not those of dropped indexes
+```
+
+A flat index that has outgrown its threshold the worker schedules by itself again.
+
 `schedule_maintenance` only registers a policy — it never runs a REINDEX by itself. **While
 `cubelet.auto_maintain` is `on`** (the default) the background worker checks every scheduled index each round,
 and does one of these:

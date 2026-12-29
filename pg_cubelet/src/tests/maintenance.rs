@@ -3051,8 +3051,25 @@ fn index_overread_refuses_a_costly_test() {
     assert!(reports.iter().any(|r| r.hint == hint), "{hint}");
 }
 
-/// A schedule restored by name to another kind of index fails and
-/// parks, where every round would pass over it unseen.
+/// `pg_dump` leaves the schedules out: a restore loads the rows of
+/// an extension's tables before it creates the indexes these name,
+/// so it would fail on the first.
+#[pg_test]
+fn a_dump_leaves_the_schedules_out() {
+    let dumped = Spi::get_one::<i64>(
+        r#"
+            SELECT COUNT(*)
+            FROM pg_catalog.pg_extension AS e
+            WHERE
+                e.extname = 'pg_cubelet'
+                AND e.extconfig IS NOT NULL
+        "#,
+    );
+    assert_eq!(dumped, Ok(Some(0)));
+}
+
+/// A schedule whose OID is another kind of index's fails and parks,
+/// where every round would pass over it unseen.
 #[pg_test]
 fn a_schedule_of_another_kind_of_index_fails() {
     install_am_opclasses();
