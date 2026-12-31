@@ -8,7 +8,9 @@ pg_pinecone's history.
 - **A cosine index leaves zero vectors out**, as pgvector's indexes do. pgvector's `<=>` is `NaN` for them, which
   sorts last; the index took their distance for 1 and returned them ahead of every row further than that, in whose
   place they came under a `LIMIT`. They no longer take part in k-means or calibration either. `REINDEX` an index
-  that holds some.
+  that holds some. A rebuild still reads them, so the worker counts them when it decides whether an index is too
+  large for it (twice the largest `cubelet.auto_rebuild_at`), and rebuilds an index that they left flat only once
+  it has grown to a fifth of the table's rows.
 - **Fixed: a concurrent build could leave an index that refused every insert.** If all rows of a table larger than
   half of `cubelet.build_work_mem` were deleted between two of the build's reads of it, the index had lists without
   a page, and each `INSERT` failed with `corrupt index — no list has a head page to insert into` until a `REINDEX`.

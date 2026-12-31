@@ -374,6 +374,9 @@ struct Trained {
     found: Vec<(calibrate::Tid, Vec<f32>)>,
     /// Planned flat, or the counted rows were gone by the sample.
     is_flat: bool,
+    /// What the metapage says it was built under: the reloption's,
+    /// or more ([`train::fallen_flat`]).
+    small_n_threshold: u32,
 }
 
 /// What the assign/encode pass left for the write.
@@ -489,7 +492,7 @@ pub(crate) unsafe fn build_index(
         write_index(
             &ctx,
             encoded,
-            &train::flat(&ctx),
+            &train::fallen_flat(&ctx, &counted),
             Fallback::None,
             &mut phases,
         );

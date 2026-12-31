@@ -681,17 +681,19 @@ fn fork_pages(
 /// `ambuildempty` writes a whole empty index into an unlogged
 /// index's `INIT_FORKNUM`, which `ResetUnloggedRelations` copies over
 /// the main fork after a crash: page for page what a build on an
-/// empty table writes, whatever the table held. (The kill drill does
+/// empty table writes, whatever the table held: rows of no list as
+/// well, whose build stores another threshold. (The kill drill does
 /// the crash.)
 #[pg_test]
 fn an_init_fork_is_what_an_empty_table_builds() {
     install_am_opclasses();
     run_sql("CREATE EXTENSION IF NOT EXISTS pageinspect");
-    for (name, rows, columns) in [
-        ("plain", 0, "embedding vector_l2_ops"),
-        ("plain", 700, "embedding vector_l2_ops"),
-        ("keyed", 0, "embedding vector_cosine_ops, tenant"),
-        ("keyed", 700, "embedding vector_cosine_ops, tenant"),
+    for (name, rows, scale, columns) in [
+        ("plain", 0, 1, "embedding vector_l2_ops"),
+        ("plain", 700, 1, "embedding vector_l2_ops"),
+        ("keyed", 0, 1, "embedding vector_cosine_ops, tenant"),
+        ("keyed", 700, 1, "embedding vector_cosine_ops, tenant"),
+        ("zeros", 2_000, 0, "embedding vector_cosine_ops, tenant"),
     ] {
         let mut forks = Vec::new();
         for (kind, fork, held) in
@@ -715,13 +717,14 @@ fn an_init_fork_is_what_an_empty_table_builds() {
                     SELECT
                         g,
                         (
-                        SELECT ARRAY_AGG(sin(g * i)::REAL)
+                        SELECT ARRAY_AGG((sin(g * i)
+                            * %L::INTEGER)::REAL)
                         FROM GENERATE_SERIES(1, 8) AS i
                     )::VECTOR(8),
                         g %% 3
                     FROM GENERATE_SERIES(1, %L::BIGINT) AS g
                 "#,
-                &[&table, &held],
+                &[&table, &scale, &held],
             );
             run_fmt(
                 "CREATE INDEX %I ON %I USING cubelet (%s) WITH \
@@ -729,7 +732,11 @@ fn an_init_fork_is_what_an_empty_table_builds() {
                  seed = 9)",
                 &[&index, &table, &columns],
             );
-            assert_eq!(index_meta(&index).is_flat(), held == 0);
+            let meta = index_meta(&index);
+            assert_eq!(meta.is_flat(), held * scale == 0);
+            if held > 0 && scale == 0 {
+                assert_eq!(meta.small_n_threshold, 200, "premise");
+            }
             forks.push(fork_pages(&index, fork));
         }
         assert_eq!(forks[0].len(), forks[1].len(), "{name}, {rows}");
@@ -1030,7 +1037,14 @@ fn a_vacuum_that_truncates_the_heap_leaves_no_dead_tid() {
         )
     };
     let before = blocks();
-    dblink_exec(&conninfo, "DELETE FROM tail WHERE id > 1500");
+    dblink_exec(
+        &conninfo,
+        r#"
+            DELETE FROM tail
+            WHERE
+                id > 1500
+        "#,
+    );
     // Another test's snapshot or a lock can hold one VACUUM back.
     let start = std::time::Instant::now();
     while blocks() >= before {

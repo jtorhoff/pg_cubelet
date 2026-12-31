@@ -295,8 +295,9 @@ pub(crate) fn init() {
         c"Sizes, in rows, at which the pg_cubelet background worker \
           REINDEXes a scheduled index that grew past one of them \
           and to twice its rows since its last build. Any other \
-          index that is due, or one more than twice the largest \
-          size, it warns of in the server log instead.",
+          index that is due, or one whose table has more vectors \
+          than twice the largest size, it warns of in the server \
+          log instead.",
         c"Row counts above 0, separated by commas. Empty: it only \
           warns, of a flat index that outgrew its \
           small_n_threshold too. Does nothing while \

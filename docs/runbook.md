@@ -124,7 +124,7 @@ SELECT * FROM cubelet.index_calibration('items_idx');
 -- nprobe | pool | calib_nprobe | calib_pool | calib_recall | calib_samples | target_recall | calib_reached | queries_source | queries_count | calib_fallback
 ```
 
-- `nprobe` and `pool` are what an unfiltered scan uses (`SET cubelet.scan_fraction` and `cubelet.rescore_multiplier` override them per session). `calib_samples = 0` on a clustered index means the build measured nothing and the fallback defaults apply, `ceil(4 x sqrt(n_lists))` lists and 1,000 rows. `calib_fallback` says why: `NULL` for a table under 500 rows; `too_few_live` for a clustered table of 500 rows or more with fewer than 500 live, or a concurrent build that found fewer than 50 of its sample rows still live. `VACUUM` and `REINDEX` fix the latter. A flat index scans exactly and shows `NULL`s; once `VACUUM` has split its list it shows the fallback defaults with `calib_samples = 0`, at any size, until it is rebuilt.
+- `nprobe` and `pool` are what an unfiltered scan uses (`SET cubelet.scan_fraction` and `cubelet.rescore_multiplier` override them per session). `calib_samples = 0` on a clustered index means the build measured nothing and the fallback defaults apply, `ceil(4 x sqrt(n_lists))` lists and 1,000 rows. `calib_fallback` says why: `NULL` for a table under 500 rows; `too_few_live` for a clustered table of 500 rows or more with fewer than 500 live, or a build that found fewer than 50 of its sample rows fit to be queries: still live (a concurrent build's table can lose them) and, for a cosine index, with a vector that is not zero. `VACUUM` and `REINDEX` fix it, unless most vectors are zero: give those rows others first. A flat index scans exactly and shows `NULL`s; once `VACUUM` has split its list it shows the fallback defaults with `calib_samples = 0`, at any size, until it is rebuilt.
 - `calib_reached = f` means no pair on the grid reached the target (the NOTICE said so) and the cheapest pair near the best recall was kept, which on data with no cluster structure can be a near-exhaustive scan. Lower `target_recall` to trade recall for speed, unset a `rescore_multiplier` that pins the pool too low, or raise `n_lists`.
 - By default the sample is rows of the table (each left out of its own search), so the numbers describe queries that look like the rows; for a query set unlike the data, [calibrate on real queries](#calibrate-with-real-queries) instead. A query set unlike the data (question embeddings against passage embeddings, queries concentrated on a few tenants) can land below the target: on wiki_dpr rows read 0.01 to 0.04 above held-out queries, and the build's 0.01 offset covers a part of that. Measure recall@10 of real queries against the exact answers (the same query with `SET cubelet.am_enabled = off`), sweep `cubelet.scan_fraction` and `cubelet.rescore_multiplier` with `SET`, then pin the pool in the index with `ALTER INDEX items_idx SET (rescore_multiplier = 5)` and `REINDEX` (the build calibrates the probe count for that pool), or raise `target_recall` until the measured recall is where you want it.
 - A query the first batch cannot fill (a `LIMIT` above the pool, a selective `WHERE` the index cannot push) goes on under `cubelet.iterative_scan = auto`, up to `cubelet.max_scan_tuples` rescored rows: watch `capped` in `cubelet.last_scan_stats()`; `SET cubelet.iterative_scan = off` returns the whole rescored pool and nothing more (the early stop, `cubelet.scan_prune`, is `auto`'s first batch only).
@@ -243,7 +243,8 @@ and does one of these:
 - **It rebuilds an index that has grown past a size** of `cubelet.auto_rebuild_at`, by default 100,000 and
   1,000,000 rows, searched or not: once a size, and only if the index has at least twice the rows of its last
   build. It counts by the index and by the table's statistics, whichever is less, so rows deleted since do not
-  count once the table is analyzed.
+  count once the table is analyzed. Whether an index is too large for it goes by the column's statistics alone, if
+  it has any: a rebuild reads every vector of the table, those too that a cosine index leaves out as zero.
 - **It rebuilds a flat index that has outgrown its `small_n_threshold`** (at 2,000 rows by default, see below).
 - **It warns of any other index that is due**, once in the server log with the `REINDEX` to run, and again each
   time its debt has doubled: one whose `debt` has reached its `debt_threshold`, and one that has grown as above
@@ -358,7 +359,9 @@ A rebuild that leaves a flat index flat changes nothing, and an index built flat
 or not: its growth decides. So the worker rebuilds a scheduled flat index, whatever its `debt_threshold`, by the
 same two counts: only once inserts have grown it to twice its `small_n_threshold`, and not while the table's
 statistics say the rebuild would stay flat (a table without statistics goes by the index's own count).
-`cubelet.maintenance_status()` shows no debt for it.
+`cubelet.maintenance_status()` shows no debt for it. A cosine index whose table has almost only zero vectors is
+built flat whatever its threshold, by a build that reads the whole table: its next rebuild waits until it holds
+a fifth of the rows the table had, if that is more than twice the threshold.
 
 A scheduled index of a format this build does not read (a development build's, or a newer release's after a
 downgrade) fails its attempt each round until it parks; the worker does not rebuild it, so `REINDEX INDEX` it
@@ -446,8 +449,8 @@ first, and fails without building another if it cannot, as `last_error` in `cube
 attempt, whose `last_error` begins `its last rebuild was cut off`. The first in a row it tries again at once, as a
 shutdown is no fault of the index's. From the second on the rebuild waits, 20 minutes, then 40 and so on, and parks
 at `cubelet.maintenance_max_attempts`: a rebuild that takes the server down does not do so in every round. If the
-server log shows that it did, lower `cubelet.build_work_mem` for the worker (`ALTER DATABASE .. SET`) before you
-unpark the schedule.
+server log shows that it did, lower `cubelet.build_work_mem` for the worker (`ALTER DATABASE .. SET`, then
+`pg_terminate_backend` it: the one that runs keeps the old value) before you unpark the schedule.
 
 Where transactions run for longer than 10 minutes as a rule, let the rebuilds wait longer:
 `ALTER DATABASE app SET lock_timeout = '1h'`. It holds for every new session of that database, and for the

@@ -264,9 +264,19 @@ fn growth_of(
     FlatGrowth {
         outgrown: outgrew(rows, rebuilds_under),
         counted: vectors.map(|v| holds_lists(v, rebuilds_under)),
-        allowed: RebuildSizes::current()
-            .allow(rows_held(now, vectors)),
+        allowed: RebuildSizes::current().allow(rows_read(
+            now,
+            vectors,
+            nulls_known(index),
+        )),
     }
+}
+
+/// Whether the statistics tell how many of the column's rows are
+/// NULL: else [`vectors_by_statistics`] counts those as vectors.
+fn nulls_known(index: Index) -> bool {
+    pg::null_fraction(index.table_oid(), index.vector_attnum())
+        .is_some()
 }
 
 /// The rows of `index`'s table with a vector, by its statistics.
@@ -290,6 +300,21 @@ fn rows_held(
     vectors.map_or(counted, |vectors| counted.min(vectors as u64))
 }
 
+/// The rows whose vectors a rebuild reads of an index that `counted`
+/// its own: by the statistics, the zero vectors too that a cosine
+/// index leaves out. Without `nulls_known`, [`rows_held`]: a column
+/// of NULLs is read for nothing.
+fn rows_read(
+    counted: u64,
+    vectors: Option<f64>,
+    nulls_known: bool,
+) -> u64 {
+    match vectors {
+        Some(vectors) if nulls_known => vectors as u64,
+        _ => rows_held(counted, vectors),
+    }
+}
+
 /// Whether `index`, built with lists, has grown past a size of
 /// `cubelet.auto_rebuild_at` since ([`RebuildSizes::passed`]).
 fn list_growth(
@@ -304,12 +329,14 @@ fn list_growth(
     let built = u64::from(meta.total_vectors);
     let inserted =
         u64::from(metapage::read_inserted_count_fresh(index));
-    let rows =
-        rows_held(built + inserted, vectors_by_statistics(index));
+    let counted = built + inserted;
+    let vectors = vectors_by_statistics(index);
 
-    sizes
-        .passed(built, rows)
-        .then(|| Grown::of(sizes.allow(rows)))
+    sizes.passed(built, rows_held(counted, vectors)).then(|| {
+        let read = rows_read(counted, vectors, nulls_known(index));
+
+        Grown::of(sizes.allow(read))
+    })
 }
 
 /// TEST-ONLY: whether `tests::owe` marked this file of `index` as one
@@ -337,21 +364,26 @@ fn test_marked(index: Index) -> bool {
 /// flat index that has `rows`: the insert that warns calls this,
 /// so the rebuild its warning promises does not wait for the
 /// worker's nap or respawn. An index with a schedule of its own
-/// is not told apart: its round may rebuild nothing.
+/// is not told apart: its round may rebuild nothing. Returns whether
+/// the worker rebuilds an index of its size, once the statistics
+/// have caught up.
 pub(crate) fn wake_for_outgrown(
     index: Index,
     rows: FlatRows,
-) {
-    if crate::gucs::AUTO_MAINTAIN.get()
-        && !index.is_temporary()
-        && growth_of(index, rows).rebuilds_unasked()
-    {
+) -> bool {
+    if !crate::gucs::AUTO_MAINTAIN.get() || index.is_temporary() {
+        return false;
+    }
+    let growth = growth_of(index, rows);
+    if growth.rebuilds_unasked() {
         crate::worker::wake::request_round();
     }
+
+    growth.allowed
 }
 
-/// Whether inserts grew a flat index to twice the threshold it was
-/// built under, where an insert first warns, and to the one a
+/// Whether inserts grew a flat index to twice the threshold its
+/// metapage has, where an insert first warns, and to the one a
 /// rebuild builds under. At least that first threshold's worth of
 /// them: an index built flat from dead rows alone is past both
 /// from its build. A zero threshold, under which only a table
@@ -421,7 +453,7 @@ pub(super) fn compute_drift(
 mod tests {
     use super::{
         Drift, FlatGrowth, FlatRows, Grown, drift_from_counts,
-        holds_lists, outgrew, rows_held,
+        holds_lists, outgrew, rows_held, rows_read,
     };
 
     #[test]
@@ -489,6 +521,12 @@ mod tests {
         assert_eq!(rows_held(100, None), 100);
         assert_eq!(rows_held(100, Some(40.5)), 40);
         assert_eq!(rows_held(100, Some(400.0)), 100);
+        // Zero vectors, say, which a rebuild reads all the same.
+        assert_eq!(rows_read(100, Some(400.0), true), 400);
+        assert_eq!(rows_read(100, Some(40.5), true), 40);
+        // Or NULLs, which it does not.
+        assert_eq!(rows_read(100, Some(400.0), false), 100);
+        assert_eq!(rows_read(100, None, false), 100);
     }
 
     fn counted(

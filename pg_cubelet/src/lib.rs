@@ -302,7 +302,8 @@ mod cubelet {
     /// was set but unreadable, rows were used); `NULL` when nothing
     /// was measured. `calib_fallback`: `too_few_live` when a
     /// clustered build of 500 rows or more found fewer than 500
-    /// live, or fewer than 50 sample rows still live, and did not
+    /// live, or fewer than 50 sample rows still live (and, for a
+    /// cosine index, with a vector that is not zero), and did not
     /// calibrate, else `NULL`. Needs `SELECT` on the table. Errors
     /// if `index` is not a pg_cubelet index.
     #[pg_extern(stable)]
@@ -414,8 +415,8 @@ mod cubelet {
     /// rows) it adds no debt. An index dropped since it was scheduled
     /// shows `index_name = '<dropped:OID>'` and `NULL` drift columns.
     /// `retry_after`: no rebuild before then, as one on its table
-    /// gave up on a lock, or two of its own in a row were cut off
-    /// or could not begin; else `NULL`.
+    /// gave up on a lock, or its own could not drop an earlier
+    /// copy, or was cut off after another failure; else `NULL`.
     #[pg_extern]
     #[allow(clippy::type_complexity)]
     fn maintenance_status() -> TableIterator<

@@ -968,7 +968,8 @@ fn index_format_check(indexes: Result<&Indexes, &str>) -> DoctorRow {
 }
 
 /// Warns of indexes their last build left on the uncalibrated
-/// defaults: too few of the table's rows were live.
+/// defaults: too few of the table's rows were live, or most have a
+/// zero vector, which is no query of a cosine index.
 fn calibration_check(indexes: Result<&Indexes, &str>) -> DoctorRow {
     let Ok(indexes) = indexes else {
         return warn(
@@ -982,12 +983,14 @@ fn calibration_check(indexes: Result<&Indexes, &str>) -> DoctorRow {
     if !indexes.uncalibrated.is_empty() {
         detail.push(format!(
             "on the uncalibrated defaults, the last build found too \
-             few live rows to calibrate on: {}",
+             few live rows to calibrate on (for a cosine index, rows \
+             whose vector is not zero): {}",
             indexes.uncalibrated.join(", ")
         ));
         hint.push(
             "VACUUM each one's table once older transactions end, \
-             then REINDEX INDEX CONCURRENTLY it",
+             then REINDEX INDEX CONCURRENTLY it; where most rows \
+             have a zero vector, give them another first",
         );
     }
     if !indexes.calibration_unseen.is_empty() {
@@ -2076,7 +2079,7 @@ mod tests {
             ..Indexes::default()
         }));
         assert!(
-            both.2.contains("calibrate on: public.a; not checked")
+            both.2.contains("is not zero): public.a; not checked")
                 && both.2.ends_with(": public.b"),
             "{both:?}"
         );

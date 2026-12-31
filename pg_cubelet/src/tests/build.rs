@@ -2796,7 +2796,12 @@ fn cosine_ids(
 ) -> Vec<i64> {
     run_sql("SET enable_seqscan = OFF");
     let sql = format_sql(
-        "SELECT id FROM %I ORDER BY v <=> %L LIMIT %L",
+        r#"
+            SELECT id
+            FROM %I
+            ORDER BY v <=> %L
+            LIMIT %L
+        "#,
         &[&table, &query, &k],
     );
     let plan = explain_lines(&sql).join("\n");
@@ -2823,7 +2828,12 @@ fn a_cosine_index_leaves_zero_vectors_out() {
         ("zero_halfvec", "halfvec", "halfvec_cosine_ops"),
     ] {
         run_fmt(
-            "CREATE TABLE %I (id BIGINT, v %I(2))",
+            r#"
+                CREATE TABLE %I (
+                    id BIGINT,
+                    v %I(2)
+                )
+            "#,
             &[&table, &ty],
         );
         run_fmt(
@@ -2854,14 +2864,19 @@ fn a_cosine_index_leaves_zero_vectors_out() {
         assert_eq!(meta_inserted_since_build(&index), 1);
         assert_eq!(cosine_ids(table, "[1,0]", 3), [1, 5, 2]);
         // As a sort of the whole table has them, up to the NaNs.
-        run_sql(
-            "SET enable_indexscan = OFF; SET enable_seqscan = on",
-        );
+        run_sql("SET enable_indexscan = OFF");
+        run_sql("SET enable_seqscan = on");
         let sorted = rq_ids(&format_sql(
-            "SELECT id FROM %I ORDER BY v <=> '[1,0]' LIMIT 3",
+            r#"
+                SELECT id
+                FROM %I
+                ORDER BY v <=> '[1,0]'
+                LIMIT 3
+            "#,
             &[&table],
         ));
-        run_sql("RESET enable_indexscan; RESET enable_seqscan");
+        run_sql("RESET enable_indexscan");
+        run_sql("RESET enable_seqscan");
         assert_eq!(sorted, [1, 5, 2]);
     }
 }
@@ -2873,7 +2888,15 @@ fn a_cosine_index_leaves_zero_vectors_out() {
 fn a_clustered_cosine_index_leaves_zero_vectors_out() {
     install_am_opclasses();
     let table = "zero_lists";
-    run_fmt("CREATE TABLE %I (id BIGINT, v VECTOR(32))", &[&table]);
+    run_fmt(
+        r#"
+            CREATE TABLE %I (
+                id BIGINT,
+                v VECTOR(32)
+            )
+        "#,
+        &[&table],
+    );
     let mut vectors =
         deterministic_clustered_vectors(23, 2_000, 32, 6);
     for v in vectors.iter_mut().step_by(4) {
@@ -2916,7 +2939,14 @@ fn a_clustered_cosine_index_leaves_zero_vectors_out() {
     assert_eq!(found.len(), 1_500);
     assert!(found.iter().all(|id| id % 4 != 1), "{found:?}");
 
-    run_fmt("UPDATE %I SET v = v - v", &[&table]);
+    run_fmt(
+        r#"
+            UPDATE %I
+            SET
+                v = v - v
+        "#,
+        &[&table],
+    );
     let (_, reports) =
         capture_reports(|| run_sql("REINDEX INDEX zero_lists_idx"));
     // The dead versions, which an older snapshot may still read, are
@@ -2927,6 +2957,130 @@ fn a_clustered_cosine_index_leaves_zero_vectors_out() {
         reports.iter().map(|r| &r.message).collect::<Vec<_>>()
     );
     assert!(index_meta("zero_lists_idx").is_flat());
+}
+
+/// A cosine index's filter statistics are of the rows it holds: of a
+/// zero vector's row neither the value nor a NULL.
+#[pg_test]
+fn a_cosine_index_counts_no_filter_value_of_a_zero_vector() {
+    install_am_opclasses();
+    let table = "zero_filter";
+    run_fmt(
+        r#"
+            CREATE TABLE %I (
+                id BIGINT,
+                embedding VECTOR(32),
+                tenant BIGINT
+            )
+        "#,
+        &[&table],
+    );
+    let mut vectors =
+        deterministic_clustered_vectors(29, 2_000, 32, 6);
+    for v in vectors.iter_mut().step_by(4) {
+        v.fill(0.0);
+    }
+    // A zero vector's tenant is NULL or its own.
+    bulk_insert_vectors_with_tenant(table, &vectors, |i| {
+        match i % 8 {
+            0 => None,
+            4 => Some((10_000 + i).to_string()),
+            odd => Some((odd % 2).to_string()),
+        }
+    });
+
+    for never_hold in [false, true] {
+        crate::engine::build::TEST_NEVER_HOLD.set(never_hold);
+        run_fmt(
+            "CREATE INDEX zero_filter_idx ON %I USING cubelet \
+             (embedding vector_cosine_ops, tenant) WITH \
+             (small_n_threshold = 100)",
+            &[&table],
+        );
+        crate::engine::build::TEST_NEVER_HOLD.set(false);
+        let open = open_index_oid(am_format_oid("zero_filter_idx"));
+        let meta = crate::engine::metapage::read(open.index());
+        let mut stats = crate::engine::stats::read(
+            open.index(),
+            meta.stats_start,
+        );
+        drop(open);
+        stats.entries.sort_unstable();
+        // Of each 8 rows 2 and 6 have tenant 0, the odd ones 1.
+        assert_eq!(stats.entries, [(0, 500), (1, 1_000)]);
+        assert_eq!((stats.null_count, stats.total), (0, 1_500));
+        run_sql("DROP INDEX zero_filter_idx");
+    }
+}
+
+/// A cosine table of zero vectors falls flat at each rebuild, which
+/// reads all of it: the next is due after inserts of a tenth of its
+/// rows, whatever its threshold, and not after a few, rolled back
+/// or not. Another index keeps its threshold.
+#[pg_test]
+fn a_cosine_index_fallen_flat_is_not_due_after_a_few_inserts() {
+    install_am_opclasses();
+    let table = "zero_due";
+    stream_table(table, 32, 300);
+    run_fmt(
+        r#"
+            CREATE TABLE %I AS
+            SELECT
+                id,
+                (embedding - embedding)::VECTOR(32) AS embedding
+            FROM %I
+        "#,
+        &[&"zero_all", &table],
+    );
+    run_sql("ANALYZE zero_all");
+    run_sql(
+        "CREATE INDEX zero_all_idx ON zero_all USING cubelet \
+         (embedding vector_cosine_ops) WITH (small_n_threshold = 1)",
+    );
+    let meta = index_meta("zero_all_idx");
+    assert!(meta.built_flat());
+    assert_eq!((meta.total_vectors, meta.small_n_threshold), (0, 30));
+    let due = |rows: usize| {
+        for _ in 0..rows {
+            run_fmt(
+                r#"
+                    INSERT INTO zero_all
+                    SELECT
+                        id,
+                        embedding
+                    FROM %I
+                    LIMIT 1
+                "#,
+                &[&table],
+            );
+        }
+        let open = open_index_oid(am_format_oid("zero_all_idx"));
+
+        crate::maintain::flat_growth(open.index())
+            .expect("a flat index")
+            .schedules()
+    };
+    assert!(!due(10), "a few inserts");
+    assert!(!due(49), "one short of twice a tenth");
+    assert!(due(1), "twice a tenth");
+
+    for (opclass, due_from) in
+        [("vector_cosine_ops", 30), ("vector_l2_ops", 1)]
+    {
+        // The sample finds no row, the scan all 300.
+        crate::engine::build::TEST_KEEP_ROWS.set(Some(0));
+        run_fmt(
+            "CREATE INDEX zero_due_idx ON %I USING cubelet \
+             (embedding %I) WITH (small_n_threshold = 1)",
+            &[&table, &opclass],
+        );
+        crate::engine::build::TEST_KEEP_ROWS.set(None);
+        let meta = index_meta("zero_due_idx");
+        assert!(meta.built_flat());
+        assert_eq!(meta.total_vectors, 300);
+        assert_eq!(meta.small_n_threshold, due_from, "{opclass}");
+        run_sql("DROP INDEX zero_due_idx");
+    }
 }
 
 /// A build that still trains k-means but finds fewer than 50 of its

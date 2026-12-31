@@ -2181,7 +2181,7 @@ fn a_rebuild_cut_off_twice_waits(
     db: &str,
     concurrently: bool,
 ) {
-    let (conninfo, before) = drifted_schedule(db);
+    let (conninfo, old_oid) = drifted_schedule(db);
     if !concurrently {
         dblink_exec(
             &conninfo,
@@ -2223,10 +2223,15 @@ fn a_rebuild_cut_off_twice_waits(
         1,
         "the second waits"
     );
-    let file = "SELECT pg_relation_filenode('ric_idx')::BIGINT";
-    let kept = dblink_i64(&conninfo, file);
-    let oid = "SELECT 'ric_idx'::REGCLASS::OID";
-    assert_eq!(dblink_i64(&conninfo, oid), before, "not rebuilt");
+    let filenode_sql =
+        "SELECT pg_relation_filenode('ric_idx')::BIGINT";
+    let old_filenode = dblink_i64(&conninfo, filenode_sql);
+    let oid_sql = "SELECT 'ric_idx'::REGCLASS::OID";
+    assert_eq!(
+        dblink_i64(&conninfo, oid_sql),
+        old_oid,
+        "not rebuilt"
+    );
 
     dblink_exec(
         &conninfo,
@@ -2237,7 +2242,11 @@ fn a_rebuild_cut_off_twice_waits(
         "#,
     );
     round();
-    assert_ne!(dblink_i64(&conninfo, file), kept, "rebuilt after");
+    assert_ne!(
+        dblink_i64(&conninfo, filenode_sql),
+        old_filenode,
+        "rebuilt after"
+    );
     assert_eq!(rebuilt_schedule(&conninfo), 1, "and recorded");
     assert_eq!(schedules("rebuild_name IS NULL"), 1, "no note left");
     drop_scratch(db);
@@ -2251,6 +2260,86 @@ fn a_concurrent_rebuild_cut_off_twice_waits() {
 #[pg_test]
 fn a_plain_rebuild_cut_off_twice_waits() {
     a_rebuild_cut_off_twice_waits("cubelet_worker_cut_ri", false);
+}
+
+/// A plain rebuild that is noted and then passed over, as its table
+/// is locked by then, was not cut off: its note goes, and the next
+/// round counts no failure.
+#[pg_test]
+fn a_plain_rebuild_passed_over_is_not_cut_off() {
+    let db = "cubelet_worker_passed";
+    let (conninfo, before) = drifted_schedule(db);
+    dblink_exec(
+        &conninfo,
+        &format_sql(
+            "ALTER DATABASE %I SET cubelet.maintain_concurrently = \
+             off",
+            &[&db],
+        ),
+    );
+    // The note itself has another session, the worker's own by
+    // `dblink`, lock the table until the worker exits.
+    dblink_exec(&conninfo, "CREATE EXTENSION dblink");
+    dblink_exec(
+        &conninfo,
+        &format_sql(
+            r#"
+                CREATE FUNCTION public.lock_ric()
+                    RETURNS TRIGGER
+                    LANGUAGE plpgsql
+                AS $f$
+                BEGIN
+                    PERFORM public.dblink_connect('locker', %L);
+                    PERFORM public.dblink_exec('locker', 'BEGIN');
+                    PERFORM public.dblink_exec('locker',
+                        'LOCK TABLE public.ric IN ACCESS EXCLUSIVE'
+                        ' MODE');
+                    RETURN NEW;
+                END;
+                $f$
+            "#,
+            &[&conninfo],
+        ),
+    );
+    dblink_exec(
+        &conninfo,
+        r#"
+            CREATE TRIGGER lock_ric
+                AFTER UPDATE OF rebuild_name
+                ON cubelet.index_maintenance
+                FOR EACH ROW
+                WHEN (NEW.rebuild_name IS NOT NULL)
+                EXECUTE FUNCTION public.lock_ric()
+        "#,
+    );
+    let round = || {
+        let (worker, _) = start_round(db);
+        worker.wait_for_shutdown().expect("the round ended");
+    };
+    let file = "SELECT pg_relation_filenode('ric_idx')::BIGINT";
+    let kept = dblink_i64(&conninfo, file);
+    round();
+    assert_eq!(dblink_i64(&conninfo, file), kept, "passed over");
+    assert_eq!(
+        scheduled_where(
+            &conninfo,
+            "attempts = 0 AND rebuild_name IS NULL AND \
+             last_error IS NULL AND last_maintained_at IS NULL"
+        ),
+        1,
+        "neither a note nor a failure"
+    );
+
+    dblink_exec(
+        &conninfo,
+        "DROP TRIGGER lock_ric ON cubelet.index_maintenance",
+    );
+    round();
+    assert_ne!(dblink_i64(&conninfo, file), kept, "then rebuilt");
+    assert_eq!(rebuilt_schedule(&conninfo), 1);
+    let oid = "SELECT 'ric_idx'::REGCLASS::OID";
+    assert_eq!(dblink_i64(&conninfo, oid), before, "in place");
+    drop_scratch(db);
 }
 
 /// [`drifted_schedule`] with a ledger not opened yet.

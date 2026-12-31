@@ -179,7 +179,11 @@ unsafe extern "C-unwind" fn ambuildempty(index: pg_sys::Relation) {
         // `ambuild` has written the main fork: its options, columns
         // and seed.
         let built = metapage::read(idx);
-        for body in crate::engine::build::empty_index(&built) {
+        let threshold =
+            crate::engine::options::effective(idx).small_n_threshold;
+        for body in
+            crate::engine::build::empty_index(&built, threshold)
+        {
             buffer::append_to_init_fork(idx, &body);
         }
     }

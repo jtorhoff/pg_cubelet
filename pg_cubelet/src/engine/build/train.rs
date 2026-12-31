@@ -44,22 +44,44 @@ pub(super) fn train(
         sample_and_train(ctx, counted, plan, held, phases)
     };
 
-    trained(ctx, km, found)
+    let fell_flat = km.is_none() && !plan.planned_flat;
+
+    trained(ctx, counted, km, found, fell_flat)
 }
 
-/// What a flat index is written with.
-pub(super) fn flat(ctx: &BuildCtx) -> Trained {
-    trained(ctx, None, Vec::new())
+/// What a build planned with lists writes a flat index with.
+pub(super) fn fallen_flat(
+    ctx: &BuildCtx,
+    counted: &Counted,
+) -> Trained {
+    trained(ctx, counted, None, Vec::new(), true)
+}
+
+/// The threshold to store for a cosine index that fell flat, and
+/// would each time while nearly all of the table's `rows` have a
+/// zero vector: a tenth of those the build read, so that the inserts
+/// between two such rebuilds are in proportion to what one reads. By
+/// the rows the index holds it could be due after every insert.
+fn fallen_threshold(
+    small_n_threshold: u32,
+    rows: u64,
+) -> u32 {
+    let tenth = u32::try_from(rows / 10).unwrap_or(u32::MAX);
+
+    small_n_threshold.max(tenth)
 }
 
 /// `km`'s lists in their groups, as the pages hold them; `None` for
-/// a flat index.
+/// a flat index. `fell_flat`: it was planned with lists.
 fn trained(
     ctx: &BuildCtx,
+    counted: &Counted,
     km: Option<KMeans>,
     found: Vec<(calibrate::Tid, Vec<f32>)>,
+    fell_flat: bool,
 ) -> Trained {
     let is_flat = km.is_none();
+    let threshold = ctx.opts.small_n_threshold;
     let mut km = km.unwrap_or_else(|| KMeans {
         centroids: vec![vec![0.0; ctx.dim_n]],
     });
@@ -74,6 +96,13 @@ fn trained(
         centers,
         found,
         is_flat,
+        small_n_threshold: if fell_flat
+            && ctx.metric == Metric::Cosine
+        {
+            fallen_threshold(threshold, counted.rows)
+        } else {
+            threshold
+        },
     }
 }
 
@@ -397,4 +426,17 @@ fn fill_sampler(
         Some(chosen) => ctx.scan_chosen(chosen, &mut each),
     }
     phases.report_rows(offered as u64);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fallen_threshold;
+
+    #[test]
+    fn a_fallen_flat_index_waits_for_a_tenth_of_what_it_read() {
+        assert_eq!(fallen_threshold(1, 2_000_000), 200_000);
+        assert_eq!(fallen_threshold(1_000, 5_000), 1_000);
+        assert_eq!(fallen_threshold(0, 9), 0);
+        assert_eq!(fallen_threshold(1, u64::MAX), u32::MAX);
+    }
 }

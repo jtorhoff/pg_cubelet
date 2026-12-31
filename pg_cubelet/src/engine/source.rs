@@ -363,7 +363,7 @@ pub(crate) struct Sampler {
     /// Those read that can be queries, each with its rank.
     found_spares: Vec<(usize, (Tid, Vec<f32>))>,
     /// Query rows left out.
-    queries_out: usize,
+    queries_left_out: usize,
     /// Live rows offered so far.
     seen: usize,
     /// Holds each k-means row normalized: a cosine index's rows
@@ -374,7 +374,8 @@ pub(crate) struct Sampler {
     unit: bool,
     /// The first batch.
     sample: Sample,
-    /// Places whose rows a cosine index leaves out: zero vectors.
+    /// Places of the first batch whose rows a cosine index leaves
+    /// out: zero vectors.
     left_out: HashSet<usize>,
     /// A row on its way to the spill.
     one: Option<Sample>,
@@ -424,7 +425,7 @@ impl Sampler {
             spares: Vec::new(),
             next_spare: 0,
             found_spares: Vec::new(),
-            queries_out: 0,
+            queries_left_out: 0,
             seen: 0,
             unit,
             sample: empty,
@@ -497,8 +498,11 @@ impl Sampler {
         self.next_query += usize::from(query);
         self.next_spare += usize::from(spare.is_some());
         if self.unit && !Metric::Cosine.indexes(&vector) {
-            self.left_out.extend(place);
-            self.queries_out += usize::from(query);
+            // Not those past it, which can be millions: none of them
+            // is put into the spill.
+            let batch = self.sample.rows();
+            self.left_out.extend(place.filter(|&p| p < batch));
+            self.queries_left_out += usize::from(query);
 
             return;
         }
@@ -548,7 +552,7 @@ impl Sampler {
         self.found.extend(
             self.found_spares
                 .into_iter()
-                .take(self.queries_out)
+                .take(self.queries_left_out)
                 .map(|spare| spare.1),
         );
 
@@ -725,9 +729,7 @@ mod tests {
                 tids.dedup();
                 assert_eq!(tids.len(), found.len(), "a row twice");
             } else {
-                assert!(tids.iter().eq(
-                    (0..1_000).step_by(20).collect::<Vec<_>>().iter()
-                ));
+                assert!(tids.into_iter().eq((0..1_000).step_by(20)));
             }
         }
     }

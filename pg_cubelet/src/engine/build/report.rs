@@ -30,13 +30,13 @@ pub(super) fn report_fallback(
 }
 
 /// Says that the build, planned with lists, is flat: when it
-/// `read` them ("sampled", "read"), the table's `seen` live rows
+/// `verb` them ("sampled", "read"), the table's `seen` live rows
 /// held none for the index.
 pub(super) fn report_no_rows(
     ctx: &BuildCtx,
     plan: &Plan,
     seen: u64,
-    read: &str,
+    verb: &str,
 ) {
     let gone = if ctx.metric == Metric::Cosine {
         "gone, or zero vectors, which a cosine index leaves out,"
@@ -51,7 +51,7 @@ pub(super) fn report_no_rows(
     report_fallback(
         format!(
             "pg_cubelet: the index is flat: the {seen} live rows \
-             counted were {gone} when the build {read} them{lost}"
+             counted were {gone} when the build {verb} them{lost}"
         ),
         format!(
             "once the table has its rows: {}",

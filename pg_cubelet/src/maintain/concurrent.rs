@@ -212,8 +212,9 @@ const CUT_OFF: &str = "its last rebuild was cut off: the worker or \
                        could not be recorded; the server log says \
                        which";
 
-/// Clears the note of [`begin_rebuild`] once a check has run `due`'s
-/// plain REINDEX, or left it: it was not cut off.
+/// Clears the note of [`begin_rebuild`] where `due`'s rebuild was not
+/// cut off and nothing else records its end: after the check that ran
+/// or left a plain REINDEX, and where a concurrent one never began.
 pub(crate) fn end_rebuild(due: &Due) {
     // An ERROR is reported; the note then counts as one cut off.
     let _ = bookkeeping(due, || {
