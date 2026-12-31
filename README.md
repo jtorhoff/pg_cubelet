@@ -220,7 +220,7 @@ calibrating the resulting index.
    [14–17]. The transformation spreads information across dimensions, making a compact binary representation more
    effective. After rotation, the sign of each component determines one bit of the RaBitQ code. The resulting
    representation requires approximately one bit per dimension, rather than storing a full floating-point value for
-   every dimension.
+   every dimension. Each code is a corner of a small hypercube centered on its list's centroid, hence the name.
 
    The random transformation is not stored explicitly. Instead, it is regenerated from the index's random seed
    using SplitMix64 [18]. This ensures that the same transformation can be reproduced during searches.
