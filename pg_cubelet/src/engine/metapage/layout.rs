@@ -79,9 +79,9 @@ pub(super) struct MetaPageRaw {
     /// and made one untrained list (`MetaPage::built_flat`).
     pub(super) built_lists: u32,
     /// The next full transaction id when pages last began to wait for
-    /// reuse (a split's retired chain, an old directory, or chains
-    /// never published), 0 when none wait: they are reused once no
-    /// snapshot is older (`engine::split`).
+    /// reuse (a split's or a rewrite's retired chain, an old
+    /// directory, or chains never published), 0 when none wait: they
+    /// are reused once no snapshot is older (`engine::split`).
     pub(super) recycle_xid: u64,
     /// Bit 0: a VACUUM began to split or rewrite lists or to group
     /// them anew and has not finished. Bit 1: groups made anew came

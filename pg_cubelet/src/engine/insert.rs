@@ -33,9 +33,9 @@
 //! page this backend's last insert into the list ended on
 //! ([`Directory::tail_hint`]). Pages are only added to a chain, at
 //! its end, so that page leads to the tail while it carries the
-//! chain's id; once it does not (the chain was split, its page freed
-//! or reused), the walk starts over at the head. No chain id is ever
-//! used again.
+//! chain's id; once it does not (the chain was retired, its page
+//! freed or reused), the walk starts over at the head. No chain id is
+//! ever used again.
 //!
 //! ## Concurrency
 //! The chain walk locks one page at a time: the page last seen to be
@@ -50,8 +50,8 @@
 //! conditional lock, or the relation extension lock). The counter
 //! bump locks block 0 alone and releases it before the walk, so no
 //! path holds two page locks but tail + fresh page, which no other
-//! backend can reach yet, and a sealed tail + block 0, in a split's
-//! order.
+//! backend can reach yet, and a sealed tail + block 0, in a
+//! publish's order (`engine::split`).
 //!
 //! ## The drift counter
 //! Every insert bumps `inserted_since_build` in its own record, after
@@ -103,8 +103,9 @@ use super::{
     rabitq, scan,
 };
 
-/// [`append_to_chain`] did not append: a split has retired the chain
-/// since this backend read its directory (or the index is corrupt).
+/// [`append_to_chain`] did not append: a split or a rewrite has
+/// retired the chain since this backend read its directory (or the
+/// index is corrupt).
 #[derive(Debug)]
 pub(crate) struct Retired;
 
@@ -159,8 +160,9 @@ pub(crate) fn insert_row(
 
     let mut outgrown = Some(outgrown);
 
-    // A split (`engine::split`) that has published since the
-    // directory was read moves the generation: read it again.
+    // A split or a rewrite (`engine::split`) that has published
+    // since the directory was read moves the generation: read it
+    // again.
     let mut meta = *meta;
     let mut directory = scan::cached_directory(idx, &meta);
     loop {
@@ -215,7 +217,7 @@ pub(crate) fn insert_row(
         }
         let now = metapage::read(idx);
         if now.generation == meta.generation {
-            // No split published, yet the chain is another's.
+            // Nothing published, yet the chain is another's.
             crate::engine::buffer::corrupt!(
                 idx,
                 "pg_cubelet: corrupt index — list {entry}'s chain \
@@ -374,8 +376,8 @@ fn should_warn_flat_growth(
 /// Walks `chain` to its tail, from `hint` if that is still a page of
 /// it, and appends one record: in place (one page) or by extending
 /// the chain (two pages, one record). Returns the page it is on, the
-/// tail. See the module docs on locking. Refuses a chain a split has
-/// retired, and a page of another chain.
+/// tail. See the module docs on locking. Refuses a chain a split or
+/// a rewrite has retired, and a page of another chain.
 pub(crate) fn append_to_chain(
     index: Index,
     chain: ChainRef,
@@ -454,8 +456,8 @@ pub(crate) fn append_to_chain(
             }
             continue;
         }
-        // Under the tail's lock, which a split holds from its seal to
-        // its publish.
+        // Under the tail's lock, which a split or a rewrite holds
+        // from its seal to its publish.
         if list_page.sealed()
             && metapage::read_generation_fresh(index)
                 != Some(chain.generation)

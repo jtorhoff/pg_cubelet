@@ -21,8 +21,7 @@ fn the_format_word_is_the_low_byte() {
     }
 }
 
-/// pg_pinecone's tags 2 and 3 and a development build's 4 to 7 are
-/// unknown, like any tag no build of this extension lists.
+/// Any tag but this build's is unknown.
 #[test]
 fn an_unknown_tag_has_no_format() {
     for tag in [0, 2, 3, 4, 5, 6, 7, 9, u32::MAX] {

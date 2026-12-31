@@ -4,9 +4,8 @@
 //!
 //! **The layout tag is checked first**: a metapage's first 4 bytes
 //! are a `u32` tag, and only [`MetaPageRaw`] (`layout`, tag 8) is
-//! decoded. Any other tag — pg_pinecone's 2 and 3, a development
-//! build's 4 to 7, a corrupt page — is a clear `ERROR` naming
-//! REINDEX rather than a guess.
+//! decoded. Any other tag (a development build's, a corrupt page) is
+//! a clear `ERROR` naming REINDEX rather than a guess.
 //!
 //! ## Format version
 //!
@@ -180,7 +179,7 @@ fn read_payload(index: Index) -> Payload {
 /// metapage's fields are the tag's, whatever the format: a
 /// reader that depends on the format matches the [`Format`].
 enum Decoded {
-    /// A layout tag this build does not know: pg_pinecone's 2 and 3,
+    /// A layout tag this build does not know: a development build's,
     /// a corrupt page.
     UnknownTag(u32),
     /// This tag in a format or page layout this build does not read:

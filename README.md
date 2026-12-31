@@ -181,8 +181,8 @@ and encoded against the centroid as stored, so the rounding hardly affects their
 PostgreSQL page, and so must a block of 16 vector codes, together with the other fields of its records; this
 imposes the current maximum dimensionality of 3,776.
 
-Sessions read the directory into memory, and again after a list split, a regrouping or a recalibration, and compare
-centroids there as 32-bit floats. They share one copy if it takes 1 MB or more, where
+Sessions read the directory into memory, and again after a list split or rewrite, a regrouping or a recalibration,
+and compare centroids there as 32-bit floats. They share one copy if it takes 1 MB or more, where
 [shared memory allows](docs/reference.md#memory-of-the-centroid-directory).
 
 ### Build
@@ -412,9 +412,9 @@ handled.
 ## Origin
 
 `pg_cubelet` is a fork of [pg_pinecone](https://github.com/pinecone-io/pg_pinecone) by Pinecone Systems, Inc. It
-keeps only the native index engine and drops the rest, including the parts that call Pinecone's service. It is not
-affiliated with or endorsed by Pinecone. The [runbook](docs/runbook.md#moving-from-pg_pinecone) describes how to move
-from pg_pinecone.
+keeps only the native index engine and drops the rest, including the parts that call Pinecone's service. Its on-disk
+format, schema and settings are its own, so a pg_pinecone installation cannot be upgraded to it. It is not affiliated
+with or endorsed by Pinecone.
 
 ## License
 

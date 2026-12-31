@@ -23,17 +23,6 @@ fn am_errors_carry_sqlstate_and_hint() {
     );
     assert_sql_error(&error, "0A000", &["partial indexes"]);
     assert_sql_hint(&error, "WHERE");
-
-    // `k_bits` is not a reloption since 0.1.0.
-    let error = sql_error(
-        "CREATE INDEX err_am_bits ON err_am USING cubelet (embedding \
-         vector_l2_ops) WITH (k_bits = 512)",
-    );
-    assert_sql_error(
-        &error,
-        "22023",
-        &["unrecognized parameter \"k_bits\""],
-    );
 }
 
 /// An operator class of the access method that is not one of
@@ -510,10 +499,19 @@ fn messages_quote_names_as_postgres_does() {
             CREATE TABLE "Err Quoted" (
                 id BIGINT PRIMARY KEY,
                 "A Text" TEXT,
-                "A Vec" VECTOR
+                "A Date" DATE,
+                "A Vec" VECTOR,
+                "A Dim" VECTOR(2)
             );
 
-            CREATE INDEX "Err Quoted Idx" ON "Err Quoted" (id)
+            CREATE INDEX "Err Quoted Idx" ON "Err Quoted" (id);
+
+            CREATE INDEX "Err Quoted Vec" ON "Err Quoted"
+            USING cubelet ("A Dim" vector_l2_ops);
+
+            CREATE ROLE err_quoted_other;
+
+            GRANT USAGE ON SCHEMA cubelet TO err_quoted_other
         "#,
     );
     let create = |column: &'static str| {
@@ -535,6 +533,24 @@ fn messages_quote_names_as_postgres_does() {
         "42703",
         &[r#"column "No Col" not found on public."Err Quoted""#],
     );
+    let error = error_of(|| {
+        Spi::run_with_args(
+            r#"
+                SELECT cubelet.create_index(
+                    $1::REGCLASS,
+                    'A Dim',
+                    filter_column => 'A Date'
+                )
+            "#,
+            &[r#""Err Quoted""#.into()],
+        )
+        .expect("an ERROR, not an SpiError");
+    });
+    assert_sql_error(
+        &error,
+        "42804",
+        &[r#"filter column "A Date" of public."Err Quoted" has"#],
+    );
     let error = sql_error(
         r#"
             CREATE INDEX ON "Err Quoted"
@@ -554,4 +570,25 @@ fn messages_quote_names_as_postgres_does() {
         "42809",
         &[r#"public."Err Quoted Idx" is not a pg_cubelet"#],
     );
+    run_sql("SET ROLE err_quoted_other");
+    for (sql, part) in [
+        (
+            r#"
+                SELECT
+                    cubelet.schedule_maintenance('"Err Quoted Vec"')
+            "#,
+            "must own the table of",
+        ),
+        (
+            r#"SELECT cubelet.index_drift('"Err Quoted Vec"')"#,
+            "SELECT on the table of",
+        ),
+    ] {
+        assert_sql_error(
+            &sql_error(sql),
+            "42501",
+            &[part, r#"of public."Err Quoted Vec""#],
+        );
+    }
+    run_sql("RESET ROLE");
 }

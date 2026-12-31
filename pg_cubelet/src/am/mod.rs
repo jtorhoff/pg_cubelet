@@ -318,9 +318,9 @@ pub(crate) unsafe fn guarded_callback(
     }
 }
 
-/// List splits, new groups and the reuse of retired pages
-/// (`engine::split::maintain`); nothing under `ANALYZE` alone. NULL
-/// `stats` (no bulk-delete ran) keeps the index's statistics.
+/// List splits and rewrites, new groups and the reuse of retired
+/// pages (`engine::split::maintain`); nothing under `ANALYZE` alone.
+/// NULL `stats` (no bulk-delete ran) keeps the index's statistics.
 #[pg_guard]
 unsafe extern "C-unwind" fn amvacuumcleanup(
     info: *mut pg_sys::IndexVacuumInfo,

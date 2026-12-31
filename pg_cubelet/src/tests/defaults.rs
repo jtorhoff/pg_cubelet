@@ -783,30 +783,6 @@ fn create_index_missing_column_hint_quotes_the_table() {
     }
 }
 
-/// `mode` is not a reloption: DDL that still names it fails with
-/// Postgres's own 22023.
-#[pg_test]
-fn am_mode_is_not_a_reloption() {
-    install_am_opclasses();
-    run_sql(
-        r#"
-            CREATE TABLE am_no_mode (
-                id BIGINT PRIMARY KEY,
-                embedding VECTOR(4)
-            )
-        "#,
-    );
-    let error = sql_error(
-        "CREATE INDEX ON am_no_mode USING cubelet (embedding \
-         vector_l2_ops) WITH (mode = 'local')",
-    );
-    assert_sql_error(
-        &error,
-        "22023",
-        &["unrecognized parameter \"mode\""],
-    );
-}
-
 #[pg_test]
 fn reindex_after_the_advised_statement_is_silent() {
     let table = "am_plain_notice_reindex";

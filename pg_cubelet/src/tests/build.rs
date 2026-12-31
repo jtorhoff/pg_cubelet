@@ -2024,17 +2024,31 @@ fn a_build_k_means_has_no_memory_for_fails_alone() {
     install_am_opclasses();
     let table = "kmeans_no_memory";
     stream_table(table, 32, 3_000);
-    crate::engine::build::TEST_NO_KMEANS_MEMORY.set(true);
-    let error = error_of(|| {
-        Spi::run(&format_sql(
-            "CREATE INDEX %I ON %I USING cubelet (embedding \
-             vector_l2_ops) WITH (small_n_threshold = 100, n_lists \
-             = 40)",
-            &[&format!("{table}_idx"), &table],
-        ))
-        .expect("an ERROR, not an SpiError");
-    });
-    crate::engine::build::TEST_NO_KMEANS_MEMORY.set(false);
+    let refused = |hook: &'static std::thread::LocalKey<
+        std::cell::Cell<bool>,
+    >| {
+        hook.set(true);
+        let error = error_of(|| {
+            Spi::run(&format_sql(
+                "CREATE INDEX %I ON %I USING cubelet (embedding \
+                 vector_l2_ops) WITH (small_n_threshold = 100, \
+                 n_lists = 40)",
+                &[&format!("{table}_idx"), &table],
+            ))
+            .expect("an ERROR, not an SpiError");
+        });
+        hook.set(false);
+
+        error
+    };
+    let error = refused(&crate::engine::build::TEST_NO_SAMPLE_MEMORY);
+    assert_sql_error(
+        &error,
+        "53200",
+        &["out of memory for the rows k-means trains on"],
+    );
+    assert_sql_hint(&error, "lower cubelet.build_work_mem");
+    let error = refused(&crate::engine::build::TEST_NO_KMEANS_MEMORY);
     assert_sql_error(
         &error,
         "53200",

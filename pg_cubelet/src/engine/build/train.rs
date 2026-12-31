@@ -20,7 +20,7 @@ use super::{
     hooks::{
         grouped_from, test_batch_rows, test_cancel_batches,
         test_directory_groups, test_keep_rows, test_no_kmeans_memory,
-        test_own_sample,
+        test_no_sample_memory, test_own_sample,
     },
     memory::Batches,
     phases::{Phase, Phases, SCAN_SAMPLE_ROWS},
@@ -182,6 +182,7 @@ fn sample_and_train(
     let lists = kmeans::batch_lists(seen, n_lists);
     let mut sampler =
         Sampler::try_new(places, query_rows, fit, empty, unit)
+            .filter(|_| !test_no_sample_memory())
             .unwrap_or_else(|| no_sample_memory(ctx))
             .with_spares(seen, ctx.seed);
     let mut later = LaterBatches::new(ctx.memory.spill());
@@ -239,9 +240,6 @@ fn sample_and_train(
         },
     );
     phases.begin(Phase::Kmeans, full as u64);
-    if test_no_kmeans_memory() {
-        no_memory(ctx, lists);
-    }
     let mut trained = sample.rows();
     let km = KMeans::try_train_batches(
         &mut sample,
@@ -266,6 +264,7 @@ fn sample_and_train(
             more
         },
     )
+    .filter(|_| !test_no_kmeans_memory())
     .unwrap_or_else(|| no_memory(ctx, lists));
     if batches == Batches::Several {
         debug1!(
@@ -282,17 +281,17 @@ fn sample_and_train(
 }
 
 /// The system refused the memory for the first batch of k-means'
-/// sample, which `cubelet.build_work_mem` sizes. An ERROR: an
-/// allocation that cannot fail would have ended the backend, and
-/// every other session with it.
+/// sample, which `cubelet.build_work_mem` sizes, down to 10 rows a
+/// list. An ERROR: an allocation that cannot fail would have ended
+/// the backend, and every other session with it.
 fn no_sample_memory(ctx: &BuildCtx) -> ! {
     crate::errors::SqlError::new(
         PgSqlErrorCode::ERRCODE_OUT_OF_MEMORY,
         "pg_cubelet: out of memory for the rows k-means trains on",
     )
     .hint(format!(
-        "free memory, or lower cubelet.build_work_mem, which sizes \
-         them, then {}",
+        "free memory, lower cubelet.build_work_mem, or build fewer \
+         lists (n_lists), then {}",
         retry_hint(ctx.idx)
     ))
     .raise()

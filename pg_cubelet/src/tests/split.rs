@@ -3619,9 +3619,9 @@ fn an_error_in_one_rewrite_leaves_the_others() {
     let warning = split_said(&said, &rewrite);
     assert!(
         warning.detail.starts_with(
-            "SQLSTATE XX001; the VACUUM went on; the next VACUUM \
-             tries again, and a later one frees the pages this one \
-             wrote."
+            "SQLSTATE XX001; the VACUUM went on; a later VACUUM, \
+             once no snapshot is older, frees the pages this one \
+             wrote and tries again."
         ),
         "{warning:?}"
     );
@@ -3855,33 +3855,49 @@ fn an_insert_a_rewrite_overtakes_goes_to_the_new_chain() {
 }
 
 /// A list past its bound is split, sparse or not: the split fills
-/// its halves' pages, and nothing is left to rewrite.
+/// its halves' pages, and nothing is left to rewrite, nor counted as
+/// left where rewrites wait for an earlier VACUUM's pages.
 #[pg_test]
 fn a_sparse_list_past_its_bound_is_split_not_rewritten() {
     install_am_opclasses();
     let vectors = gaussian_mixture(269, 8_000, 8, 40, 2.0);
-    let case = SplitCase::new("split_sparse_grown");
-    let oid = case.build(&vectors);
-    let gone = split_delete(&case, oid, |_, i| i % 4 != 0);
-    let full = split_capacity(oid);
-    let sparse = |oid| {
-        split_sizes(oid)
-            .into_iter()
-            .filter(|&(pages, rows)| {
-                pages > 2 * rows.div_ceil(full).max(1)
-            })
-            .count()
-    };
-    let before = sparse(oid);
-    assert!(before > 0, "{:?}", split_sizes(oid));
+    for (table, waits) in
+        [("split_sparse_grown", false), ("split_sparse_waits", true)]
+    {
+        let case = SplitCase::new(table);
+        let oid = case.build(&vectors);
+        let gone = split_delete(&case, oid, |_, i| i % 4 != 0);
+        let full = split_capacity(oid);
+        let sparse = |oid| {
+            split_sizes(oid)
+                .into_iter()
+                .filter(|&(pages, rows)| {
+                    pages > 2 * rows.div_ceil(full).max(1)
+                })
+                .count()
+        };
+        let before = sparse(oid);
+        assert!(before > 0, "{:?}", split_sizes(oid));
 
-    let done = crate::am::test_vacuum_cleanup(oid, false);
+        if waits {
+            split_with(oid, |index, _| {
+                crate::engine::split::test_mark_interrupted(index)
+            });
+        }
+        let done = crate::am::test_vacuum_cleanup(oid, false);
 
-    assert!(done.splits > 0 && done.failed.is_empty(), "{done:?}");
-    assert!((done.compacted as usize) < before, "{done:?}");
-    assert_eq!(done.sparse_left, 0, "{done:?}");
-    assert_eq!(sparse(oid), 0, "{:?}", split_sizes(oid));
-    assert_eq!(split_rows(oid), vectors.len() - gone);
+        assert!(
+            done.splits > 0 && done.failed.is_empty(),
+            "{done:?}"
+        );
+        assert_eq!(
+            (done.compacted, done.sparse_left),
+            (0, 0),
+            "{done:?}"
+        );
+        assert_eq!(sparse(oid), 0, "{:?}", split_sizes(oid));
+        assert_eq!(split_rows(oid), vectors.len() - gone);
+    }
 }
 
 /// A directory page that is damaged takes no rewrite's entry: the
@@ -3922,4 +3938,70 @@ fn a_damaged_directory_page_takes_no_rewrite() {
         assert_eq!(took, 0);
         assert_eq!(split_rows(oid), vectors.len() - gone + 1);
     }
+}
+
+/// No rewrite is published before the last list is copied: each
+/// publish has every session read the directory again, and one after
+/// another, quicker than that read, would hold searches up until the
+/// last.
+#[pg_test]
+fn rewrites_are_published_together() {
+    install_am_opclasses();
+    let vectors = gaussian_mixture(277, 2_000, 8, 2, 2.0);
+    let case = split_sparse_case("split_sparse_together");
+    let oid = case.build(&vectors);
+    split_delete(&case, oid, |_, i| i % 8 != 0);
+    let before = index_meta(&case.index()).generation;
+    let copied = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
+    let seen = copied.clone();
+    crate::engine::split::TEST_ROUND.set(Some(Box::new(
+        move |entry, _| {
+            let now = split_with(oid, |_, meta| meta.generation);
+            seen.borrow_mut().push((entry, now));
+        },
+    )));
+
+    let done = crate::am::test_vacuum_cleanup(oid, false);
+
+    crate::engine::split::TEST_ROUND.set(None);
+    assert_eq!(done.compacted, 2, "{done:?}");
+    assert_eq!(*copied.borrow(), [(0, before), (1, before)]);
+    assert_ne!(index_meta(&case.index()).generation, before);
+}
+
+/// More rows than a page holds, and than the list had, that came
+/// while the others were copied do not stop a rewrite: one catch-up
+/// takes them.
+#[pg_test]
+fn rows_that_come_during_the_copies_do_not_stop_a_rewrite() {
+    install_am_opclasses();
+    let vectors = gaussian_mixture(281, 2_000, 8, 2, 2.0);
+    let case = split_sparse_case("split_sparse_burst");
+    let oid = case.build(&vectors);
+    let gone = split_delete(&case, oid, |_, i| i % 8 != 0);
+    let came = 2 * split_capacity(oid);
+    assert!(came > split_sizes(oid)[0].1, "more than it had");
+    crate::engine::split::TEST_ROUND.set(Some(Box::new(
+        move |entry, round| {
+            if (entry, round) == (0, 0) {
+                split_insert_into(
+                    "split_sparse_burst",
+                    oid,
+                    entry,
+                    10_000,
+                    came as i64,
+                );
+            }
+        },
+    )));
+
+    let done = crate::am::test_vacuum_cleanup(oid, false);
+
+    crate::engine::split::TEST_ROUND.set(None);
+    assert_eq!(
+        (done.compacted, done.sparse_left),
+        (2, 0),
+        "{done:?}"
+    );
+    assert_eq!(split_rows(oid), vectors.len() - gone + came);
 }

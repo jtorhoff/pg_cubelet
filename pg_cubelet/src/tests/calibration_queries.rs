@@ -1400,6 +1400,18 @@ fn native_calib_queries_draw_checks_the_owner_and_not_the_current_user()
                 && w.contains("calq_lonely")),
         "{warnings:?}"
     );
+    let (_, warnings) = capture_warnings(|| {
+        call(
+            Some("public.calq_lonely_q"),
+            Purpose::WorkerRebuild(heap.oid()),
+        );
+    });
+    assert!(
+        warnings.iter().any(|w| w.contains(
+            "the index on public.calq_lonely_t being rebuilt"
+        )),
+        "{warnings:?}"
+    );
     let error = error_of(std::panic::AssertUnwindSafe(|| {
         call(Some("public.calq_lonely_q"), Purpose::Create);
     }));

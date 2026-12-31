@@ -9,14 +9,17 @@ pg_pinecone's history.
   `VACUUM` emptied pages where they were, so every round of updates added pages that nothing filled again, and
   searches read them. `VACUUM` now rewrites a list that takes more than twice the pages its rows fill onto full
   pages, with inserts and searches going on as during a split; a later `VACUUM` frees the old pages for reuse.
+  The new lists are switched to together at the end, as sessions read the centroid directory again after it: with
+  3,956 lists rewritten in one `VACUUM`, four clients' searches waited 0.34 s at most (M1, Docker).
   With half of the rows replaced before each `VACUUM`, an index levelled off at 3.7 times its built size, where
   it had grown by 0.4 times a round. No list is rewritten while pages of an earlier split or rewrite still wait
   for an open snapshot, so a transaction left open holds this up as it holds up `VACUUM`. The server log's VACUUM
   line counts the lists rewritten and those left for the next one.
-- **Fixed: a database's own `role`, `session_authorization` or `default_transaction_read_only` stopped its
-  maintenance.** With one of them set by `ALTER DATABASE .. SET`, every round of the worker in that database ended
-  in an ERROR: it read the extension's tables as that role, or could not record what it found. The worker now pins
-  all three for its session, as it does `search_path`, and a rebuild goes back to the worker's own role, not the
+- **Fixed: a database's own `role`, `session_authorization`, `default_transaction_read_only` or `exit_on_error`
+  stopped its maintenance.** Set by `ALTER DATABASE .. SET`, each of the first three ended every round of the worker
+  in that database in an ERROR: it read the extension's tables as that role, or could not record what it found.
+  The last ended the worker at any error a round survives, a locked table among them. The worker now pins all
+  four for its session, as it does `search_path`, and a rebuild goes back to the worker's own role, not the
   database's, when it is done.
 - **The maintenance worker does not start under `pg_upgrade`**, as autovacuum does not. `pg_upgrade` reads the old
   cluster's next transaction id before it starts that server, so a round's writes there took ids the new cluster
@@ -482,10 +485,9 @@ pg_pinecone's history.
   `pg_cubelet:`; default index name `<table>_<column>_cubelet_idx`. Operator class names are unchanged; the
   on-disk format is not: one metapage layout (tag 8, no `mode` byte) for filtered and unfiltered indexes,
   and the list page layout below. A pg_pinecone index's metapage is an unknown version: every scan and
-  insert refuses it until a `REINDEX`. There is no `ALTER EXTENSION UPDATE` from pg_pinecone: drop it and
-  build the indexes again ([runbook](docs/runbook.md#moving-from-pg_pinecone)). In-place upgrades start at
-  0.1.0; the next release brings `pg_cubelet--0.1.0--<new>.sql`. Not affiliated with Pinecone Systems; see
-  NOTICE.
+  insert refuses it until a `REINDEX`. There is no `ALTER EXTENSION UPDATE` from pg_pinecone. In-place upgrades
+  start at 0.1.0; the next release brings `pg_cubelet--0.1.0--<new>.sql`. Not affiliated with Pinecone Systems;
+  see NOTICE.
 - **PostgreSQL 19 only.** pg_pinecone's PostgreSQL 17 and 18 support is dropped: the `pg17` and `pg18`
   features, `make` and the PGXN metadata accept 19 alone.
 - **Only the native engine.** pg_cubelet is the `cubelet` index access method (IVF lists of RaBitQ codes,
@@ -508,9 +510,6 @@ pg_pinecone's history.
   - `pinecone.outbox_max_attempts` is now `cubelet.maintenance_max_attempts`. No counterpart for
     `pinecone.api_key`, `control_plane_url`, `timeout_ms`, `source_tag`, `sync_mode`, `backfill_round_ms`,
     `am_min_topk`, `am_max_topk`, `am_cloud`, `am_region`, `scan_factor` and `max_candidates`.
-  - **Moving from pg_pinecone 0.13.0:** attach detached tables and copy what you need out of
-    `pinecone.recover_quarantine` first (an HNSW index `create_index(engine => 'pgvector')` built survives
-    the drop, as a plain pgvector index).
 - **Fixed: an `INSERT` or `UPDATE` could fail with `pg_cubelet: metapage cache missing before directory read`
   (XX000).** A relcache invalidation arriving mid-insert, such as one queued by a concurrent `VACUUM` or
   `ANALYZE` and processed when the insert decodes a TOASTed vector, freed the index's cached metapage. The insert

@@ -503,8 +503,8 @@ scheduling and the attempt). A split shows up as a repeated `must be owner of in
 `ALTER TABLE ... OWNER TO <role>` (which reassigns the table's indexes with it), then re-run
 `schedule_maintenance` to unpark.
 
-**What this does NOT do.** No merge of shrunken lists: VACUUM's list splits (above) are the only in-place
-re-cluster, and they do not recalibrate (the worker does, as rows come in). A scheduled REINDEX rebuilds the
+**What this does NOT do.** No merge of shrunken lists (VACUUM only copies a sparse one onto fewer pages): its
+list splits (above) are the only in-place re-cluster, and they do not recalibrate (the worker does, as rows come in). A scheduled REINDEX rebuilds the
 whole index from the live heap. No self-tuning threshold: `debt_threshold` is whatever you set it to until you
 reschedule, and short of it only those splits and the rebuilds by size (`cubelet.auto_rebuild_at`) recluster.
 
@@ -542,7 +542,7 @@ before standardizing on a value.
 
 ## Upgrading pg_cubelet
 
-In place from 0.1.0 on: no drop, tables keep their indexes. The only downtime is the restart. (From pg_pinecone: [move over](#moving-from-pg_pinecone).) On every node, per Postgres major:
+In place from 0.1.0 on: no drop, tables keep their indexes. The only downtime is the restart. On every node, per Postgres major:
 
 1. **Install the new files**: the tarball's library into `pg_config --pkglibdir`, its `.control` and every `.sql` (the install script and the `pg_cubelet--<old>--<new>.sql` upgrade scripts) into `$(pg_config --sharedir)/extension`, or `cargo pgrx install --release`. Delete the old library file first: the running server keeps it mapped, and overwriting it in place (`cp`, `cargo pgrx install`) can crash it (`install -m 755` replaces it safely).
 2. **Restart Postgres** to load the new library. Its worker idles, with one WARNING per database, until step 3 (`worker_version()` shows `compiled` newer than `installed`). Until then the new library serves the old catalog (releases keep that safe, see [contributing](contributing.md#schema-changes-and-upgrade-scripts)), except that a function the release removed errors: do step 3 right after the restart.
@@ -561,45 +561,6 @@ A changed function signature or default lives in the catalog, so it takes effect
 **An index a development build wrote with another format or page layout is refused from the restart until `REINDEX`** (no release wrote one): a query it could serve, an `INSERT` into its table and a `VACUUM` (autovacuum too) that has dead rows to remove fail (one that has none goes on with a WARNING, `list maintenance stopped`) with `pg_cubelet: index metapage has unknown version N` (the metapage layout of an older development build) or `pg_cubelet index ... has format version 3 with page layout N (this build reads layout 4): REINDEX it` (SQLSTATE 55000 both), and `cubelet.index_format()` says `readable = false`. `cubelet.doctor()`'s `index_format` row lists them; `REINDEX INDEX` each (about 4 minutes per million 768-d rows, blocking writes). `REINDEX INDEX CONCURRENTLY` lets the table's other writes go on, but not an `INSERT` of a row with a vector, or an `UPDATE` that adds index entries: Postgres keeps writing to the old index until the new one replaces it, so they fail as before. To take writes at once, `DROP INDEX` and `CREATE INDEX CONCURRENTLY`; searches are sequential scans meanwhile.
 
 Do not update before the restart. With `pg_cubelet` in `shared_preload_libraries` the session still has the old library mapped, so a release that adds a function fails to update (`could not find function "..._wrapper" in file ".../pg_cubelet.so"`) and the update rolls back; restart and run it again. Check `cubelet.doctor()` and one query per index afterwards. `scripts/upgrade-drill.sh` drills install, restart, update against the last release (in the window between restart and update too, catalog identical to a fresh install).
-
-## Moving from pg_pinecone
-
-pg_cubelet is pg_pinecone's native engine under a new name: extension `pg_cubelet` (was `pg_pinecone`), access
-method `USING cubelet` (was `USING pinecone`), schema and functions `cubelet.*` (was `pinecone.*`), settings
-`cubelet.*` (was `pinecone.*`; not every name is the same, step 2). Postgres cannot rename an installed extension, so
-there is no `ALTER EXTENSION ... UPDATE` across: the indexes are built again. Your tables, rows and vector
-columns stay. Indexes of pg_pinecone have another metapage layout, which pg_cubelet does not read, and they belong to
-the `pinecone` access method and go with it. From pg_pinecone 0.13.0 or earlier, first keep what only pg_pinecone holds
-(its `attach_storage` for each detached table, its `recover_quarantine`). On every node, per Postgres major:
-
-1. **Save the definition of every `USING pinecone` index**, in every database that has pg_pinecone: its operator
-   class (the metric), its filter column and its options are gone with the index.
-
-   ```sql
-   SELECT pg_get_indexdef(c.oid)
-   FROM pg_class AS c
-   JOIN pg_am AS a ON a.oid = c.relam
-   WHERE a.amname = 'pinecone';
-   ```
-
-   Then **`DROP EXTENSION pg_pinecone CASCADE;`** there. It takes the indexes and their maintenance schedules with
-   it.
-2. **Install pg_cubelet** ([build from source](../README.md#build-from-source)), replace `pg_pinecone` by `pg_cubelet`
-   in `shared_preload_libraries`, move the `pinecone.*` settings in `postgresql.conf` or `ALTER SYSTEM`
-   to `cubelet.*`, and restart Postgres. `pinecone.outbox_max_attempts` becomes `cubelet.maintenance_max_attempts`.
-   Drop these, which have no counterpart: `api_key`, `control_plane_url`, `timeout_ms`, `source_tag`, `sync_mode`,
-   `backfill_round_ms`, `am_min_topk`, `am_max_topk`, `am_cloud`, `am_region`, `scan_factor` and `max_candidates`.
-   The others keep their name after the prefix; Postgres ignores a `cubelet.*` setting that does not exist, with a
-   WARNING in the server log.
-3. **`CREATE EXTENSION pg_cubelet;`** in each database, then build each index again from its saved definition:
-   `USING cubelet` in place of `USING pinecone`, with the same operator class and filter column, and without
-   pg_pinecone's `mode` or `k_bits` reloptions. (`cubelet.create_index(tbl, col)` alone builds a cosine index with
-   no filter column, whatever the old one was: pass `metric` and `filter_column` to match.) Schedule its
-   maintenance again (`cubelet.schedule_maintenance`). `cubelet.doctor()` should report no failure.
-
-Queries need no change: they use pgvector's operators, not the index name. Code that calls `pinecone.*`
-functions or sets `pinecone.*` settings moves to `cubelet.*`. A search has no index between steps 1 and 3 and
-falls back to a sequential scan; `CREATE INDEX` takes about 4 minutes per million 768-d rows.
 
 ## See also
 

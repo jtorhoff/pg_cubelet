@@ -64,9 +64,15 @@
 //! records as they are (the centroid stays, and no heap row is
 //! read), by 2 and 3; in 4 its entry takes the new chain and the
 //! metapage moves its generation and stamps the retirement. A list
-//! past its bound is split instead, which fills its pages too. No
-//! list is rewritten while retired pages wait for their stamp: each
-//! rewrite moves the stamp, and they might wait for ever.
+//! past its bound is split instead, which fills its pages too.
+//!
+//! All sparse lists are copied (2, 3) before the first is published
+//! (4). A session keeps a directory it read only if no list was
+//! published meanwhile, and a rewrite takes less than that read: one
+//! published after another, searches and inserts would wait for the
+//! last. Published together they wait some 0.05 ms a list. A
+//! VACUUM that finds retired pages still waiting rewrites no list:
+//! each rewrite moves the stamp, and they might wait for ever.
 //!
 //! ## Page reuse
 //! After 4 no entry names `l`'s old chain. Its pages are reused once
@@ -91,9 +97,10 @@
 //! leaves at most unnamed pages, which the next VACUUM frees if an
 //! older stamp is past, else stamps, freed like retired ones. One
 //! between 4's seal and its record also leaves the seal: the
-//! generation has not moved, so inserts go on appending.
+//! generation has not moved, so inserts go on appending. Rewrites are
+//! published together, so a cancel before that loses their copies.
 //!
-//! Each split runs in a subtransaction of its own, and
+//! Each split or rewrite runs in a subtransaction of its own, and
 //! `amvacuumcleanup` runs the whole in one: an error is a WARNING,
 //! and the other lists and the VACUUM go on. A list whose split came
 //! to nothing (an error, too few rows, rows alike, a half left empty,
@@ -169,8 +176,8 @@ pub(crate) struct Outcome {
     pub(crate) freed: u32,
     /// Sparse lists rewritten onto full pages.
     pub(crate) compacted: u32,
-    /// Sparse lists left as they were: inserts kept ahead of the
-    /// copy, or an error stopped it.
+    /// Sparse lists left as they were: retired pages still wait,
+    /// inserts kept ahead of the copy, or an error stopped it.
     pub(crate) sparse_left: u32,
     /// The groups the lists were put in anew (`engine::regroup`).
     pub(crate) regrouped: Option<u32>,
@@ -238,8 +245,8 @@ impl Failure {
                  one frees the pages this one wrote"
             }
             (false, Step::Compact) => {
-                "the next VACUUM tries again, and a later one frees \
-                 the pages this one wrote"
+                "a later VACUUM, once no snapshot is older, frees \
+                 the pages this one wrote and tries again"
             }
         };
         warn_of(index, &what, next, &self.caught);
@@ -418,6 +425,7 @@ pub(crate) fn maintain_with(
     let inserted = metapage::read_inserted_count_fresh(index);
     // First: `recycle` trusts the chain ids this checks.
     let Survey { lists, mut sparse } = survey(index, &meta);
+    let mut deferred = Vec::new();
     let past = state.recycle.is_some_and(|x| removable(x.get()));
     if past {
         // An interrupted VACUUM's unnamed pages too: no scan ever
@@ -432,8 +440,7 @@ pub(crate) fn maintain_with(
         // A rewrite moves the one stamp: under a snapshot always
         // older than the last, no page would ever be freed. The
         // chains that wait go first.
-        outcome.sparse_left += sparse.len() as u32;
-        sparse.clear();
+        deferred = std::mem::take(&mut sparse);
     }
     outcome.repaired = state.interrupted;
     let rows: u64 = lists.iter().map(|l| l.rows as u64).sum();
@@ -460,14 +467,16 @@ pub(crate) fn maintain_with(
         queue.clear();
     }
     let writing = !queue.is_empty() || !sparse.is_empty();
+    let mut stamped = true;
     if writing {
         set_running(index, true);
-        if !split_all(index, heap, queue, bound, outcome)
-            || !compact_all(index, sparse, outcome)
-        {
-            // The flag stays: the next VACUUM repairs.
-            return;
-        }
+        stamped = split_all(index, heap, queue, bound, outcome)
+            && compact_all(index, &sparse, outcome);
+    }
+    outcome.sparse_left += still_listed(index, &deferred);
+    if !stamped {
+        // The flag stays: the next VACUUM repairs.
+        return;
     }
     if writing || state.interrupted {
         set_running(index, false);
@@ -568,6 +577,7 @@ fn count_filter_values(
             &geometry,
             start,
             rows,
+            crate::pg::vacuum_delay,
             |record| {
                 if record.fnull {
                     nulls += 1;
@@ -888,12 +898,29 @@ fn survey(
     found
 }
 
+/// How many of `chains` an entry still names: a split replaced the
+/// others.
+fn still_listed(
+    index: Index,
+    chains: &[u32],
+) -> u32 {
+    if chains.is_empty() {
+        return 0;
+    }
+    let directory = cached_directory(index, &metapage::read(index));
+
+    chains
+        .iter()
+        .filter(|&&chain| directory.entry_of(chain).is_some())
+        .count() as u32
+}
+
 /// Rewrites the lists of `chains` that no split has replaced, each
-/// onto full pages ([`compact`]). False if pages may be left with no
-/// stamp.
+/// onto full pages: copies them all, then publishes them all (module
+/// docs, "Sparse lists"). False if pages may be left with no stamp.
 fn compact_all(
     index: Index,
-    chains: Vec<u32>,
+    chains: &[u32],
     outcome: &mut Outcome,
 ) -> bool {
     if chains.is_empty() {
@@ -906,45 +933,44 @@ fn compact_all(
     let meta = metapage::read(index);
     let directory = cached_directory(index, &meta);
     let dir = Walker::new(index).dir_blocks(&meta);
+    // A copy keeps the records of its last page.
+    let most = crate::pg::vacuum_work_mem_bytes()
+        / 2
+        / pg_sys::BLCKSZ as usize;
     let mut stamped = true;
-    for chain in chains {
-        check_for_interrupts();
-        // Its own subtransaction, as a split's.
-        let ended = isolated(|| {
-            let rewritten =
-                compact(index, &meta, &directory, &dir, chain);
-            if rewritten == Some(false) {
-                // Inserts kept ahead of the copy: its pages wait.
-                stamp(index);
+    for chains in chains.chunks(most.max(1)) {
+        let mut copies = Vec::with_capacity(chains.len());
+        for &chain in chains {
+            check_for_interrupts();
+            // Its own subtransaction, as a split's.
+            match isolated(|| copy(index, &meta, &directory, chain)) {
+                Ok(Some(copied)) => copies.push(copied),
+                // Split meanwhile.
+                Ok(None) => {}
+                Err(caught) => {
+                    stamped &= left(index, chain, caught, outcome)
+                }
             }
+        }
+        for mut copied in copies {
+            check_for_interrupts();
+            let chain = copied.chain.id;
+            let ended = isolated(|| {
+                let published =
+                    publish_copy(index, &meta, &dir, &mut copied);
+                if !published {
+                    // Its pages wait.
+                    stamp(index);
+                }
 
-            rewritten
-        });
-        match ended {
-            Ok(Some(true)) => outcome.compacted += 1,
-            // Busy: the next VACUUM looks again.
-            Ok(Some(false)) => outcome.sparse_left += 1,
-            // Split meanwhile.
-            Ok(None) => {}
-            Err(caught) => {
-                outcome.sparse_left += 1;
-                let repaired = isolated(|| stamp(index));
-                let failure = Failure {
-                    chain,
-                    step: Step::Compact,
-                    waits: false,
-                    caught,
-                };
-                outcome.fail(index, failure);
-                if let Err(caught) = repaired {
-                    stamped = false;
-                    let failure = Failure {
-                        chain,
-                        step: Step::Repair,
-                        waits: false,
-                        caught,
-                    };
-                    outcome.fail(index, failure);
+                published
+            });
+            match ended {
+                Ok(true) => outcome.compacted += 1,
+                // Busy: the next VACUUM looks again.
+                Ok(false) => outcome.sparse_left += 1,
+                Err(caught) => {
+                    stamped &= left(index, chain, caught, outcome)
                 }
             }
         }
@@ -953,19 +979,59 @@ fn compact_all(
     stamped
 }
 
-/// Copies the list of chain `chain` into a new chain of full pages
-/// and gives its entry that one (module docs, "Sparse lists"): true.
-/// False if inserts kept ahead of the copy, whose pages nothing
-/// names; `None`, nothing written, if no entry names `chain` any
-/// more: this VACUUM split the list. `meta`, `directory` and its
-/// pages `dir` are as the splits left them.
-fn compact(
+/// Stamps the pages of the rewrite of the list of chain `chain` that
+/// `caught` stopped, and reports it. False if they have no stamp.
+fn left(
     index: Index,
+    chain: u32,
+    caught: Caught,
+    outcome: &mut Outcome,
+) -> bool {
+    outcome.sparse_left += 1;
+    let repaired = isolated(|| stamp(index));
+    let failure = Failure {
+        chain,
+        step: Step::Compact,
+        waits: false,
+        caught,
+    };
+    outcome.fail(index, failure);
+    let Err(caught) = repaired else {
+        return true;
+    };
+    let failure = Failure {
+        chain,
+        step: Step::Repair,
+        waits: false,
+        caught,
+    };
+    outcome.fail(index, failure);
+
+    false
+}
+
+/// A sparse list copied into a chain that no entry names yet.
+struct Copied<'a> {
+    entry: usize,
+    /// The list's own.
+    chain: ChainRef,
+    writer: ChainWriter<'a>,
+    /// How far it was copied.
+    end: Cursor,
+    /// Its head's.
+    tried: u32,
+}
+
+/// Copies the list of chain `chain` into a new chain of full pages;
+/// `None`, nothing written, if no entry names `chain` any more: this
+/// VACUUM split the list. `meta` and `directory` are as the splits
+/// left them.
+fn copy<'a>(
+    index: Index<'a>,
     meta: &MetaPage,
     directory: &Directory,
-    dir: &[DirBlock],
     chain: u32,
-) -> Option<bool> {
+) -> Option<Copied<'a>> {
     let entry = directory.entry_of(chain)?;
     let walker = Walker::new(index);
     let geometry = walker.geometry(meta);
@@ -980,38 +1046,75 @@ fn compact(
     let id =
         edit_meta_result(index, |fields| fields.reserve_chain_ids(1));
     let mut writer = ChainWriter::new(index, &geometry, id);
-    let mut end = Cursor::start(chain);
-    // The first round copies the list, the others what came since.
-    let mut unread = rows;
-    for _round in 0..MAX_ROUNDS {
-        end = walk_records(
+    let end = walk_records(
+        index,
+        chain,
+        &geometry,
+        Cursor::start(chain),
+        rows,
+        crate::pg::vacuum_delay,
+        |record| writer.push(record),
+    );
+    writer.save_any();
+    #[cfg(feature = "pg_test")]
+    test_after_round(entry, 0);
+
+    Some(Copied {
+        entry,
+        chain,
+        writer,
+        end,
+        tried,
+    })
+}
+
+/// Copies the rows that came since `copied` was, and gives its entry
+/// the new chain: true. False if inserts kept ahead of it, whose
+/// pages nothing names. `dir` is the directory's pages. With no cost
+/// delay: searches wait for the last list's.
+fn publish_copy(
+    index: Index,
+    meta: &MetaPage,
+    dir: &[DirBlock],
+    copied: &mut Copied<'_>,
+) -> bool {
+    let (entry, chain) = (copied.entry, copied.chain);
+    let geometry = copied.writer.geometry;
+    let mut written = copied.writer.save_any();
+    // The first catch-up is over what came while the other lists were
+    // copied: only a later one tells of inserts that keep ahead.
+    let mut last = None;
+    for round in 1..=MAX_ROUNDS {
+        let end = copied.end;
+        let whole = || end.tail_if_read(index, chain, &geometry);
+        if republish(index, meta, dir, entry, &written, whole) {
+            carry_tried(index, &written, copied.tried);
+
+            return true;
+        }
+        let came = end.unread(index, chain, &geometry);
+        if round == MAX_ROUNDS
+            || last.is_some_and(|n| came > geometry.capacity.max(n))
+        {
+            break;
+        }
+        last = Some(came);
+        let writer = &mut copied.writer;
+        copied.end = walk_records(
             index,
             chain,
             &geometry,
             end,
-            unread,
-            |record| {
-                check_for_interrupts();
-                writer.push(record);
-            },
+            came,
+            check_for_interrupts,
+            |record| writer.push(record),
         );
-        let written = writer.save_any();
+        written = writer.save_any();
         #[cfg(feature = "pg_test")]
-        test_after_round(entry, _round);
-        let whole = || end.tail_if_read(index, chain, &geometry);
-        if republish(index, meta, dir, entry, &written, whole) {
-            carry_tried(index, &written, tried);
-
-            return Some(true);
-        }
-        let came = end.unread(index, chain, &geometry);
-        if came > unread.max(geometry.capacity) {
-            break;
-        }
-        unread = came;
+        test_after_round(entry, round);
     }
 
-    Some(false)
+    false
 }
 
 /// Marks the head of the chain `written`, now its list's, as the old
@@ -1111,12 +1214,20 @@ fn split(
     let mut sample = Vec::new();
     let mut at = 0usize;
     let start = Cursor::start(chain);
-    walk_records(index, chain, &geometry, start, rows, |record| {
-        if at.is_multiple_of(stride) {
-            sample.extend(read(record));
-        }
-        at += 1;
-    });
+    walk_records(
+        index,
+        chain,
+        &geometry,
+        start,
+        rows,
+        crate::pg::vacuum_delay,
+        |record| {
+            if at.is_multiple_of(stride) {
+                sample.extend(read(record));
+            }
+            at += 1;
+        },
+    );
     #[cfg(feature = "pg_test")]
     TEST_MAX_SAMPLE.set(TEST_MAX_SAMPLE.get().max(sample.len()));
     if sample.len() * stride < MIN_SPLIT_ROWS {
@@ -1156,6 +1267,7 @@ fn split(
             &geometry,
             end,
             unread,
+            crate::pg::vacuum_delay,
             |record| {
                 #[cfg(feature = "pg_test")]
                 test_during_round(entry, _round);
@@ -1466,13 +1578,15 @@ impl Cursor {
 /// stopped, never on a page read whole that has a next one: VACUUM
 /// may have emptied the last ones. `most` is what the chain held:
 /// inserts append meanwhile, and a walk to its end might chase them
-/// for as long as they come.
+/// for as long as they come. `pace` runs after each page: VACUUM's
+/// cost delay, or a check for a cancel.
 fn walk_records(
     index: Index,
     chain: ChainRef,
     geometry: &Geometry,
     from: Cursor,
     most: usize,
+    pace: impl Fn(),
     mut each: impl FnMut(&ListRecord<'static>),
 ) -> Cursor {
     let mut hops = Walker::new(index).hops(Chain::List);
@@ -1494,7 +1608,7 @@ fn walk_records(
         at.read += records.len();
         left -= records.len();
         records.iter().for_each(&mut each);
-        crate::pg::vacuum_delay();
+        pace();
         if at.read < n || next == INVALID_BLOCK {
             break;
         }
@@ -2264,11 +2378,19 @@ pub(crate) fn test_write_chain(
     let mut writer = ChainWriter::new(index, &geometry, id);
     let chain = directory.chain(0);
     let start = Cursor::start(chain);
-    walk_records(index, chain, &geometry, start, 1, |record| {
-        for _ in 0..n {
-            writer.push(record);
-        }
-    });
+    walk_records(
+        index,
+        chain,
+        &geometry,
+        start,
+        1,
+        crate::pg::vacuum_delay,
+        |record| {
+            for _ in 0..n {
+                writer.push(record);
+            }
+        },
+    );
     let Some(written) = writer.save() else {
         assert_eq!(n, 0);
 

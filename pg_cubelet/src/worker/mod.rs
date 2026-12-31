@@ -809,7 +809,7 @@ fn pause(duration: Duration) -> bool {
     true
 }
 
-/// Pins six settings a database's owner could set for its sessions:
+/// Pins seven settings a database's owner could set for its sessions:
 /// the session user and the role, as `ALTER DATABASE .. SET
 /// session_authorization` or `role` would have the worker read the
 /// extension's tables as a role that may not (Postgres sets a
@@ -818,14 +818,14 @@ fn pause(duration: Duration) -> bool {
 /// table's owner ([`top_level`]) fire event triggers, which must not
 /// resolve names in a schema that owner controls; the isolation
 /// level, as a check under a lock must see what was committed before
-/// it; read-write transactions, as a round records what it found; and
-/// no `transaction_timeout`, as autovacuum has none: it would end the
-/// worker in a long check or rebuild, and the next one in the same.
-/// An unpinned user, role or read-only default would end every
+/// it; read-write transactions, as a round records what it found; no
+/// `exit_on_error`, as an ERROR a round catches would end the worker;
+/// and no `transaction_timeout`, as autovacuum has none: it would end
+/// the worker in a long check or rebuild, and the next one in the
+/// same. An unpinned user, role or read-only default would end every
 /// round in an ERROR.
 pub(crate) fn pin_session() {
-    // By name, not `DEFAULT`, which goes back to the database's. A
-    // superuser without a name is no one's to set.
+    // By name, not `DEFAULT`, which goes back to the database's.
     if let Some(superuser) =
         crate::pg::role_name(pg_sys::BOOTSTRAP_SUPERUSERID.into())
     {
@@ -838,6 +838,8 @@ pub(crate) fn pin_session() {
     // `NONE`, not `RESET`, for the same reason.
     Spi::run("SET ROLE NONE")
         .expect("pg_cubelet: pinning the worker's role failed");
+    Spi::run("SET exit_on_error = off")
+        .expect("pg_cubelet: pinning exit_on_error failed");
     Spi::run("SET default_transaction_read_only = off")
         .expect("pg_cubelet: pinning read-write transactions failed");
     Spi::run("SET search_path = pg_catalog, pg_temp")

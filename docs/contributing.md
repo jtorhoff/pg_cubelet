@@ -3,11 +3,11 @@
 ## Schema changes and upgrade scripts
 
 From 0.1.0, pg_cubelet's first release, on, a release upgrades in place: install the new files, restart
-Postgres, then `ALTER EXTENSION pg_cubelet UPDATE` ([runbook](runbook.md#upgrading-pg_cubelet)). Nothing upgrades
-from pg_pinecone ([runbook](runbook.md#moving-from-pg_pinecone)), so v0.1.0 is the first base. Anything that changes
-what `CREATE EXTENSION` builds (a table, column, constraint, index, event trigger, view, function
-signature or body in SQL, an operator class) needs a line in the upgrade script of the cycle, or the
-upgraded catalog stops matching a fresh install. The upgrade drill says so (below).
+Postgres, then `ALTER EXTENSION pg_cubelet UPDATE` ([runbook](runbook.md#upgrading-pg_cubelet)). Nothing
+upgrades from pg_pinecone, so v0.1.0 is the first base. Anything that changes what `CREATE EXTENSION` builds
+(a table, column, constraint, index, event trigger, view, function signature or body in SQL, an operator
+class) needs a line in the upgrade script of the cycle, or the upgraded catalog stops matching a fresh
+install. The upgrade drill says so (below).
 
 ### Where the script lives
 

@@ -34,6 +34,10 @@ thread_local! {
     /// TEST-ONLY: the system refuses the memory for held rows.
     pub(crate) static TEST_NO_HOLD_MEMORY: Cell<bool> =
         const { Cell::new(false) };
+    /// TEST-ONLY: the system refuses the memory for the first batch
+    /// of the k-means sample.
+    pub(crate) static TEST_NO_SAMPLE_MEMORY: Cell<bool> =
+        const { Cell::new(false) };
     /// TEST-ONLY: the system refuses the memory for k-means.
     pub(crate) static TEST_NO_KMEANS_MEMORY: Cell<bool> =
         const { Cell::new(false) };
@@ -97,6 +101,13 @@ pub(super) fn never_hold() -> bool {
 pub(super) fn test_no_hold_memory() -> bool {
     #[cfg(feature = "pg_test")]
     return TEST_NO_HOLD_MEMORY.with(Cell::get);
+    #[cfg(not(feature = "pg_test"))]
+    false
+}
+
+pub(super) fn test_no_sample_memory() -> bool {
+    #[cfg(feature = "pg_test")]
+    return TEST_NO_SAMPLE_MEMORY.with(Cell::get);
     #[cfg(not(feature = "pg_test"))]
     false
 }

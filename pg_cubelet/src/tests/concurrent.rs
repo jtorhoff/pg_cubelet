@@ -4388,6 +4388,8 @@ fn the_worker_pins_what_a_databases_owner_can_set() {
 
             SET default_transaction_read_only = ON;
 
+            SET exit_on_error = ON;
+
             SET ROLE cubelet_pinned_away
         "#,
     )
@@ -4409,6 +4411,7 @@ fn the_worker_pins_what_a_databases_owner_can_set() {
     assert_eq!(setting("transaction_timeout"), "0");
     assert_eq!(setting("role"), "none");
     assert_eq!(setting("default_transaction_read_only"), "off");
+    assert_eq!(setting("exit_on_error"), "off");
 }
 
 /// `ALTER DATABASE .. SET role`, a session user and a read-only
@@ -4430,6 +4433,15 @@ fn a_databases_role_and_read_only_default_stop_no_round() {
             &[&db],
         ),
     );
+    // No client's session user, but a background worker's.
+    // Before the role, which it would set to none.
+    dblink_exec(
+        &here,
+        &format_sql(
+            "ALTER DATABASE %I SET session_authorization = %I",
+            &[&db, &owner],
+        ),
+    );
     dblink_exec(
         &here,
         &format_sql(
@@ -4443,14 +4455,6 @@ fn a_databases_role_and_read_only_default_stop_no_round() {
             "ALTER DATABASE %I SET default_transaction_read_only = \
              on",
             &[&db],
-        ),
-    );
-    // No client's session user, but a background worker's.
-    dblink_exec(
-        &here,
-        &format_sql(
-            "ALTER DATABASE %I SET session_authorization = %I",
-            &[&db, &owner],
         ),
     );
     let (worker, _) = start_round(db);
