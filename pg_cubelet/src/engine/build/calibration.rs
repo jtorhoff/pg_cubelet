@@ -12,6 +12,7 @@ use crate::engine::{
     calibrate,
     calibration_queries::{self, Drawn, Purpose},
     metapage::{self, Fallback, QueriesSource},
+    metric::Metric,
     options::ASSUMED_TOP_K,
     rebuild::Rebuild,
 };
@@ -264,11 +265,16 @@ fn fallback(
     } else {
         format!(
             "pg_cubelet: not calibrated: {} of {} sample rows \
-             were still live when the build read them, {} \
+             were still live{} when the build read them, {} \
              needed, and the index takes the uncalibrated \
              defaults",
             queries.len(),
             calibrate::sample_size(live as usize),
+            if ctx.metric == Metric::Cosine {
+                " and not zero vectors"
+            } else {
+                ""
+            },
             calibrate::MIN_SAMPLES
         )
     };

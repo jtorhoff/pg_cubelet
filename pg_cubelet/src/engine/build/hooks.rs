@@ -51,6 +51,10 @@ thread_local! {
     /// concurrent build's table lost the others after the count.
     pub(crate) static TEST_KEEP_ROWS: Cell<Option<usize>> =
         const { Cell::new(None) };
+    /// TEST-ONLY: the scan pass sees no row, as if a concurrent
+    /// build's table lost them all after the sample.
+    pub(crate) static TEST_NO_ROWS: Cell<bool> =
+        const { Cell::new(false) };
     /// TEST-ONLY: the fewest lists whose rows are assigned by
     /// groups, in place of [`MIN_LISTS`].
     pub(crate) static TEST_GROUPED_LISTS: Cell<Option<usize>> =
@@ -128,6 +132,13 @@ pub(super) fn test_keep_rows() -> Option<usize> {
     return TEST_KEEP_ROWS.with(Cell::get);
     #[cfg(not(feature = "pg_test"))]
     None
+}
+
+pub(super) fn test_no_rows() -> bool {
+    #[cfg(feature = "pg_test")]
+    return TEST_NO_ROWS.with(Cell::get);
+    #[cfg(not(feature = "pg_test"))]
+    false
 }
 
 pub(super) fn test_own_sample() -> bool {

@@ -67,9 +67,10 @@ extension_sql!(
             -- The WAL timeline `searches` was counted on: another
             -- after a failover, whose count is another server's.
             timeline BIGINT NOT NULL DEFAULT 0,
-            -- A `REINDEX CONCURRENTLY` of the worker's under way: the
-            -- index's table and name, by which its copy is found if
-            -- the schedule could not be moved at its end.
+            -- A rebuild of the worker's under way: the index's table
+            -- and name, by which a REINDEX CONCURRENTLY's copy is
+            -- found if the schedule could not be moved at its end.
+            -- Still there at the next one, that rebuild was cut off.
             rebuild_table OID,
             rebuild_name NAME,
             -- `inserted_since_build` and the records in the lists at
@@ -83,7 +84,8 @@ extension_sql!(
             calibrated_records BIGINT,
             calibrate_after BIGINT,
             -- No rebuild before: one on this table, or this index's
-            -- drop of an earlier copy, failed on what may pass.
+            -- drop of an earlier copy, failed on what may pass, or
+            -- this index's rebuilds were cut off.
             retry_after TIMESTAMP WITH TIME ZONE,
             -- The index file the worker last warned is due for a
             -- rebuild, and its debt then.
@@ -537,6 +539,25 @@ pub(super) fn note_rebuild(
         ],
     )
     .expect("pg_cubelet: noting a rebuild failed");
+}
+
+/// Whether a rebuild of `index_relid` is noted ([`note_rebuild`]).
+/// Before the next one, the last ended without a record.
+pub(super) fn is_noted(index_relid: pg_sys::Oid) -> bool {
+    Spi::get_one_with_args::<bool>(
+        r#"
+            SELECT EXISTS (
+                SELECT 1
+                FROM cubelet.index_maintenance
+                WHERE
+                    index_relid::OID = $1
+                    AND rebuild_name IS NOT NULL
+            )
+        "#,
+        &[index_relid.into()],
+    )
+    .expect("pg_cubelet: the rebuild note's lookup failed")
+    .expect("pg_cubelet: EXISTS is NULL")
 }
 
 /// Moves the schedule of `index_relid`, which is gone, to the copy

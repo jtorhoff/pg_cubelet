@@ -9,10 +9,12 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use super::calibrate::Tid;
 use super::distance;
+use super::metric::Metric;
 use super::rng::{SplitMix64, domain};
 use super::rows::{Fit, Held, Sample};
 
@@ -151,10 +153,6 @@ impl Batch {
 
     pub(crate) fn len(&self) -> usize {
         self.rows.len()
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.rows.is_empty()
     }
 
     pub(crate) fn rows(&self) -> &[BatchRow] {
@@ -359,6 +357,13 @@ pub(crate) struct Sampler {
     /// ([`super::calibrate::sample_rows`] returns them so).
     queries: Vec<u32>,
     next_query: usize,
+    /// `(ordinal, rank)` of the spare query rows, by ordinal.
+    spares: Vec<(u32, usize)>,
+    next_spare: usize,
+    /// Those read that can be queries, each with its rank.
+    found_spares: Vec<(usize, (Tid, Vec<f32>))>,
+    /// Query rows left out.
+    queries_out: usize,
     /// Live rows offered so far.
     seen: usize,
     /// Holds each k-means row normalized: a cosine index's rows
@@ -369,6 +374,8 @@ pub(crate) struct Sampler {
     unit: bool,
     /// The first batch.
     sample: Sample,
+    /// Places whose rows a cosine index leaves out: zero vectors.
+    left_out: HashSet<usize>,
     /// A row on its way to the spill.
     one: Option<Sample>,
     found: Vec<(Tid, Vec<f32>)>,
@@ -414,16 +421,50 @@ impl Sampler {
             places,
             queries,
             next_query: 0,
+            spares: Vec::new(),
+            next_spare: 0,
+            found_spares: Vec::new(),
+            queries_out: 0,
             seen: 0,
             unit,
             sample: empty,
+            left_out: HashSet::new(),
             one: None,
             found: Vec::new(),
         }
     }
 
+    /// With spare query rows of `rows` live ones, drawn by `seed`:
+    /// they stand in, in a random order, for the query rows a cosine
+    /// index leaves out. Four each: at four zero vectors in five, a
+    /// sample is still about full. None for another index.
+    pub(crate) fn with_spares(
+        mut self,
+        rows: usize,
+        seed: u64,
+    ) -> Sampler {
+        if !self.unit {
+            return self;
+        }
+        let mut rng = SplitMix64::for_domain(seed, domain::SPARES);
+        let mut spares = rng.distinct(rows, 4 * self.queries.len());
+        spares.retain(|row| self.queries.binary_search(row).is_err());
+        rng.shuffle(&mut spares);
+        self.spares = spares
+            .into_iter()
+            .enumerate()
+            .map(|(rank, row)| (row, rank))
+            .collect();
+        self.spares.sort_unstable();
+
+        self
+    }
+
     /// The next live row: `read` (detoast and check) only if drawn.
-    /// A k-means row past the first batch goes to `spill`.
+    /// A k-means row past the first batch goes to `spill`. A zero
+    /// vector is dropped where the index is cosine: it holds none,
+    /// no list is to be made for them, and as a query one ties with
+    /// every row.
     pub(crate) fn offer(
         &mut self,
         tid: Tid,
@@ -444,13 +485,28 @@ impl Sampler {
             .queries
             .get(self.next_query)
             .is_some_and(|&q| q as usize == at);
-        if place.is_none() && !query {
+        let spare = self
+            .spares
+            .get(self.next_spare)
+            .filter(|s| s.0 as usize == at)
+            .map(|s| s.1);
+        if place.is_none() && !query && spare.is_none() {
             return;
         }
         let mut vector = read();
+        self.next_query += usize::from(query);
+        self.next_spare += usize::from(spare.is_some());
+        if self.unit && !Metric::Cosine.indexes(&vector) {
+            self.left_out.extend(place);
+            self.queries_out += usize::from(query);
+
+            return;
+        }
+        if let Some(rank) = spare {
+            self.found_spares.push((rank, (tid, vector.clone())));
+        }
         if query {
             self.found.push((tid, vector.clone()));
-            self.next_query += 1;
         }
 
         if let Some(place) = place {
@@ -480,10 +536,21 @@ impl Sampler {
 
     /// Once every row is offered: the first batch, less places past
     /// the rows seen (a concurrent build's table lost rows since
-    /// the count), and the query rows.
-    pub(crate) fn finish(self) -> Filled {
+    /// the count) and those left out, and the query rows.
+    pub(crate) fn finish(mut self) -> Filled {
         let mut sample = self.sample;
-        sample.retain(|place| self.places[place] < self.seen);
+        sample.retain(|place| {
+            self.places[place] < self.seen
+                && !self.left_out.contains(&place)
+        });
+
+        self.found_spares.sort_unstable_by_key(|spare| spare.0);
+        self.found.extend(
+            self.found_spares
+                .into_iter()
+                .take(self.queries_out)
+                .map(|spare| spare.1),
+        );
 
         (sample, self.found)
     }
@@ -599,6 +666,70 @@ mod tests {
         assert_eq!(sample.row(1, &mut buf), [1.0]);
         let tids: Vec<Tid> = found.iter().map(|f| f.0).collect();
         assert_eq!(tids, [(1, 1), (6, 1)]);
+    }
+
+    /// A cosine index holds no zero vector: none is trained on or
+    /// queried with, and none takes a place of the first batch.
+    #[test]
+    fn a_unit_sampler_leaves_zero_vectors_out() {
+        for (unit, kept) in [(true, 2), (false, 4)] {
+            let mut s = Sampler::new(
+                vec![2, 0, 3, 1],
+                vec![1, 2],
+                own(Held::FP32, 4),
+                f32s(2),
+                unit,
+            );
+            for ordinal in 0..4u32 {
+                let x = (ordinal % 2) as f32;
+                s.offer((ordinal, 1), || vec![x, 0.0], &mut NoSpill);
+            }
+            let (sample, found) = s.finish();
+            assert_eq!(sample.len(), kept);
+            assert_eq!(found.len(), kept / 2);
+        }
+    }
+
+    /// Of a table four fifths zero vectors, the queries left out
+    /// have spares in their place; where none is left out, none
+    /// stands in.
+    #[test]
+    fn spare_rows_stand_in_for_the_queries_left_out() {
+        for zeros in [false, true] {
+            let queries = (0..1_000).step_by(20).collect();
+            let mut s = Sampler::new(
+                vec![0],
+                queries,
+                own(Held::FP32, 1),
+                f32s(2),
+                true,
+            )
+            .with_spares(1_000, 7);
+            for ordinal in 0..1_000u32 {
+                // 10 of the 50 queries are no zero vector.
+                let zero = zeros && ordinal / 20 % 5 != 0;
+                let x = if zero {
+                    0.0
+                } else {
+                    1.0
+                };
+                s.offer((ordinal, 1), || vec![x, 0.0], &mut NoSpill);
+            }
+            let (_, found) = s.finish();
+            let mut tids: Vec<u32> =
+                found.iter().map(|f| f.0.0).collect();
+            assert!(found.iter().all(|f| f.1[0] == 1.0));
+            if zeros {
+                assert!((45..=50).contains(&tids.len()), "{tids:?}");
+                tids.sort_unstable();
+                tids.dedup();
+                assert_eq!(tids.len(), found.len(), "a row twice");
+            } else {
+                assert!(tids.iter().eq(
+                    (0..1_000).step_by(20).collect::<Vec<_>>().iter()
+                ));
+            }
+        }
     }
 
     #[test]

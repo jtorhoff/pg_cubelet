@@ -11,6 +11,10 @@
 //! - `vector_ip_ops` (`<#>`): *negative* inner product, `-(a . b)` —
 //!   pgvector's own choice, so that ascending order (closest first)
 //!   still means "smallest value first" like the other two.
+//!
+//! One exception: the cosine distance of a zero vector is 1 here, so
+//! that lists rank, and NaN (last) in pgvector. No row meets it: a
+//! cosine index holds no zero vector ([`Metric::indexes`]).
 
 #![forbid(unsafe_code)]
 
@@ -65,6 +69,16 @@ impl Metric {
             Metric::Ip => Metric::L2,
             m => m,
         }
+    }
+
+    /// Whether an index holds a row of `vector`. A cosine index
+    /// leaves out a zero vector (one whose squares vanish, too), as
+    /// pgvector's indexes do: it has no cosine distance.
+    pub(crate) fn indexes(
+        self,
+        vector: &[f32],
+    ) -> bool {
+        self != Metric::Cosine || distance::dot(vector, vector) != 0.0
     }
 }
 
@@ -333,6 +347,18 @@ mod tests {
                 "dim {dim}"
             );
         }
+    }
+
+    #[test]
+    fn only_a_cosine_index_leaves_a_zero_vector_out() {
+        let mut v = vec![0.0; 40];
+        assert!(!Metric::Cosine.indexes(&v));
+        assert!(Metric::L2.indexes(&v) && Metric::Ip.indexes(&v));
+        // Its square vanishes, and with it the distance.
+        v[39] = 1e-30;
+        assert!(!Metric::Cosine.indexes(&v));
+        v[39] = -1e-3;
+        assert!(Metric::Cosine.indexes(&v));
     }
 
     #[test]

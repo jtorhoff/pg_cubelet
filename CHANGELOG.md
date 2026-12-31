@@ -5,6 +5,19 @@
 pg_cubelet's first release. Entries are relative to pg_pinecone 0.13.0; the ones below this section are
 pg_pinecone's history.
 
+- **A cosine index leaves zero vectors out**, as pgvector's indexes do. pgvector's `<=>` is `NaN` for them, which
+  sorts last; the index took their distance for 1 and returned them ahead of every row further than that, in whose
+  place they came under a `LIMIT`. They no longer take part in k-means or calibration either. `REINDEX` an index
+  that holds some.
+- **Fixed: a concurrent build could leave an index that refused every insert.** If all rows of a table larger than
+  half of `cubelet.build_work_mem` were deleted between two of the build's reads of it, the index had lists without
+  a page, and each `INSERT` failed with `corrupt index — no list has a head page to insert into` until a `REINDEX`.
+  The index is now built flat, with a NOTICE.
+- **A rebuild that takes the worker or the server down is a failed attempt.** It was not counted, so the worker
+  began the same rebuild after each restart. The first is tried again at once; from the second in a row on it waits,
+  longer each time, and parks at `cubelet.maintenance_max_attempts`. With `cubelet.maintain_concurrently` on or off.
+- **The worker's version WARNING and `cubelet.doctor()` name both remedies**: `ALTER EXTENSION pg_cubelet UPDATE`
+  where the library is the newer, a restart where it is the older.
 - **Builds of large tables are faster.** From 1,000 lists on (1M rows at the automatic list count), a build
   compares each row with the lists of its 16 nearest groups of lists, not with every list. The more lists, the
   more that saves: 1M rows of `halfvec(384)` took 12 s, not 15 s, and 4M of `vector(128)` 22 s, not 35 s (M1, four
@@ -387,8 +400,8 @@ pg_pinecone's history.
   doubling after (4,000, 8,000 rows), no longer at every multiple: an index made on an empty table warned
   99 times through a load of a million rows, and would 999 times under the new default. An index built
   before the new default keeps its threshold until rebuilt.
-- **The worker rebuilds a scheduled flat index only into lists.** A flat index's answers are exact, and a
-  rebuild that leaves it flat changes nothing; on a small table the next few inserts made it due again.
+- **The worker rebuilds a scheduled flat index only into lists.** A rebuild that leaves a flat index flat
+  changes nothing but to join the lists VACUUM split; on a small table the next few inserts made it due again.
   Whatever its threshold, a round now rebuilds a flat index only once inserts have grown it to twice its
   `small_n_threshold`, and not while the table's statistics say the rebuild would stay flat.
   `cubelet.maintenance_status()` shows no debt for it.
@@ -429,7 +442,7 @@ pg_pinecone's history.
   table row (800 MB at 100M rows). A given `seed` now trains on different rows than pg_pinecone's.
 - **`halfvec` columns.** `halfvec_cosine_ops`, `halfvec_l2_ops` and `halfvec_ip_ops` index pgvector's
   `halfvec` (0.7.0 on), and `cubelet.create_index` picks them for a `halfvec` column. The index is the one a
-  `vector` column of the same values gets; the build holds its k-means sample at 2 bytes a component, and
+  `vector` column of the same values gets, and
   the planner prices its heap fetches as inline up to 1,000 dimensions, where a `halfvec` stays out of
   TOAST. `ALTER EXTENSION vector UPDATE` to 0.7.0 adds the opclasses; `cubelet.doctor()` warns when pgvector
   has `halfvec` but they are missing: run `SELECT cubelet._install_opclasses()`.
@@ -489,9 +502,8 @@ pg_pinecone's history.
   when set (was an error at the next filtered scan), and `''` is no longer accepted; use `auto`.
 - **An index of a format or page layout this build does not read is refused before any of its fields are
   read.**
-- **PostgreSQL 19.** Supported next to 17 and 18; the Dockerfile builds 19 by default. pgrx moves to 0.20.1
-  (Rust 1.99.1+), so source builds need `cargo-pgrx` 0.20.1. PGXN recommends pgvector 0.8.7. No catalog
-  change.
+- **PostgreSQL 19**, and only 19. pgrx moves to 0.20.1 (Rust 1.99.1+), so source builds need `cargo-pgrx`
+  0.20.1. PGXN recommends pgvector 1.0.0.
 - **No release or Docker publish workflows.** Nothing in this repo builds, signs or publishes release
   tarballs, the SBOM, the PGXN upload or Docker images anymore.
 - **No more Postgres.app package.** Releases no longer include the Postgres.app installer

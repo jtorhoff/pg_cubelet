@@ -108,7 +108,8 @@ use crate::gucs::RebuildSizes;
 pub(crate) struct Retired;
 
 /// `aminsert` (module docs) of a row's vector and filter value.
-/// `am::aminsert` has skipped NULL vectors. `outgrown` gets the
+/// `am::aminsert` has skipped NULL vectors; a cosine index skips
+/// zero ones too ([`Metric::indexes`]). `outgrown` gets the
 /// index's [`FlatRows`] where this insert warns that it outgrew
 /// `small_n_threshold`.
 pub(crate) fn insert_row(
@@ -135,6 +136,9 @@ pub(crate) fn insert_row(
         .raise();
     }
     reject_non_finite(&vector);
+    if !meta.metric.indexes(&vector) {
+        return;
+    }
 
     let fnull = meta.has_filter() && filter.is_none();
     let fval = filter.unwrap_or(0);
@@ -158,10 +162,10 @@ pub(crate) fn insert_row(
     let mut meta = *meta;
     let mut directory = scan::cached_directory(idx, &meta);
     loop {
-        // k-means centroids come from data, so some list is
-        // non-empty; a flat index's one chain always has a head; no
-        // list loses its head. A directory with no head is a corrupt
-        // one.
+        // A build that finds rows gives some list one, and one that
+        // finds none is flat (`build::build_index`); a flat index's
+        // one chain always has a head; no list loses its head. A
+        // directory with no head is a corrupt one.
         let Some(entry) = directory.nearest(meta.metric, &vector)
         else {
             crate::engine::buffer::corrupt!(

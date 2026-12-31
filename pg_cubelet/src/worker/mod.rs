@@ -574,7 +574,9 @@ impl VersionGuard {
 
         Verdict::Skip(Some(format!(
             "pg_cubelet worker {compiled} idle: extension is \
-             {installed} — restart Postgres to load the new worker"
+             {installed} — run ALTER EXTENSION pg_cubelet UPDATE if \
+             the worker's version is the newer, else restart \
+             Postgres to load the new library"
         )))
     }
 }
@@ -856,10 +858,13 @@ fn round(version_guard: &mut VersionGuard) -> Result<u32, NotRun> {
     let mut reindexed = 0;
     let mut give_ups = 0;
     for index in scheduled {
-        let checked =
+        let checked = if concurrently {
             guarded_transaction(version_guard, Some(index), || {
-                maintain::check(index, !concurrently)
-            });
+                maintain::check(index, false)
+            })
+        } else {
+            check_and_rebuild(version_guard, index)
+        };
         // Held: on to the next. Stopped by the guard: the round ends.
         let Some(checked) = checked else {
             continue;
@@ -887,6 +892,33 @@ fn round(version_guard: &mut VersionGuard) -> Result<u32, NotRun> {
     }
 
     Ok(reindexed)
+}
+
+/// A check of `index` and, if it is due, another that rebuilds it by
+/// a plain REINDEX: between them the rebuild is noted
+/// ([`maintain::begin_rebuild`]), which the one transaction of a
+/// check could not commit first.
+fn check_and_rebuild(
+    version_guard: &mut VersionGuard,
+    index: pg_sys::Oid,
+) -> Option<Result<Checked, NotRun>> {
+    let checked =
+        guarded_transaction(version_guard, Some(index), || {
+            maintain::check(index, false)
+        });
+    let Some(Ok(Checked::Due(due))) = checked else {
+        return checked;
+    };
+    if !maintain::begin_rebuild(&due) {
+        return Some(Ok(Checked::Nothing));
+    }
+    let rebuilt =
+        guarded_transaction(version_guard, Some(index), || {
+            maintain::check(index, true)
+        });
+    maintain::end_rebuild(&due);
+
+    rebuilt
 }
 
 /// [`guarded`] `work` on `index`, or on the round's own part, in a
@@ -1167,7 +1199,9 @@ mod tests {
             guard.decide("0.9.0", Some("0.9.1")),
             Verdict::Skip(Some(
                 "pg_cubelet worker 0.9.0 idle: extension is 0.9.1 — \
-                 restart Postgres to load the new worker"
+                 run ALTER EXTENSION pg_cubelet UPDATE if the \
+                 worker's version is the newer, else restart \
+                 Postgres to load the new library"
                     .to_string()
             ))
         );

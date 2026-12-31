@@ -65,7 +65,7 @@ use super::{
     groups::Grouping,
     heap::{IndexRow, ScanRange},
     kmeans::KMeans,
-    metapage::{MetaPage, QueriesSource},
+    metapage::{Fallback, MetaPage, QueriesSource},
     metric::Metric,
     options::Options,
     pages::{self, Packed},
@@ -82,6 +82,7 @@ use self::{
     encode::encode,
     memory::Budget,
     phases::{Phases, report_blocks},
+    report::report_no_rows,
     train::train,
     write::write_index,
 };
@@ -103,8 +104,8 @@ pub(crate) use self::hooks::{
     TEST_BATCH_ROWS, TEST_CANCEL_BATCHES, TEST_COUNT_BLOCKS,
     TEST_DIRECTORY_GROUPS, TEST_FIRST_DRAW, TEST_GROUPED_LISTS,
     TEST_HOLD_LIMIT, TEST_KEEP_ROWS, TEST_NEVER_HOLD,
-    TEST_NO_HOLD_MEMORY, TEST_OWN_SAMPLE, TEST_PAGE_ENTRIES,
-    TEST_PROGRESS, TEST_SORT_MEMORY,
+    TEST_NO_HOLD_MEMORY, TEST_NO_ROWS, TEST_OWN_SAMPLE,
+    TEST_PAGE_ENTRIES, TEST_PROGRESS, TEST_SORT_MEMORY,
 };
 #[cfg(feature = "pg_test")]
 pub(crate) use self::write::test_overwrite_directory_entry;
@@ -469,7 +470,7 @@ pub(crate) unsafe fn build_index(
     );
     let calibration =
         decide_calibration(&ctx, &counted, &plan, &trained);
-    let (encoded, pass) = encode(
+    let (mut encoded, pass) = encode(
         &ctx,
         counted.rows,
         &trained,
@@ -478,6 +479,24 @@ pub(crate) unsafe fn build_index(
         &mut phases,
     );
     let heap_rows = encoded.heap_rows;
+    if encoded.total == 0 && !trained.is_flat {
+        // A concurrent build's table lost every row since the
+        // sample. Lists without a row have no page, so an insert
+        // would find none to go to: written flat, as a build on an
+        // empty table is.
+        report_no_rows(&ctx, &plan, counted.live, "read");
+        encoded.counts = vec![0];
+        write_index(
+            &ctx,
+            encoded,
+            &train::flat(&ctx),
+            Fallback::None,
+            &mut phases,
+        );
+        phases.report();
+
+        return (heap_rows, 0.0);
+    }
     let written = write_index(
         &ctx,
         encoded,

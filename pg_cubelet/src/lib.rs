@@ -414,7 +414,8 @@ mod cubelet {
     /// rows) it adds no debt. An index dropped since it was scheduled
     /// shows `index_name = '<dropped:OID>'` and `NULL` drift columns.
     /// `retry_after`: no rebuild before then, as one on its table
-    /// gave up on a lock; else `NULL`.
+    /// gave up on a lock, or two of its own in a row were cut off
+    /// or could not begin; else `NULL`.
     #[pg_extern]
     #[allow(clippy::type_complexity)]
     fn maintenance_status() -> TableIterator<

@@ -160,25 +160,76 @@ fn by_hand(drop: &DbText) -> String {
         .to_string()
 }
 
-fn rebuild(due: Due) -> Ended {
-    // `bookkeeping` reports an error: the next round asks.
-    let copies = bookkeeping(&due, || {
-        if !round::still_due(&due) {
-            return None;
+/// Notes that `due` is being rebuilt, committed before the rebuild
+/// starts: one that ends the worker or the server records nothing
+/// itself. False if it is not to be rebuilt now.
+///
+/// A note found here is such a rebuild's, and counts as a failed
+/// attempt. The first in a row is tried again at once, as a
+/// shutdown leaves the same note; from the second on the rebuild
+/// waits, longer each time, and parks in the end
+/// (`cubelet.maintenance_max_attempts`): one that takes the server
+/// down must not do so in every round.
+pub(crate) fn begin_rebuild(due: &Due) -> bool {
+    let begun = bookkeeping(due, || {
+        if !round::still_due(due) {
+            return false;
         }
         if is_building(due.index_relid) {
             note_held(Some(due.index_relid), BUILDING);
 
-            return None;
+            return false;
+        }
+        if table::is_noted(due.index_relid) {
+            let failure = Failure {
+                message: CUT_OFF.to_string(),
+                pause: if due.attempts > 0 {
+                    Pause::Index
+                } else {
+                    Pause::None
+                },
+            };
+            table::log_failure(due.index_relid, &failure.message);
+            table::count_failure(due.index_relid, &failure);
+            if !round::still_due(due) {
+                return false;
+            }
         }
         table::note_rebuild(
             due.index_relid,
             Some((due.table_relid, &due.name)),
         );
 
-        Some(dead_copies(Some(due.index_relid)))
+        true
     });
-    let Ok(Some(copies)) = copies else {
+
+    // `bookkeeping` reports an error: the next round asks.
+    begun.unwrap_or(false)
+}
+
+const CUT_OFF: &str = "its last rebuild was cut off: the worker or \
+                       the server stopped while it ran, or its end \
+                       could not be recorded; the server log says \
+                       which";
+
+/// Clears the note of [`begin_rebuild`] once a check has run `due`'s
+/// plain REINDEX, or left it: it was not cut off.
+pub(crate) fn end_rebuild(due: &Due) {
+    // An ERROR is reported; the note then counts as one cut off.
+    let _ = bookkeeping(due, || {
+        table::note_rebuild(due.index_relid, None);
+    });
+}
+
+fn rebuild(due: Due) -> Ended {
+    if !begin_rebuild(&due) {
+        return Ended::Otherwise;
+    }
+    let Ok(copies) =
+        bookkeeping(&due, || dead_copies(Some(due.index_relid)))
+    else {
+        end_rebuild(&due);
+
         return Ended::Otherwise;
     };
     let failure =

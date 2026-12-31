@@ -10,7 +10,8 @@ COMMENT ON FUNCTION cubelet.doctor() IS
 COMMENT ON FUNCTION cubelet.worker_version() IS
     'The library version (compiled) against the catalog version '
     '(installed) and whether the worker idles because they differ; '
-    'then run ALTER EXTENSION pg_cubelet UPDATE.';
+    'then run ALTER EXTENSION pg_cubelet UPDATE if the library is '
+    'the newer, else restart Postgres to load the new library.';
 
 -- indexes
 COMMENT ON FUNCTION cubelet.create_index(
@@ -336,16 +337,18 @@ AS $$MODULE_PATHNAME$$, $$install_opclasses_wrapper$$;
 -- be read.
 -- The WAL timeline `searches` was counted on: another
 -- after a failover, whose count is another server's.
--- A `REINDEX CONCURRENTLY` of the worker's under way: the
--- index's table and name, by which its copy is found if
--- the schedule could not be moved at its end.
+-- A rebuild of the worker's under way: the index's table
+-- and name, by which a REINDEX CONCURRENTLY's copy is
+-- found if the schedule could not be moved at its end.
+-- Still there at the next one, that rebuild was cut off.
 -- `inserted_since_build` and the records in the lists at
 -- the last test, NULL before one.
 -- The same when the worker last measured the probe count,
 -- NULL while it is the build's, and the full transaction
 -- id to measure it once more after.
 -- No rebuild before: one on this table, or this index's
--- drop of an earlier copy, failed on what may pass.
+-- drop of an earlier copy, failed on what may pass, or
+-- this index's rebuilds were cut off.
 -- The index file the worker last warned is due for a
 -- rebuild, and its debt then.
 CREATE TABLE cubelet.index_maintenance (

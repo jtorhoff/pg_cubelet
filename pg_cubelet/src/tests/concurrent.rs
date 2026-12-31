@@ -118,6 +118,19 @@ fn wait_for_build(
     panic!("the concurrent build never reached {phase}");
 }
 
+/// [`wait_for_build`], of a build that has not ended.
+fn wait_for_running_build(
+    conninfo: &str,
+    phase: &str,
+) {
+    wait_for_build(conninfo, phase);
+    assert_eq!(
+        Spi::get_one::<i32>("SELECT dblink_is_busy('cic')"),
+        Ok(Some(1)),
+        "the build ended before {phase}"
+    );
+}
+
 /// `table`'s `batch`th 50 new rows, after its first `rows`.
 fn insert_batch_sql(
     table: &str,
@@ -143,10 +156,10 @@ fn insert_batch_sql(
 
 /// Inserts, updates and deletes rows of `table` from other
 /// backends while `build` runs in its own, then waits for it. The
-/// first batch is inserted in a transaction opened during the build
-/// phase and held until the build waits for it: the index is not
-/// ready while those rows are written, so only `validate_index`
-/// can list them.
+/// first batch is inserted while the build waits for an earlier
+/// writer, `gate`, its index in the catalog and not ready, in a
+/// transaction held until the build waits for that too: neither its
+/// scan nor an insert lists those rows, only `validate_index`.
 fn build_under_writes(
     conninfo: &str,
     table: &str,
@@ -157,20 +170,32 @@ fn build_under_writes(
         r#"
             SELECT
                 dblink_connect('cic', $1),
-                dblink_connect('hold', $1)
+                dblink_connect('hold', $1),
+                dblink_connect('gate', $1)
         "#,
         &[conninfo.into()],
     )
-    .expect("connect the builder and the holder");
+    .expect("connect the builder and the holders");
+    for sql in [
+        "BEGIN".to_string(),
+        format_sql("LOCK TABLE %I IN ROW EXCLUSIVE MODE", &[&table]),
+    ] {
+        Spi::run_with_args(
+            "SELECT dblink_exec('gate', $1)",
+            &[sql.into()],
+        )
+        .expect("shut the gate");
+    }
     Spi::run_with_args(
         "SELECT dblink_send_query('cic', $1)",
         &[build.into()],
     )
     .expect("start the build");
-    wait_for_build(
+    // It has listed the writers it waits for: no later one is.
+    wait_for_running_build(
         conninfo,
-        "phase NOT IN ('initializing', 'waiting for writers before \
-         build')",
+        "phase = 'waiting for writers before build' AND \
+         lockers_total > 0",
     );
     for sql in ["BEGIN".to_string(), insert_batch_sql(table, rows, 0)]
     {
@@ -180,6 +205,14 @@ fn build_under_writes(
         )
         .expect("the held insert");
     }
+    Spi::run(
+        r#"
+            SELECT
+                dblink_exec('gate', 'COMMIT'),
+                dblink_disconnect('gate')
+        "#,
+    )
+    .expect("open the gate");
     for batch in 0..4 {
         if batch > 0 {
             dblink_exec(
@@ -204,10 +237,9 @@ fn build_under_writes(
             ),
         );
     }
-    wait_for_build(
+    wait_for_running_build(
         conninfo,
-        "phase LIKE 'waiting for%' AND phase <> 'waiting for writers \
-         before build'",
+        "phase = 'waiting for writers before validation'",
     );
     Spi::run("SELECT dblink_exec('hold', 'COMMIT')")
         .expect("commit the held insert");
@@ -2115,6 +2147,110 @@ fn sigterm_ends_a_plain_reindex() {
     worker.wait_for_shutdown().expect("the next round ended");
     assert_eq!(rebuilt_schedule(&conninfo), 1, "the next rebuilt");
     drop_scratch(db);
+}
+
+/// A round of `db` whose worker is terminated in the rebuild of
+/// `ric_idx`, as if the rebuild had taken it down.
+fn cut_a_rebuild_off(
+    db: &str,
+    conninfo: &str,
+    concurrently: bool,
+) {
+    let (holds, waits) = if concurrently {
+        (OLD_SNAPSHOT, WAITING_FOR_SNAPSHOTS)
+    } else {
+        (
+            ["BEGIN", "LOCK TABLE ric IN ROW EXCLUSIVE MODE"],
+            WAITING_FOR_A_LOCK,
+        )
+    };
+    hold(conninfo, &holds);
+    let (worker, pid) = start_round(db);
+    wait_until(conninfo, waits, &[&pid]);
+    let exited = terminated_promptly(&worker, pid);
+    release();
+    assert!(exited, "the rebuild outlived a SIGTERM");
+    worker.wait_for_shutdown().expect("the round ended");
+}
+
+/// A rebuild that takes its worker or the server down records
+/// nothing itself: the next round counts it. One is tried again at
+/// once, two in a row wait, so it cannot crash the server in every
+/// round.
+fn a_rebuild_cut_off_twice_waits(
+    db: &str,
+    concurrently: bool,
+) {
+    let (conninfo, before) = drifted_schedule(db);
+    if !concurrently {
+        dblink_exec(
+            &conninfo,
+            &format_sql(
+                "ALTER DATABASE %I SET \
+                 cubelet.maintain_concurrently = off",
+                &[&db],
+            ),
+        );
+    }
+    let schedules =
+        |condition: &str| scheduled_where(&conninfo, condition);
+    let round = || {
+        let (worker, _) = start_round(db);
+        worker.wait_for_shutdown().expect("the round ended");
+    };
+    cut_a_rebuild_off(db, &conninfo, concurrently);
+    assert_eq!(
+        schedules("attempts = 0 AND rebuild_name = 'ric_idx'"),
+        1,
+        "noted, not counted yet"
+    );
+    cut_a_rebuild_off(db, &conninfo, concurrently);
+    assert_eq!(
+        schedules(
+            "attempts = 1 AND retry_after IS NULL AND last_error \
+             LIKE '%cut off%'"
+        ),
+        1,
+        "the first counted, and tried again at once"
+    );
+
+    round();
+    assert_eq!(
+        schedules(
+            "attempts = 2 AND rebuild_name IS NULL AND retry_after \
+             > NOW() + INTERVAL '15 minutes'"
+        ),
+        1,
+        "the second waits"
+    );
+    let file = "SELECT pg_relation_filenode('ric_idx')::BIGINT";
+    let kept = dblink_i64(&conninfo, file);
+    let oid = "SELECT 'ric_idx'::REGCLASS::OID";
+    assert_eq!(dblink_i64(&conninfo, oid), before, "not rebuilt");
+
+    dblink_exec(
+        &conninfo,
+        r#"
+            UPDATE cubelet.index_maintenance
+            SET
+                retry_after = NULL
+        "#,
+    );
+    round();
+    assert_ne!(dblink_i64(&conninfo, file), kept, "rebuilt after");
+    assert_eq!(rebuilt_schedule(&conninfo), 1, "and recorded");
+    assert_eq!(schedules("rebuild_name IS NULL"), 1, "no note left");
+    drop_scratch(db);
+}
+
+#[pg_test]
+fn a_concurrent_rebuild_cut_off_twice_waits() {
+    a_rebuild_cut_off_twice_waits("cubelet_worker_cut_ric", true);
+}
+
+#[pg_test]
+fn a_plain_rebuild_cut_off_twice_waits() {
+    a_rebuild_cut_off_twice_waits("cubelet_worker_cut_ri", false);
 }
 
 /// [`drifted_schedule`] with a ledger not opened yet.

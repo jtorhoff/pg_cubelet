@@ -72,7 +72,9 @@
 //! `PgTryBuilder` catch would leave the check's transaction unusable
 //! for its own bookkeeping (see `error_of` in `tests/support.rs`).
 //! A concurrent rebuild runs in transactions of its own, so its
-//! failure is recorded in the next one.
+//! failure is recorded in the next one. A rebuild of either kind is
+//! noted before it starts: one that ended with the worker or the
+//! server counts as a failure too (`concurrent::begin_rebuild`).
 //! `cubelet.maintenance_max_attempts` consecutive failures park the
 //! schedule; `schedule_maintenance` again unparks it. A schedule
 //! whose index is gone is purged with a WARNING.
@@ -93,7 +95,10 @@ mod table;
 pub(crate) use self::{
     api::{maintenance_status, schedule_maintenance},
     carry::{note_concurrent_copy, take_concurrent_copies},
-    concurrent::{all_dead, drop_copies, rebuild_all},
+    concurrent::{
+        all_dead, begin_rebuild, drop_copies, end_rebuild,
+        rebuild_all,
+    },
     debt::settle_debt,
     inspect::{
         index_calibration, index_drift, index_format, index_overread,

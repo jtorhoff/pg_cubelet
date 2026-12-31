@@ -10,7 +10,6 @@ use crate::engine::{
     kmeans::{self, KMeans, TrainConfig},
     metric::Metric,
     pages::Packed,
-    rebuild::Rebuild,
     rows::{Fit, Held, Sample},
     sorter::SampleRows,
     source::{HeldRows, Sampler, SpillSink},
@@ -25,7 +24,7 @@ use super::{
     memory::Batches,
     phases::{Phase, Phases, SCAN_SAMPLE_ROWS},
     report::{
-        Shortfall, report_fallback, report_short_count,
+        Shortfall, report_no_rows, report_short_count,
         report_short_memory,
     },
 };
@@ -44,6 +43,22 @@ pub(super) fn train(
     } else {
         sample_and_train(ctx, counted, plan, held, phases)
     };
+
+    trained(ctx, km, found)
+}
+
+/// What a flat index is written with.
+pub(super) fn flat(ctx: &BuildCtx) -> Trained {
+    trained(ctx, None, Vec::new())
+}
+
+/// `km`'s lists in their groups, as the pages hold them; `None` for
+/// a flat index.
+fn trained(
+    ctx: &BuildCtx,
+    km: Option<KMeans>,
+    found: Vec<(calibrate::Tid, Vec<f32>)>,
+) -> Trained {
     let is_flat = km.is_none();
     let mut km = km.unwrap_or_else(|| KMeans {
         centroids: vec![vec![0.0; ctx.dim_n]],
@@ -135,7 +150,8 @@ fn sample_and_train(
     };
     let unit = ctx.metric == Metric::Cosine;
     let mut sampler =
-        Sampler::new(places, query_rows, fit, empty, unit);
+        Sampler::new(places, query_rows, fit, empty, unit)
+            .with_spares(seen, ctx.seed);
     let mut later = LaterBatches::new(ctx.memory.spill());
     fill_sampler(
         ctx,
@@ -162,23 +178,9 @@ fn sample_and_train(
     let mut next = |batch: &mut Sample| later.next(batch, batch_rows);
     // A first batch that lost its every row leaves the next first.
     if sample.rows() == 0 && !next(&mut sample) {
-        // A concurrent build's table lost every row.
-        let lost = if plan.drawn.is_some() {
-            ", and calibration_queries is not used"
-        } else {
-            ""
-        };
-        report_fallback(
-            format!(
-                "pg_cubelet: the index is flat: the {seen} live \
-                 rows counted were gone when the build sampled \
-                 them{lost}"
-            ),
-            format!(
-                "once the table has its rows: {}",
-                Rebuild::of(ctx.idx).reindex()
-            ),
-        );
+        // A concurrent build's table lost every row, or a cosine
+        // index's holds none but zero vectors.
+        report_no_rows(ctx, plan, seen as u64, "sampled");
 
         return (None, found);
     }

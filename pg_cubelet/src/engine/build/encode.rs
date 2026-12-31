@@ -16,20 +16,20 @@ use crate::engine::{
     rabitq::{self, Code, EncodeScratch},
     rotation::Rotation,
     sorter::{Records, User, Values},
-    source::{Batch, HeldRows},
+    source::{Batch, BatchRow, HeldRows},
 };
 
 use super::{
     BuildCtx, Encoded, RowCount, Trained,
     calibration::Calibration,
     check_rows,
-    hooks::test_sort_memory,
+    hooks::{test_no_rows, test_sort_memory},
     phases::{Phase, Phases},
 };
 
-/// The `scan` phase: assigns and encodes every row, live rows into
-/// the exact pass, every record into the sort. `rows`: how many the
-/// count found.
+/// The `scan` phase: assigns and encodes every row the index holds
+/// ([`Metric::indexes`]), live rows into the exact pass, every record
+/// into the sort. `rows`: how many the count found.
 pub(super) fn encode<'q>(
     ctx: &BuildCtx,
     rows: u64,
@@ -87,12 +87,17 @@ pub(super) fn encode<'q>(
     let mut nulls = 0u32;
     let mut total = 0u64;
     let mut process = |batch: &Batch| {
-        if batch.is_empty() {
+        let (rows, vectors): (Vec<&BatchRow>, Vec<&[f32]>) = batch
+            .rows()
+            .iter()
+            .zip(batch.vectors())
+            .filter(|(_, vector)| metric.indexes(vector))
+            .unzip();
+        if rows.is_empty() {
             return;
         }
-        total += batch.len() as u64;
+        total += rows.len() as u64;
         check_rows(total, RowCount::SoFar);
-        let vectors = batch.vectors();
         let a = assign_rows_parallel(
             &vectors,
             km,
@@ -104,7 +109,7 @@ pub(super) fn encode<'q>(
         if calibrating {
             let (mut live_vectors, mut live_rows) =
                 (Vec::new(), Vec::new());
-            for (i, row) in batch.rows().iter().enumerate() {
+            for (i, row) in rows.iter().enumerate() {
                 if row.alive {
                     live_vectors.push(vectors[i]);
                     live_rows.push((row.tid, a.cluster[i]));
@@ -115,7 +120,7 @@ pub(super) fn encode<'q>(
         for &c in &a.cluster {
             counts[c as usize] += 1;
         }
-        records.put(batch.rows().iter().enumerate().map(|(i, r)| {
+        records.put(rows.iter().enumerate().map(|(i, r)| {
             (
                 a.cluster[i],
                 ListRecord {
@@ -133,14 +138,9 @@ pub(super) fn encode<'q>(
             )
         }));
         if let Some(values) = values.as_mut() {
-            nulls += batch.rows().iter().filter(|r| r.fnull).count()
-                as u32;
+            nulls += rows.iter().filter(|r| r.fnull).count() as u32;
             values.put(
-                batch
-                    .rows()
-                    .iter()
-                    .filter(|r| !r.fnull)
-                    .map(|r| r.fval),
+                rows.iter().filter(|r| !r.fnull).map(|r| r.fval),
             );
         }
         // On the caller's thread: the workers have joined.
@@ -161,6 +161,9 @@ pub(super) fn encode<'q>(
             let mut batch = Batch::with_capacity(dim_n, batch_rows);
             let rows =
                 ctx.scan(ScanRange::Table, &mut |row, alive| {
+                    if test_no_rows() {
+                        return;
+                    }
                     if let Some((entry, vector)) =
                         ctx.read(&row, alive)
                     {

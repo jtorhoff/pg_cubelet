@@ -1001,138 +1001,53 @@ fn am_vacuum_sweep_removes_marked_dead_entries_from_list_pages() {
     );
 }
 
-/// End-to-end counterpart to the test above: a real `VACUUM` through
-/// `dblink` (this test's own transaction can't make its deletes
-/// reclaimable), with Postgres deciding which TIDs are dead. It also
-/// attempts heap truncation (`VACUUM (TRUNCATE true)` after deleting
-/// the last rows), where a surviving stale TID would make later scans
-/// ERROR; it asserts scans keep working and exclude the deleted rows,
-/// not that truncation happened (timing-dependent).
-///
-/// `#[ignore]`d: `dblink` commits `CREATE EXTENSION vector` and the
-/// table into the shared test database. Run alone with `cargo pgrx
-/// test pg19 am_vacuum_after_tail_delete_keeps_scans_working --
-/// --ignored --test-threads=1`, as CI's dblink step runs it; the
-/// synthetic sweep test above runs in the suite.
+/// End-to-end counterpart to the test above: a real `VACUUM`, with
+/// Postgres deciding which TIDs are dead, that also truncates the
+/// heap (the last rows are the deleted ones): a TID left listed
+/// would then make a scan ERROR, or return the row that takes it
+/// next. In a database of its own ([`concurrent_db`]): this test's
+/// snapshot would keep the deleted rows from being removed.
 #[pg_test]
-#[ignore = "dblink's CREATE EXTENSION vector and its table genuinely \
-            commit, staying in the shared test database for the rest \
-            of the suite run — see this test's own rustdoc; run \
-            standalone with --ignored --test-threads=1"]
-fn am_vacuum_after_tail_delete_keeps_scans_working() {
-    let conninfo = dblink_conninfo();
-    let table = "am_vacuum_truncate";
-    let dim = 8;
-    let n = 2_000usize;
-
-    dblink_exec(&conninfo, "CREATE EXTENSION IF NOT EXISTS vector");
-    // Not `dblink_perform(.., "cubelet._install_opclasses()")`:
-    // through `dblink` it commits, and a second install fails with
-    // `duplicate_object`; swallowing exactly that keeps reruns
-    // idempotent.
+fn a_vacuum_that_truncates_the_heap_leaves_no_dead_tid() {
+    let db = "cubelet_vacuum_tail";
+    let conninfo = concurrent_db(db);
+    concurrent_table(&conninfo, "tail", 2_000);
     dblink_exec(
         &conninfo,
-        "DO $pv$ BEGIN PERFORM cubelet._install_opclasses(); \
-         EXCEPTION WHEN duplicate_object THEN NULL; END $pv$",
+        r#"
+            CREATE INDEX tail_idx ON tail
+            USING cubelet (embedding vector_l2_ops)
+            WITH (small_n_threshold = 100, seed = 5)
+        "#,
     );
-    // Cleans up a previous run on a reused cluster (cleanup can't
-    // happen at the end, see below); runs before this session touches
-    // `table`.
-    dblink_exec(
-        &conninfo,
-        &format_sql("DROP TABLE IF EXISTS %I", &[&table]),
-    );
-    dblink_exec(
-        &conninfo,
-        &format_sql(
+    let blocks = || {
+        dblink_i64(
+            &conninfo,
             r#"
-                CREATE TABLE %I (
-                    id BIGINT PRIMARY KEY,
-                    embedding VECTOR(%L)
-                )
+                SELECT pg_relation_size('tail')
+                    / current_setting('block_size')::BIGINT
             "#,
-            &[&table, &dim],
-        ),
-    );
-
-    let vectors = deterministic_clustered_vectors(53, n, dim, 8);
-    // The other backend takes no `$n`: the rows go in as one
-    // `vector[]` literal, ids by their order.
-    let elements: Vec<String> = vectors
-        .iter()
-        .map(|v| format!("\"{}\"", vector_literal(v)))
-        .collect();
-    dblink_exec(
-        &conninfo,
-        &format_sql(
-            r#"
-                INSERT INTO %I (id, embedding)
-                SELECT
-                    u.id,
-                    u.v
-                FROM UNNEST(%L::VECTOR[]) WITH ORDINALITY AS u(v, id)
-            "#,
-            &[&table, &format!("{{{}}}", elements.join(","))],
-        ),
-    );
-
-    dblink_exec(
-        &conninfo,
-        &format_sql(
-            "CREATE INDEX %I ON %I USING cubelet (embedding \
-             vector_l2_ops) WITH (small_n_threshold = 100, seed = 5)",
-            &[&format!("{table}_idx"), &table],
-        ),
-    );
-
-    // Delete the physically-last quarter of the heap (freshly
-    // bulk- loaded, so id order tracks heap block order)
-    // — the candidate rows for `VACUUM (TRUNCATE true)`
-    // to actually reclaim pages from.
-    let tail_start = (n - n / 4) as i64;
-    dblink_exec(
-        &conninfo,
-        &format_sql(
-            r#"
-                DELETE FROM %I
-                WHERE
-                    id >= %L
-            "#,
-            &[&table, &tail_start],
-        ),
-    );
-
-    // Refresh this session's snapshot so it doesn't hold back VACUUM.
-    // Do not open the table from this session before the VACUUM: the
-    // lock would last the whole test and block `VACUUM (TRUNCATE
-    // true)`'s `AccessExclusiveLock` indefinitely.
-    Spi::run("SELECT 1")
-        .expect("refresh this session's own MVCC snapshot");
-    dblink_exec(
-        &conninfo,
-        &format_sql("VACUUM ( TRUNCATE TRUE) %I", &[&table]),
-    );
-
-    // Scans keep working after VACUUM and exclude the deleted rows.
-    let survivor_query = &vectors[3];
-    let approx: Vec<i64> =
-        nearest_ids(table, survivor_query, 20, false);
-    assert!(
-        !approx.is_empty(),
-        "a post-VACUUM scan must still return live rows"
-    );
-
-    for id in approx {
-        assert!(
-            id < tail_start,
-            "a post-VACUUM scan returned deleted row {id} \
-             (tail_start={tail_start})"
+        )
+    };
+    let before = blocks();
+    dblink_exec(&conninfo, "DELETE FROM tail WHERE id > 1500");
+    // Another test's snapshot or a lock can hold one VACUUM back.
+    let start = std::time::Instant::now();
+    while blocks() >= before {
+        assert!(start.elapsed().as_secs() < 60, "never truncated");
+        dblink_exec(
+            &conninfo,
+            "VACUUM (TRUNCATE TRUE, INDEX_CLEANUP ON) tail",
         );
     }
 
-    // No `DROP TABLE` here: this session's queries above hold
-    // `AccessShareLock` until rollback, so a `dblink` drop would
-    // self-deadlock. The table is dropped at the top instead.
+    assert_lists_every_row(&conninfo, "tail", "tail_idx");
+    assert_finds_rows(&conninfo, "tail", &[1, 700, 1_500]);
+    // New rows on the deleted ones' TIDs are found as themselves.
+    dblink_exec(&conninfo, &insert_batch_sql("tail", 5_000, 0));
+    assert_lists_every_row(&conninfo, "tail", "tail_idx");
+    assert_finds_rows(&conninfo, "tail", &[5_001, 5_050]);
+    split_drop_db(db);
 }
 
 /// The code width follows the dimension (`D` bits: padded to a

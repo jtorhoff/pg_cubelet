@@ -522,8 +522,10 @@ fn version_check(
         Some(catalog) => warn(
             "version",
             format!("library {library}, catalog {catalog}"),
-            "run ALTER EXTENSION pg_cubelet UPDATE right after the \
-             restart (runbook: After ALTER EXTENSION UPDATE)",
+            "run ALTER EXTENSION pg_cubelet UPDATE if the library is \
+             the newer, else restart Postgres to load the new \
+             library (runbook: After ALTER EXTENSION pg_cubelet \
+             UPDATE)",
         ),
         None => warn(
             "version",
@@ -979,8 +981,8 @@ fn calibration_check(indexes: Result<&Indexes, &str>) -> DoctorRow {
     let mut hint = Vec::new();
     if !indexes.uncalibrated.is_empty() {
         detail.push(format!(
-            "on the uncalibrated defaults, too few rows were live at \
-             the last build: {}",
+            "on the uncalibrated defaults, the last build found too \
+             few live rows to calibrate on: {}",
             indexes.uncalibrated.join(", ")
         ));
         hint.push(
@@ -1037,7 +1039,8 @@ fn worker_check(
         (
             "launcher not running",
             "check the server log for the pg_cubelet launcher \
-             (runbook: NO WORKER)",
+             (runbook: Scheduled maintenance does \
+             not run)",
         )
     };
 
@@ -2073,7 +2076,7 @@ mod tests {
             ..Indexes::default()
         }));
         assert!(
-            both.2.contains("last build: public.a; not checked")
+            both.2.contains("calibrate on: public.a; not checked")
                 && both.2.ends_with(": public.b"),
             "{both:?}"
         );
