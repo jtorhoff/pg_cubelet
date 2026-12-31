@@ -3,42 +3,42 @@
 [![CI](https://github.com/jtorhoff/pg_cubelet/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/jtorhoff/pg_cubelet/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 
-An open-source PostgreSQL extension that adds a vector index access method, `cubelet`, to the
-Postgres database you already run. Keep your tables and your pgvector queries; the index is built,
-stored and searched inside Postgres, in WAL-logged pages like any other index's. Each vector is stored
-as a corner of a small hypercube centered on its cluster's centroid, hence the name.
+`pg_cubelet` is an open-source PostgreSQL extension that adds a vector index access method, `cubelet`, to the
+database you already run. Existing tables and pgvector queries stay as they are, while the index is built, stored
+and searched inside PostgreSQL, in WAL-logged pages like any other index's. Each vector is stored as a corner of a
+small hypercube centered on its cluster's centroid, hence the name.
 
-- **IVF with RaBitQ codes**: a build clusters the rows into lists and stores each vector as a code of
-  about one bit per dimension. A search scores the codes in the lists nearest the query, then rescores
-  the best candidates with the exact distance, read from the table. The build measures how many lists
-  and candidates that takes for a target recall (0.95 by default).
-- **Filtered search**: an index can carry one integer or text filter column, such as a tenant ID, and
-  applies an equality filter on it during the search instead of after it. When few rows match, it
-  rescores all of them, so the result is exact.
-- **pgvector compatible**: index existing `vector` and `halfvec` columns as they are, with pgvector's
-  distance operators and operator classes of the same names: `vector_cosine_ops`, `vector_l2_ops` and
-  `vector_ip_ops` (`halfvec_..._ops` for `halfvec`). Up to 3,776 dimensions.
-- **Maintenance built in**: inserts join the nearest list, and `VACUUM` splits lists that have grown too
-  long. An optional background worker looks after scheduled indexes: it measures again how many lists a
-  search needs as new rows come in, rebuilds an index at a few sizes as it grows, and warns when another
-  rebuild would pay.
+- **IVF with RaBitQ codes.** A build clusters the rows into lists and stores each vector as a compact code of about
+  one bit per dimension. A search first scores the codes in the lists nearest to the query, then rescores the best
+  candidates using their exact distances, computed from the original vectors in the table. The build also measures
+  how many lists and candidates are needed to reach a target recall (0.95 by default).
+- **Filtered search.** An index can include one integer or text filter column, such as a tenant identifier. An
+  equality filter on this column is applied during the search rather than after it. When only a few rows match, the
+  search rescores all of them, so the result is exact.
+- **pgvector compatibility.** The index works on existing `vector(n)` and `halfvec(n)` columns of up to 3,776
+  dimensions. It uses pgvector's distance operators, and its operator classes have the same names as pgvector's:
+  `vector_cosine_ops`, `vector_l2_ops` and `vector_ip_ops` (`halfvec_..._ops` for `halfvec`).
+- **Built-in maintenance.** Insertions add each row to its nearest list, and `VACUUM` splits lists that have grown
+  too long. An optional background worker maintains scheduled indexes: it measures again how many lists a search
+  needs as new rows arrive, rebuilds an index at a few sizes as it grows, and warns when a further rebuild would be
+  worthwhile.
 
 ## Quickstart
 
-**Requirements:** PostgreSQL 19, superuser access, and [pgvector][pgvector] installed on the
-server.
+`pg_cubelet` requires PostgreSQL 19, superuser access and [pgvector][pgvector] installed on the server. There are
+two ways to install it:
 
-Install it one of two ways:
+- **From source.** Follow the steps in [Build from source](#build-from-source).
+- **With Docker.** The [Dockerfile](Dockerfile) adds `pg_cubelet` to the
+  [`pgvector/pgvector`](https://hub.docker.com/r/pgvector/pgvector) image for PostgreSQL 19. Build it with
+  `docker build -t pg_cubelet .` and start it with `docker run -d -e POSTGRES_PASSWORD=secret pg_cubelet`. To enable
+  the background maintenance worker, add `-c shared_preload_libraries=pg_cubelet` to the end of the `docker run`
+  command.
 
-- **From source**: see [Build from source](#build-from-source).
-- **Docker**: the [Dockerfile](Dockerfile) builds the [`pgvector/pgvector`](https://hub.docker.com/r/pgvector/pgvector)
-  image with `pg_cubelet` added (Postgres 19):
-  `docker build -t pg_cubelet .`, then `docker run -d -e POSTGRES_PASSWORD=secret pg_cubelet`
-  (add `-c shared_preload_libraries=pg_cubelet` for the background maintenance worker).
-  On amd64 the image needs a CPU with x86-64-v3 (AVX2, FMA): on one without, its library crashes Postgres. A
-  build from source has no such need.
+  On amd64, the image requires a CPU that supports x86-64-v3 (AVX2, FMA and F16C, among others). On a CPU without
+  it, the extension's library crashes PostgreSQL. A build from source does not have this requirement.
 
-Then create the extensions and index a vector column:
+Once it is installed, create the extensions and index a vector column:
 
 ```sql
 CREATE EXTENSION vector;
@@ -53,15 +53,18 @@ SELECT cubelet.create_index('items', 'embedding');
 SELECT id FROM items ORDER BY embedding <=> '[1,2,4]' LIMIT 2;
 ```
 
-`cubelet.create_index(tbl, col, metric => 'l2', filter_column => 'tenant_id')` picks another metric
-(`cosine`, `l2` or `ip`) and a filter column; a plain `CREATE INDEX ... USING cubelet` works too. The
-[SQL reference](docs/reference.md) lists every function and setting.
+`cubelet.create_index` uses cosine distance by default. To choose another metric (`cosine`, `l2` or `ip`) or add a
+filter column, pass them as arguments:
+`cubelet.create_index(tbl, col, metric => 'l2', filter_column => 'tenant_id')`. A plain
+`CREATE INDEX ... USING cubelet` works as well. The [SQL reference](docs/reference.md) describes every function and
+setting.
 
 ## Build from source
 
-pg_cubelet is built with [pgrx](https://github.com/pgcentralfoundation/pgrx). You need a Rust
-toolchain and the headers of the Postgres you're building for (`pg_config` on your `PATH`, or
-pass its path to `--pg-config`).
+`pg_cubelet` is written in Rust and built with [pgrx](https://github.com/pgcentralfoundation/pgrx). Building it
+requires Rust 1.99.1 or later, Clang and the headers of the target PostgreSQL installation. The commands below locate
+that installation through the `pg_config` on your `PATH`; to use a different one, pass its path to `cargo pgrx init`
+and, with `--pg-config`, to `cargo pgrx install`.
 
 ```bash
 git clone https://github.com/jtorhoff/pg_cubelet.git
@@ -71,9 +74,10 @@ cargo pgrx init --pg19 "$(which pg_config)"
 cargo pgrx install --release                  # builds and installs into that Postgres
 ```
 
-`cargo pgrx install` writes the extension into the Postgres `pg_config` points at; then
-`CREATE EXTENSION vector; CREATE EXTENSION pg_cubelet;` as above. The vector kernels pick AVX-512,
-AVX2 or NEON at runtime, so no `target-cpu` flag is needed. For running the tests, see [CONTRIBUTING.md](CONTRIBUTING.md).
+`cargo pgrx install` writes the extension into the PostgreSQL installation that `pg_config` points to. The
+extensions can then be created as shown in the [quickstart](#quickstart). The vector kernels select AVX-512, AVX2 or
+NEON at runtime, with scalar code as the fallback, so no `target-cpu` flag is needed.
+[CONTRIBUTING.md](CONTRIBUTING.md) explains how to run the tests.
 
 ## How the index works
 
@@ -330,10 +334,10 @@ subset of a larger dataset.
   measures how many lists must be probed to achieve the target recall again, without rebuilding the index. The
   number of candidates to rescore stays as the build set it. An index built flat has to be rebuilt instead.
 
-- **Rebuilding.** Only a rebuild (`REINDEX`, or a `VACUUM FULL` or `CLUSTER` of the table) reclusters the complete
-  dataset and assigns all vectors to new centroids. The function `cubelet.index_overread()` estimates how much
-  additional search work the current index performs compared with a freshly clustered index, using a sample of the
-  table [22].
+- **Rebuilding.** Only a rebuild (`REINDEX`, or a `REPACK`, `VACUUM FULL` or `CLUSTER` of the table) reclusters the
+  complete dataset and assigns all vectors to new centroids. The function `cubelet.index_overread()` estimates how
+  much additional search work the current index performs compared with a freshly clustered index, using a sample of
+  the table [22].
 
 An optional background worker can automate recalibration and rebuilding when `pg_cubelet` is loaded through
 `shared_preload_libraries` and indexes are scheduled with `cubelet.schedule_maintenance()`. The worker also
@@ -384,29 +388,32 @@ more detail.
 
 ## Documentation
 
-- [SQL reference](docs/reference.md): every function, setting, and error message
-- [Operator runbook](docs/runbook.md): monitoring, upgrades, and maintenance; start with `SELECT * FROM cubelet.doctor()`
-- [Changelog](CHANGELOG.md)
+- **[SQL reference](docs/reference.md).** Describes every function, setting and error message.
+- **[Operator runbook](docs/runbook.md).** Covers monitoring, upgrades and maintenance. A good starting point is
+  `SELECT * FROM cubelet.doctor()`, which checks the installation.
+- **[Changelog](CHANGELOG.md).** Lists the changes in each release.
 
 ## Support
 
-- **Questions, bugs and feature requests**: [GitHub issues](https://github.com/jtorhoff/pg_cubelet/issues)
-- **Security issues**: see [SECURITY.md](SECURITY.md)
+Questions, bug reports and feature requests are welcome as
+[GitHub issues](https://github.com/jtorhoff/pg_cubelet/issues). To report a security issue, follow
+[SECURITY.md](SECURITY.md) instead.
 
 ## Contributing
 
-Start with an issue. See [CONTRIBUTING.md](CONTRIBUTING.md) for how proposals and pull requests
-work.
+Contributions start with an issue. [CONTRIBUTING.md](CONTRIBUTING.md) explains how proposals and pull requests are
+handled.
 
 ## Origin
 
-pg_cubelet is a fork of [pg_pinecone](https://github.com/pinecone-io/pg_pinecone) by Pinecone Systems, Inc.,
-keeping its native engine and dropping the parts that call Pinecone's service. It is not affiliated with or
-endorsed by Pinecone. Moving from pg_pinecone: see the [runbook](docs/runbook.md#moving-from-pg_pinecone).
+`pg_cubelet` is a fork of [pg_pinecone](https://github.com/pinecone-io/pg_pinecone) by Pinecone Systems, Inc. It
+keeps only the native index engine and drops the rest, including the parts that call Pinecone's service. It is not
+affiliated with or endorsed by Pinecone. The [runbook](docs/runbook.md#moving-from-pg_pinecone) describes how to move
+from pg_pinecone.
 
 ## License
 
-[Apache License 2.0](LICENSE); see [NOTICE](NOTICE).
+`pg_cubelet` is available under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for attribution.
 
 <!-- Links -->
 [pgvector]: https://github.com/pgvector/pgvector
