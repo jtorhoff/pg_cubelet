@@ -5,15 +5,20 @@
 
 fresh_scalar() { sql -tAc "$1"; }
 
-# <version>: CREATE EXTENSION pg_cubelet installs at exactly <version>. pgvector first: CREATE EXTENSION
-# pg_cubelet installs its opclasses only if vector is already there (else an event trigger does, later).
+# <version>: CREATE EXTENSION pg_cubelet installs at exactly <version>, and the library loaded was compiled
+# as <version> (extversion is the control file's and the SQL's: a stale library would pass on it alone).
+# pgvector first: CREATE EXTENSION pg_cubelet installs its opclasses only if vector is already there (else an
+# event trigger does, later).
 check_create_extension() {
-    local installed
+    local installed library
     sql -c "CREATE EXTENSION IF NOT EXISTS vector"
     sql -c "CREATE EXTENSION pg_cubelet"
     installed="$(fresh_scalar "SELECT extversion FROM pg_extension WHERE extname = 'pg_cubelet'")"
     [ "$installed" = "$1" ] || fail "CREATE EXTENSION installed '$installed', expected '$1'"
-    echo "PASS: CREATE EXTENSION pg_cubelet installed at $installed" >&2
+    library="$(fresh_scalar "SELECT compiled || '|' || idle::text FROM cubelet.worker_version()")"
+    [ "$library" = "$1|false" ] \
+        || fail "the library is '$library' (compiled|idle), expected '$1|false': not the build of this version"
+    echo "PASS: CREATE EXTENSION pg_cubelet installed at $installed, by the library compiled as $1" >&2
 }
 
 # The core schema objects exist and cubelet.doctor() reports no failure.

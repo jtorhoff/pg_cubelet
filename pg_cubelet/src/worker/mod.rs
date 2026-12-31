@@ -166,11 +166,17 @@ fn left_out_of(
 }
 
 /// Whether `_PG_init` registers the launcher: only while preloading
-/// (custom background workers can only be registered then). The flag
-/// is a parameter so a plain `#[test]` covers the `false` case the
-/// always-preloading `#[pg_test]` cluster cannot.
-pub(crate) fn should_register_launcher(preloading: bool) -> bool {
-    preloading
+/// (custom background workers can only be registered then), and not
+/// under pg_upgrade (`-b`), which has read the old cluster's next
+/// transaction id before it starts the server: a round's writes
+/// would take ids the new cluster gives out again. The flags are
+/// parameters so a plain `#[test]` covers the cases the `#[pg_test]`
+/// cluster cannot.
+pub(crate) fn should_register_launcher(
+    preloading: bool,
+    binary_upgrade: bool,
+) -> bool {
+    preloading && !binary_upgrade
 }
 
 /// Rounds of `naptime` that a scan finding no database is trusted,
@@ -803,14 +809,37 @@ fn pause(duration: Duration) -> bool {
     true
 }
 
-/// Pins three settings a database's owner could set for its
-/// sessions: the `search_path`, as statements run as a table's owner
-/// ([`top_level`]) fire event triggers, which must not resolve names
-/// in a schema that owner controls; the isolation level, as a check
-/// under a lock must see what was committed before it; and no
-/// `transaction_timeout`, as autovacuum has none: it would end the
+/// Pins six settings a database's owner could set for its sessions:
+/// the session user and the role, as `ALTER DATABASE .. SET
+/// session_authorization` or `role` would have the worker read the
+/// extension's tables as a role that may not (Postgres sets a
+/// client's session user over the database's, a background worker's
+/// it leaves to it); the `search_path`, as statements run as a
+/// table's owner ([`top_level`]) fire event triggers, which must not
+/// resolve names in a schema that owner controls; the isolation
+/// level, as a check under a lock must see what was committed before
+/// it; read-write transactions, as a round records what it found; and
+/// no `transaction_timeout`, as autovacuum has none: it would end the
 /// worker in a long check or rebuild, and the next one in the same.
+/// An unpinned user, role or read-only default would end every
+/// round in an ERROR.
 pub(crate) fn pin_session() {
+    // By name, not `DEFAULT`, which goes back to the database's. A
+    // superuser without a name is no one's to set.
+    if let Some(superuser) =
+        crate::pg::role_name(pg_sys::BOOTSTRAP_SUPERUSERID.into())
+    {
+        Spi::run(&crate::spi::format_sql(
+            "SET SESSION AUTHORIZATION %I",
+            &[&superuser],
+        ))
+        .expect("pg_cubelet: pinning the worker's user failed");
+    }
+    // `NONE`, not `RESET`, for the same reason.
+    Spi::run("SET ROLE NONE")
+        .expect("pg_cubelet: pinning the worker's role failed");
+    Spi::run("SET default_transaction_read_only = off")
+        .expect("pg_cubelet: pinning read-write transactions failed");
     Spi::run("SET search_path = pg_catalog, pg_temp")
         .expect("pg_cubelet: pinning the worker's search_path");
     Spi::run("SET default_transaction_isolation = 'read committed'")
@@ -1172,8 +1201,14 @@ mod tests {
 
     #[test]
     fn gating_fn_only_registers_when_preloading() {
-        assert!(should_register_launcher(true));
-        assert!(!should_register_launcher(false));
+        assert!(should_register_launcher(true, false));
+        assert!(!should_register_launcher(false, false));
+    }
+
+    #[test]
+    fn gating_fn_registers_nothing_under_pg_upgrade() {
+        assert!(!should_register_launcher(true, true));
+        assert!(!should_register_launcher(false, true));
     }
 
     #[test]

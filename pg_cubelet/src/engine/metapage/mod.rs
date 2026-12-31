@@ -284,7 +284,8 @@ pub(crate) struct MetaPage {
     /// [`bump_inserted_on_page`]'s return value.
     pub(crate) inserted_since_build: u32,
     /// Bumped by each directory change since the build (a split's
-    /// publish, new groups') and by [`set_calibration`]: [`read`]
+    /// or a rewrite's publish, new groups') and by
+    /// [`set_calibration`]: [`read`]
     /// reloads a cached copy of another.
     pub(crate) generation: u32,
     /// The lists the build trained, 0 for one too small to cluster
@@ -306,8 +307,9 @@ pub(crate) struct SplitState {
     /// The stamp every snapshot must pass before the pages no list
     /// names are reused. `None` when none wait.
     pub(crate) recycle: Option<std::num::NonZeroU64>,
-    /// A VACUUM began to split lists or to group them anew and did
-    /// not finish (a crash, a cancel, pages it could not stamp).
+    /// A VACUUM began to split or rewrite lists or to group them
+    /// anew and did not finish (a crash, a cancel, pages it could
+    /// not stamp).
     pub(crate) interrupted: bool,
     /// New groups of the lists there are were not worth writing
     /// (`engine::regroup`).
@@ -937,7 +939,7 @@ fn refuse_format(
     index: Index,
     stored: Stored,
 ) -> ! {
-    let name = index.name();
+    let name = index.qualified_name();
 
     crate::errors::error_with_code(
         PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
@@ -948,7 +950,7 @@ fn refuse_format(
 }
 
 /// The refusal text of an index in a format or page layout this
-/// build does not read.
+/// build does not read; `name` as Postgres quotes it.
 pub(crate) fn format_message(
     name: &str,
     stored: Stored,
@@ -990,7 +992,7 @@ fn refusal_text(
         )
     };
 
-    format!("pg_cubelet index '{name}' has {what}: REINDEX it")
+    format!("pg_cubelet index {name} has {what}: REINDEX it")
 }
 
 /// `3`, `3 and 4`, `2, 3 and 4`.
@@ -1426,6 +1428,28 @@ impl SplitFields<'_> {
         self.0.n_lists += 1;
         // New centroids may part better.
         self.0.split_state &= !KEEPS_GROUPS;
+        self.0.generation = self.0.generation.wrapping_add(1);
+        self.stamp(recycle_xid);
+
+        Ok(())
+    }
+
+    /// The publish of a list rewritten (`engine::split`, "Sparse
+    /// lists"): as many lists, their centroids as they were, a new
+    /// generation, and `recycle_xid` the old chain's stamp. `Err`
+    /// (nothing changed) where its chain id was never reserved.
+    pub(crate) fn republish(
+        &mut self,
+        new_chain: u32,
+        recycle_xid: u64,
+    ) -> Result<(), String> {
+        if new_chain >= self.0.next_chain_id {
+            return Err(format!(
+                "next_chain_id {} for a list rewritten as chain \
+                 {new_chain}",
+                self.0.next_chain_id
+            ));
+        }
         self.0.generation = self.0.generation.wrapping_add(1);
         self.stamp(recycle_xid);
 

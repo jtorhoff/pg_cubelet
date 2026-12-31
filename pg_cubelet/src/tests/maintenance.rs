@@ -516,17 +516,18 @@ fn a_vector_column_made_a_domain_keeps_its_index() {
 
         run_sql(&format_sql("DROP INDEX %I", &[&index]));
         let made = format!("{table}_made");
-        run_sql(&format_sql(
+        Spi::run_with_args(
             r#"
                 SELECT cubelet.create_index(
-                    %L,
+                    $1::REGCLASS,
                     'embedding',
                     metric => 'l2',
-                    index_name => %L
+                    index_name => $2
                 )
             "#,
-            &[&table, &made],
-        ));
+            &[table.into(), made.as_str().into()],
+        )
+        .expect("create_index");
         finds(&made, "after create_index");
     }
 }
@@ -829,11 +830,14 @@ fn an_index_in_debt_is_warned_of_and_not_rebuilt() {
     install_am_opclasses();
     let index = "warn_due_idx";
     build_index_with_drift("warn_due", 2, 1000, 300);
-    let schedule = format_sql(
-        "SELECT cubelet.schedule_maintenance(%L)",
-        &[&index],
-    );
-    run_sql(&schedule);
+    let schedule = || {
+        Spi::run_with_args(
+            "SELECT cubelet.schedule_maintenance($1::REGCLASS)",
+            &[index.into()],
+        )
+        .expect("schedule_maintenance")
+    };
+    schedule();
     assert!(due_warnings(true).is_empty(), "no debt yet");
     set_debt(index, 5.0);
 
@@ -861,7 +865,7 @@ fn an_index_in_debt_is_warned_of_and_not_rebuilt() {
     set_debt(index, 10.0);
     assert_eq!(due_warnings(false).len(), 1, "twice the debt");
     assert!(due_warnings(false).is_empty(), "said");
-    run_sql(&schedule);
+    schedule();
     assert_eq!(due_warnings(false).len(), 1, "scheduled anew");
 
     run_sql(&format_sql("REINDEX INDEX %I", &[&index]));
@@ -905,10 +909,12 @@ fn a_round_rebuilds_an_index_that_grew_past_a_size() {
     install_am_opclasses();
     let index = "sized_idx";
     build_index_with_drift("sized", 71, 1000, 999);
-    run_sql(&format_sql(
-        "SELECT cubelet.schedule_maintenance(%L); ANALYZE sized",
-        &[&index],
-    ));
+    Spi::run_with_args(
+        "SELECT cubelet.schedule_maintenance($1::REGCLASS)",
+        &[index.into()],
+    )
+    .expect("schedule_maintenance");
+    run_sql("ANALYZE sized");
     run_sql("SET cubelet.auto_rebuild_at = '1500, 3000'");
     assert_eq!(crate::maintain::run_round(), 0, "1,999 of 1,000");
 
@@ -950,15 +956,18 @@ fn a_round_rebuilds_an_index_that_grew_past_a_size() {
 
     // An infinite threshold opts out.
     run_sql("SET cubelet.auto_rebuild_at = '4000'");
-    run_sql(&format_sql(
-        "SELECT cubelet.schedule_maintenance(%L, 'infinity')",
-        &[&index],
-    ));
+    Spi::run_with_args(
+        "SELECT cubelet.schedule_maintenance($1::REGCLASS, \
+         'infinity')",
+        &[index.into()],
+    )
+    .expect("schedule_maintenance");
     assert_eq!(crate::maintain::run_round(), 0, "opted out");
-    run_sql(&format_sql(
-        "SELECT cubelet.schedule_maintenance(%L)",
-        &[&index],
-    ));
+    Spi::run_with_args(
+        "SELECT cubelet.schedule_maintenance($1::REGCLASS)",
+        &[index.into()],
+    )
+    .expect("schedule_maintenance");
     assert_eq!(crate::maintain::run_round(), 1, "6,050 of 8,000");
 }
 
@@ -2178,14 +2187,15 @@ fn a_round_reads_no_queries_for_a_small_index() {
         shifted_index(table, seed, rows, 0);
         let index = format!("{table}_idx");
         run_sql(&format_sql(
-            r#"
-                ALTER INDEX %I SET (calibration_queries =
-                    'public.no_such_table');
-
-                SELECT cubelet.schedule_maintenance(%L)
-            "#,
-            &[&index, &index],
+            "ALTER INDEX %I SET (calibration_queries = \
+             'public.no_such_table')",
+            &[&index],
         ));
+        Spi::run_with_args(
+            "SELECT cubelet.schedule_maintenance($1::REGCLASS)",
+            &[index.as_str().into()],
+        )
+        .expect("schedule_maintenance");
         let (_, warnings) =
             capture_warnings(crate::maintain::run_round);
         assert_eq!(
@@ -2801,7 +2811,7 @@ fn a_round_refuses_queries_it_cannot_scan() {
         "{empty}"
     );
     let dim = warned("public.scanned_dim(embedding)");
-    assert!(dim.contains("a scheduled test reads every"), "{dim}");
+    assert!(dim.contains("worker reads every row"), "{dim}");
     let many = warned("public.scanned_many");
     assert!(many.contains("more than 100000 rows"), "{many}");
     TEST_MAX_BYTES.set(Some(8_192));
@@ -2880,8 +2890,8 @@ fn a_scan_reads_no_column_of_another_type() {
         let error = scan(2, halfvec, dim, 0).unwrap_err();
         assert!(
             error.message.contains(&format!(
-                "has 8 dimensions, the index has {dim}: a \
-                 scheduled test reads every"
+                "has 8 dimensions, the index has {dim}: the \
+                 maintenance worker reads every"
             )),
             "{error:?}"
         );
@@ -3122,10 +3132,11 @@ fn a_cancel_in_a_rebuild_is_a_failed_attempt() {
     for (table, seed) in [("cancel_a", 277), ("cancel_b", 279)] {
         shifted_index(table, seed, 1_000, 0);
         let index = format!("{table}_idx");
-        run_sql(&format_sql(
-            "SELECT cubelet.schedule_maintenance(%L)",
-            &[&index],
-        ));
+        Spi::run_with_args(
+            "SELECT cubelet.schedule_maintenance($1::REGCLASS)",
+            &[index.as_str().into()],
+        )
+        .expect("schedule_maintenance");
         owe(&index);
     }
     run_sql(
@@ -3326,10 +3337,11 @@ fn searches_of_a_shifted_index_make_it_due() {
     let table = "debt_shift";
     let index = format!("{table}_idx");
     let vectors = shifted_index(table, 257, 4_000, 4_000);
-    run_sql(&format_sql(
-        "SELECT cubelet.schedule_maintenance(%L)",
-        &[&index],
-    ));
+    Spi::run_with_args(
+        "SELECT cubelet.schedule_maintenance($1::REGCLASS)",
+        &[index.as_str().into()],
+    )
+    .expect("schedule_maintenance");
     let searched = |n| crate::maintain::TEST_SEARCHES.set(Some(n));
     let column = |name| schedule_column(&index, name);
     let number = |name| -> f64 {
@@ -3354,16 +3366,17 @@ fn searches_of_a_shifted_index_make_it_due() {
     assert_eq!(number("debt"), 0.0);
     // Averaged over two tests, past what rows of the table read
     // as noise.
-    run_sql(&format_sql(
+    Spi::run_with_args(
         r#"
             UPDATE cubelet.index_maintenance
             SET
                 overread = GREATEST(overread, 0.2)
             WHERE
-                index_relid = %L::REGCLASS
+                index_relid = $1::REGCLASS
         "#,
-        &[&index],
-    ));
+        &[index.as_str().into()],
+    )
+    .expect("an overread past the noise");
 
     assert_eq!(number("tested_records"), 8_000.0);
     let over = number("overread");
@@ -3434,10 +3447,11 @@ fn a_failed_test_is_a_failed_attempt() {
     run_sql("SET cubelet.auto_maintain = on");
     for (table, seed) in [("debt_bad", 55), ("debt_good", 56)] {
         build_index_with_drift(table, seed, 1000, 0);
-        run_sql(&format_sql(
-            "SELECT cubelet.schedule_maintenance(%L)",
-            &[&format!("{table}_idx")],
-        ));
+        Spi::run_with_args(
+            "SELECT cubelet.schedule_maintenance($1::REGCLASS)",
+            &[format!("{table}_idx").into()],
+        )
+        .expect("schedule_maintenance");
     }
     split_with(am_format_oid("debt_bad_idx"), |index, meta| {
         crate::engine::split::test_set_entry_chain_id(
@@ -3465,10 +3479,11 @@ fn maintenance_status_reports_scheduled_indexes() {
     let table = "maint_status_case";
     let index = format!("{table}_idx");
     build_index_with_drift(table, 7, 1000, 300);
-    run_sql(&format_sql(
-        "SELECT cubelet.schedule_maintenance(%L, 1.5)",
-        &[&index],
-    ));
+    Spi::run_with_args(
+        "SELECT cubelet.schedule_maintenance($1::REGCLASS, 1.5)",
+        &[index.as_str().into()],
+    )
+    .expect("schedule_maintenance");
     let status = || {
         Spi::connect(|client| {
             let mut rows = client
@@ -3518,16 +3533,17 @@ fn maintenance_status_reports_scheduled_indexes() {
     let (.., [debt, overread], _) = status();
     assert_eq!(debt, Some(0.0));
     assert!(overread.is_some());
-    run_sql(&format_sql(
+    Spi::run_with_args(
         r#"
             UPDATE cubelet.index_maintenance
             SET
                 debt = 0.25
             WHERE
-                index_relid = %L::REGCLASS
+                index_relid = $1::REGCLASS
         "#,
-        &[&index],
-    ));
+        &[index.as_str().into()],
+    )
+    .expect("a debt");
     let (.., [debt, _], _) = status();
     assert_eq!(debt, Some(0.25));
 }
@@ -3559,36 +3575,31 @@ fn a_ccold_schedule_moves_only_to_its_own_replacement() {
         build_index_with_drift(table, 21, 200, 1);
         // Postgres clips the name so `_ccold` fits in 63 bytes.
         let old = format!("{}_ccold", &index[..index.len().min(57)]);
-        for sql in [
-            format_sql(
-                "ALTER INDEX %I RENAME TO %I",
-                &[&format!("{table}_idx"), &index],
-            ),
-            format_sql(
-                "SELECT cubelet.schedule_maintenance(%L)",
-                &[&index],
-            ),
-            format_sql(
-                "ALTER INDEX %I RENAME TO %I",
-                &[&index, &old],
-            ),
-            format_sql(
-                r#"
-                    UPDATE pg_index
-                    SET
-                        indisvalid = FALSE
-                    WHERE
-                        indexrelid = %L::REGCLASS
-                "#,
-                &[&old],
-            ),
-            format_sql(
-                "CREATE INDEX %I ON %I USING cubelet (embedding %I)",
-                &[&index, &table, &opclass],
-            ),
-        ] {
-            Spi::run(&sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
-        }
+        run_fmt(
+            "ALTER INDEX %I RENAME TO %I",
+            &[&format!("{table}_idx"), &index],
+        );
+        Spi::run_with_args(
+            "SELECT cubelet.schedule_maintenance($1::REGCLASS)",
+            &[index.into()],
+        )
+        .expect("schedule_maintenance");
+        run_fmt("ALTER INDEX %I RENAME TO %I", &[&index, &old]);
+        Spi::run_with_args(
+            r#"
+                UPDATE pg_index
+                SET
+                    indisvalid = FALSE
+                WHERE
+                    indexrelid = $1::REGCLASS
+            "#,
+            &[old.as_str().into()],
+        )
+        .expect("a dead copy");
+        run_fmt(
+            "CREATE INDEX %I ON %I USING cubelet (embedding %I)",
+            &[&index, &table, &opclass],
+        );
         if taken {
             Spi::run_with_args(
                 "SELECT cubelet.schedule_maintenance($1::REGCLASS)",

@@ -213,20 +213,38 @@ impl KMeans {
     ///
     /// Worker closures never call into Postgres: only the caller's
     /// thread may (`build/`), which `tick` and `next` run on.
+    ///
+    /// For centroids of a size the caller bounds: a build's, whose
+    /// size `n_lists` sets, are
+    /// [`try_train_batches`](Self::try_train_batches)'.
     pub(crate) fn train_batches<S: Sample + ?Sized>(
         batch: &mut S,
         config: TrainConfig,
         rng: SplitMix64,
         tick: impl FnMut(),
-        mut next: impl FnMut(&mut S) -> bool,
+        next: impl FnMut(&mut S) -> bool,
     ) -> Self {
-        let mut training = Training::start(&*batch, config, rng);
+        Self::try_train_batches(batch, config, rng, tick, next)
+            .expect("pg_cubelet: no memory for the centroids")
+    }
+
+    /// [`train_batches`](Self::train_batches), `None` where the
+    /// memory for the centroids is not to be had
+    /// ([`Training::try_start`]).
+    pub(crate) fn try_train_batches<S: Sample + ?Sized>(
+        batch: &mut S,
+        config: TrainConfig,
+        rng: SplitMix64,
+        tick: impl FnMut(),
+        mut next: impl FnMut(&mut S) -> bool,
+    ) -> Option<Self> {
+        let mut training = Training::try_start(&*batch, config, rng)?;
         training.iterate(&*batch, tick, true);
         while next(batch) {
             training.step(&*batch);
         }
 
-        training.finish()
+        Some(training.finish())
     }
 
     /// Each of `rows`' nearest centroid by `metric`'s
@@ -270,6 +288,7 @@ struct Cluster {
 
 impl Cluster {
     /// At `centroid`, no row summed yet.
+    #[cfg(test)]
     fn at(centroid: Vec<f32>) -> Cluster {
         Cluster {
             sum: vec![0.0; centroid.len()],
@@ -278,11 +297,51 @@ impl Cluster {
         }
     }
 
+    /// At `row`, no row summed yet; `None` where the memory is not
+    /// to be had.
+    fn try_at(
+        metric: Metric,
+        row: &[f32],
+    ) -> Option<Cluster> {
+        let mut centroid = try_zeros(row.len())?;
+        centroid.copy_from_slice(row);
+
+        Some(Cluster {
+            sum: try_zeros(row.len())?,
+            count: 0,
+            centroid: in_index_space(metric, centroid),
+        })
+    }
+
     /// Forgets the rows summed; the centroid stays.
     fn clear(&mut self) {
         self.sum.fill(0.0);
         self.count = 0;
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// TEST-ONLY: [`try_zeros`] refuses once it has given this many.
+    static REFUSE_ZEROS_AFTER: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// `n` zeros, `None` where the memory is not to be had: a failed
+/// allocation aborts the process, with Postgres the whole server.
+fn try_zeros(n: usize) -> Option<Vec<f32>> {
+    #[cfg(test)]
+    if let Some(left) = REFUSE_ZEROS_AFTER.get() {
+        if left == 0 {
+            return None;
+        }
+        REFUSE_ZEROS_AFTER.set(Some(left - 1));
+    }
+    let mut zeros = Vec::new();
+    zeros.try_reserve_exact(n).ok()?;
+    zeros.resize(n, 0.0);
+
+    Some(zeros)
 }
 
 fn centroids(clusters: &[Cluster]) -> Vec<&[f32]> {
@@ -300,31 +359,43 @@ struct Training {
 impl Training {
     /// `config.n_lists` centroids (clamped, [`clamp_n_lists`]) at
     /// the first rows of `sample`: a random subset, as it is
-    /// shuffled.
-    fn start<S: Sample + ?Sized>(
+    /// shuffled. `None` where the memory for them is not to be had:
+    /// `n_lists` sets their size ([`scratch_bytes`]), not the
+    /// build's memory.
+    fn try_start<S: Sample + ?Sized>(
         sample: &S,
         config: TrainConfig,
         rng: SplitMix64,
-    ) -> Training {
+    ) -> Option<Training> {
         assert!(
             sample.len() > 0,
             "pg_cubelet: k-means needs at least one vector"
         );
         let n_lists = clamp_n_lists(config.n_lists, sample.len());
         let mut buf = vec![0f32; config.dim];
-        let clusters = (0..n_lists)
-            .map(|i| {
-                let row = sample.row(i, &mut buf).to_vec();
+        let mut clusters = Vec::new();
+        clusters.try_reserve_exact(n_lists).ok()?;
+        for i in 0..n_lists {
+            let row = sample.row(i, &mut buf);
+            clusters.push(Cluster::try_at(config.metric, row)?);
+        }
 
-                Cluster::at(in_index_space(config.metric, row))
-            })
-            .collect();
-
-        Training {
+        Some(Training {
             clusters,
             rng,
             config,
-        }
+        })
+    }
+
+    /// [`try_start`](Self::try_start) with the memory at hand.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn start<S: Sample + ?Sized>(
+        sample: &S,
+        config: TrainConfig,
+        rng: SplitMix64,
+    ) -> Training {
+        Self::try_start(sample, config, rng)
+            .expect("pg_cubelet: no memory for the centroids")
     }
 
     fn finish(self) -> KMeans {
@@ -1292,6 +1363,57 @@ mod tests {
             covered.iter().all(|&c| c),
             "not all clusters were recovered: {covered:?}"
         );
+    }
+
+    /// Memory that is not to be had is `None`, not an abort: with
+    /// Postgres an abort restarts the server.
+    #[test]
+    fn centroids_the_memory_cannot_hold_are_refused() {
+        assert!(try_zeros(usize::MAX / 8).is_none());
+        assert_eq!(try_zeros(3), Some(vec![0.0; 3]));
+        let row = [3.0, 4.0];
+        let cluster = Cluster::try_at(Metric::Cosine, &row).unwrap();
+        assert_eq!(
+            cluster.centroid,
+            in_index_space(Metric::Cosine, row.to_vec())
+        );
+        assert_eq!((cluster.sum, cluster.count), (vec![0.0; 2], 0));
+    }
+
+    /// Training starts on no centroid or sum the memory refuses,
+    /// whichever it is.
+    #[test]
+    fn training_the_memory_refuses_does_not_start() {
+        let data = make_clustered_data(2);
+        let mut rows: Vec<&[f32]> =
+            data.iter().map(Vec::as_slice).collect();
+        let config = || TrainConfig {
+            dim: 2,
+            n_lists: 4,
+            metric: Metric::L2,
+            parallelism: 1,
+            iterations: 3,
+            grouped_from: usize::MAX,
+        };
+        let mut train = |given| {
+            REFUSE_ZEROS_AFTER.set(given);
+            let trained = KMeans::try_train_batches(
+                rows.as_mut_slice(),
+                config(),
+                SplitMix64::new(3),
+                || {},
+                |_| false,
+            );
+            REFUSE_ZEROS_AFTER.set(None);
+
+            trained.map(|km| km.centroids.len())
+        };
+        // Four centroids and their sums.
+        for given in 0..8 {
+            assert_eq!(train(Some(given)), None, "{given} given");
+        }
+        assert_eq!(train(Some(8)), Some(4));
+        assert_eq!(train(None), Some(4));
     }
 
     #[test]

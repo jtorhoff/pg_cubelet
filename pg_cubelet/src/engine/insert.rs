@@ -16,13 +16,15 @@
 //! a non-empty list instead, of the same groups if they have one:
 //! assignment is approximate anyway, that centroid ranks next, and
 //! the rescore is exact. A list never loses
-//! its head (VACUUM keeps emptied pages in the chain).
+//! its head: VACUUM keeps emptied pages in the chain, and a list it
+//! rewrites (`engine::split`, "Sparse lists") keeps one.
 //!
 //! **Splits.** VACUUM splits a grown list (`engine::split`) while
 //! inserts append to it, and seals its tail as it publishes the
-//! halves. A sealed tail with the metapage's generation moved, or a
-//! tail of another chain id, means this backend's directory is older
-//! than the split: it is read again and the row placed anew. A seal
+//! halves; it rewrites a sparse one the same way. A sealed tail
+//! with the metapage's generation moved, or a tail of another chain
+//! id, means this backend's directory is older than the split: it
+//! is read again and the row placed anew. A seal
 //! with the generation unmoved is what a split that stopped left: the
 //! row is appended.
 //!
@@ -330,11 +332,11 @@ fn warn_flat_growth(
             )
         };
         warning!(
-            "pg_cubelet: index \"{}\" bootstrapped as a flat \
+            "pg_cubelet: index {} bootstrapped as a flat \
              (one-list) index with {} rows and has now grown to ~{} \
              rows via inserts — VACUUM splits its list, but a \
              rebuilt index searches faster{advice}",
-            idx.name(),
+            idx.qualified_name(),
             meta.total_vectors,
             effective_total,
         );

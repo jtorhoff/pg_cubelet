@@ -447,22 +447,22 @@ fn the_refusal_text_names_the_index_the_format_and_reindex() {
     let text = format_message("docs_idx", at(2, 0));
     assert_eq!(
         text,
-        "pg_cubelet index 'docs_idx' has format version 2 (this \
+        "pg_cubelet index docs_idx has format version 2 (this \
          build reads 3): REINDEX it"
     );
     assert_eq!(
         format_message("docs_idx", at(3, 0)),
-        "pg_cubelet index 'docs_idx' has format version 3 with \
+        "pg_cubelet index docs_idx has format version 3 with \
          page layout 0 (this build reads layout 4): REINDEX it"
     );
     assert_eq!(
         format_message("docs_idx", at(3, 1)),
-        "pg_cubelet index 'docs_idx' has format version 3 with \
+        "pg_cubelet index docs_idx has format version 3 with \
          page layout 1 (this build reads layout 4): REINDEX it"
     );
     assert_eq!(
         format_message("docs_idx", at(4, 0)),
-        "pg_cubelet index 'docs_idx' has format version 4 (this \
+        "pg_cubelet index docs_idx has format version 4 (this \
          build reads 3): REINDEX it"
     );
 }
@@ -472,23 +472,23 @@ fn the_refusal_text_lists_every_format_and_layout_read() {
     let readable = [(3, 3), (4, 1), (4, 2)];
     assert_eq!(
         refusal_text("docs_idx", at(5, 0), &readable),
-        "pg_cubelet index 'docs_idx' has format version 5 (this \
+        "pg_cubelet index docs_idx has format version 5 (this \
          build reads 3 and 4): REINDEX it"
     );
     assert_eq!(
         refusal_text("docs_idx", at(4, 0), &readable),
-        "pg_cubelet index 'docs_idx' has format version 4 with \
+        "pg_cubelet index docs_idx has format version 4 with \
          page layout 0 (this build reads layout 1 and 2): \
          REINDEX it"
     );
     assert_eq!(
         refusal_text("docs_idx", at(5, 0), &[(4, 1), (3, 3), (4, 2)]),
-        "pg_cubelet index 'docs_idx' has format version 5 (this \
+        "pg_cubelet index docs_idx has format version 5 (this \
          build reads 3 and 4): REINDEX it"
     );
     assert_eq!(
         refusal_text("docs_idx", at(4, 0), &[(4, 2), (3, 3), (4, 1)]),
-        "pg_cubelet index 'docs_idx' has format version 4 with \
+        "pg_cubelet index docs_idx has format version 4 with \
          page layout 0 (this build reads layout 1 and 2): \
          REINDEX it"
     );
@@ -926,6 +926,24 @@ fn a_publish_that_does_not_match_changes_nothing() {
     raw.next_chain_id = u32::MAX;
     assert!(SplitFields(&mut raw).reserve_chain_ids(1).is_err());
     assert_eq!(raw.next_chain_id, u32::MAX);
+}
+
+/// A rewrite's publish moves the generation and the stamp, and no
+/// count; it refuses a chain id never reserved and changes nothing.
+#[test]
+fn a_rewrites_publish_keeps_the_lists() {
+    let mut raw = MetaPageRaw::decode(&payload_of(&meta(128)));
+    let before = raw;
+    assert!(SplitFields(&mut raw).republish(13, 90).is_err());
+    assert_eq!(raw, before);
+    let id = SplitFields(&mut raw).reserve_chain_ids(1).unwrap();
+    SplitFields(&mut raw).republish(id, 90).unwrap();
+    assert_eq!(
+        (raw.n_lists, raw.generation),
+        (before.n_lists, before.generation + 1)
+    );
+    let stamp = split_state_of(&raw).recycle.map(|x| x.get());
+    assert_eq!(stamp, Some(90));
 }
 
 /// New groups replace the center pages, move the generation and

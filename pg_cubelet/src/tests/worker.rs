@@ -282,6 +282,54 @@ fn the_launcher_reads_the_databases_sql_shows() {
     assert_eq!(read, shown);
 }
 
+/// A database that an interrupted `DROP DATABASE` left invalid gets
+/// no worker, as it gets no autovacuum: each would end in a FATAL.
+#[pg_test]
+fn the_launcher_passes_over_an_invalid_database() {
+    let here = dblink_conninfo();
+    let db = "cubelet_half_dropped";
+    dblink_exec(
+        &here,
+        &format_sql(
+            "DROP DATABASE IF EXISTS %I WITH (FORCE)",
+            &[&db],
+        ),
+    );
+    dblink_exec(&here, &format_sql("CREATE DATABASE %I", &[&db]));
+    let oid = Spi::get_one_with_args::<pg_sys::Oid>(
+        r#"
+            SELECT oid
+            FROM pg_database
+            WHERE
+                datname = $1
+        "#,
+        &[db.into()],
+    )
+    .expect("the database oid")
+    .unwrap();
+    assert!(crate::worker::scan_all_databases().contains(&oid));
+    // What `DROP DATABASE` commits before it removes the files.
+    dblink_exec(
+        &here,
+        &format_sql(
+            r#"
+                UPDATE pg_database
+                SET
+                    datconnlimit = -2
+                WHERE
+                    datname = %L
+            "#,
+            &[&db],
+        ),
+    );
+    assert!(!crate::worker::scan_all_databases().contains(&oid));
+    assert!(
+        crate::worker::explicit_databases(&[db.to_string()])
+            .is_empty()
+    );
+    dblink_exec(&here, &format_sql("DROP DATABASE %I", &[&db]));
+}
+
 /// The launcher is in no database, so it needs none and keeps none
 /// from being dropped; and Postgres starts it again after a
 /// `pg_terminate_backend`.

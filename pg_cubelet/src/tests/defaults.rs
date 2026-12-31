@@ -720,7 +720,7 @@ fn create_index_refuses_a_bad_metric_column_or_filter_column() {
         (
             "SELECT cubelet.create_index('ci_bad', 'missing')",
             "42703",
-            "column \"missing\" not found",
+            "column missing not found on",
             Some("lists its columns"),
         ),
         (
@@ -775,7 +775,7 @@ fn create_index_missing_column_hint_quotes_the_table() {
          filter_column => 'missing')",
     ] {
         let error = sql_error(sql);
-        assert_sql_error(&error, "42703", &["\"missing\" not found"]);
+        assert_sql_error(&error, "42703", &["missing not found on"]);
         assert_sql_hint(
             &error,
             "\\d public.\"CI Items\" lists its columns",

@@ -323,6 +323,11 @@ subset of a larger dataset.
   gradually make the directory unbalanced. The default number of lists to probe grows with the square root of the
   number of lists.
 
+- **Reclaiming space.** Insertions only append, so the pages that `VACUUM` empties in the middle of a list are not
+  filled again. Once a list occupies more than twice the pages its entries need, `VACUUM` copies it onto full
+  pages and switches the list over, as a split does; a later `VACUUM` frees the old pages for reuse. The entries
+  and the centroid are unchanged.
+
 - **Directory reorganization.** Once groups become sufficiently crowded (approximately twice the expected
   occupancy), or an index with only one group reaches 1,000 lists, `VACUUM` rebuilds the
   [grouping](#the-centroid-directory-and-its-groups) of list centroids. A new directory is written alongside the

@@ -160,7 +160,7 @@ fn am_format_older_index_is_refused_until_reindex() {
         assert_eq!(am_format_stored(&index, "main"), 2, "{table}");
 
         let named = format!(
-            "pg_cubelet index '{index}' has format version 2"
+            "pg_cubelet index public.{index} has format version 2"
         );
         let sql = format_sql(
             r#"
@@ -259,7 +259,7 @@ fn am_format_another_format_is_refused_until_reindex() {
             "{what}"
         );
 
-        let named = format!("pg_cubelet index '{index}' {what}");
+        let named = format!("pg_cubelet index public.{index} {what}");
         let hint = format_sql("REINDEX INDEX public.%I", &[&index]);
         let refused = |error: SqlError| {
             assert_sql_error(

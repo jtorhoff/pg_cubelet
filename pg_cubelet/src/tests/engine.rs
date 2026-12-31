@@ -711,21 +711,25 @@ fn an_init_fork_is_what_an_empty_table_builds() {
                 "#,
                 &[&table],
             );
-            run_fmt(
-                r#"
-                    INSERT INTO %I
-                    SELECT
-                        g,
-                        (
-                        SELECT ARRAY_AGG((sin(g * i)
-                            * %L::INTEGER)::REAL)
-                        FROM GENERATE_SERIES(1, 8) AS i
-                    )::VECTOR(8),
-                        g %% 3
-                    FROM GENERATE_SERIES(1, %L::BIGINT) AS g
-                "#,
-                &[&table, &scale, &held],
-            );
+            Spi::run_with_args(
+                &format_sql(
+                    r#"
+                        INSERT INTO %I
+                        SELECT
+                            g,
+                            (
+                            SELECT ARRAY_AGG((sin(g * i)
+                                * $1::INTEGER)::REAL)
+                            FROM GENERATE_SERIES(1, 8) AS i
+                        )::VECTOR(8),
+                            g %% 3
+                        FROM GENERATE_SERIES(1, $2::BIGINT) AS g
+                    "#,
+                    &[&table],
+                ),
+                &[scale.into(), i64::from(held).into()],
+            )
+            .expect("the rows");
             run_fmt(
                 "CREATE INDEX %I ON %I USING cubelet (%s) WITH \
                  (small_n_threshold = 100, rescore_multiplier = 7, \

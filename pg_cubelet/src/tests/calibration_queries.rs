@@ -361,7 +361,7 @@ fn native_calib_queries_name_forms_and_the_default_column() {
     assert_sql_error(
         &error,
         "42702",
-        &["2 vector(16) columns", "\"a\"", "\"b\""],
+        &["2 vector(16) columns (a, b)"],
     );
     assert_sql_hint(&error, "public.calq_two(column)");
     calq_create(
@@ -500,13 +500,13 @@ fn native_calib_queries_are_refused_at_create_index_with_a_plain_message()
     refused(
         "public.calq_nope",
         "42P01",
-        &["\"public.calq_nope\" does not exist"],
+        &["table public.calq_nope does not exist"],
     );
     refused("nosuch.calq_err_q", "42P01", &["does not exist"]);
     refused(
         "public.calq_err_q(nope)",
         "42703",
-        &["no column \"nope\""],
+        &["has no column nope"],
     );
     refused("calq_err_q", "22023", &["must be schema.table"]);
     refused(
@@ -1247,7 +1247,7 @@ fn native_calib_queries_are_read_as_the_table_owner_and_never_as_the_session()
         &error,
         "42501",
         &[
-            "permission denied for table \"public.calq_acl_q\"",
+            "permission denied for table public.calq_acl_q:",
             "calq_owner",
         ],
     );
@@ -1349,7 +1349,7 @@ fn native_calib_queries_are_read_as_the_table_owner_and_never_as_the_session()
     assert_sql_error(
         &error,
         "42501",
-        &["permission denied for schema \"calq_hidden\""],
+        &["permission denied for schema calq_hidden:"],
     );
 }
 

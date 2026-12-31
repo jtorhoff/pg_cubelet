@@ -44,13 +44,14 @@
 //! insert writes its slots in place and WAL logs only those bytes.
 //!
 //! The chain id ties a page to the directory entry it was written
-//! for: a split (`engine::split`) retires whole chains and VACUUM
-//! reuses their pages, so a reader holding an older directory checks
-//! it to tell its list's page from a reused one; [`NO_CHAIN`], 0, is
-//! no chain's. Directory pages keep theirs at the same offset, from
-//! the same sequence. `flags` ([`PageFlags`]) holds `SEALED` (a split
-//! retired the chain, or was about to: inserts look at the metapage's
-//! generation) and `FREE` (a reusable page, in the free space map). A
+//! for: a split or a rewrite (`engine::split`) retires whole chains
+//! and VACUUM reuses their pages, so a reader holding an older
+//! directory checks it to tell its list's page from a reused one;
+//! [`NO_CHAIN`], 0, is no chain's. Directory pages keep theirs at
+//! the same offset, from the same sequence. `flags` ([`PageFlags`])
+//! holds `SEALED` (a split or a rewrite retired the chain, or was
+//! about to: inserts look at the metapage's generation) and `FREE`
+//! (a reusable page, in the free space map). A
 //! head's `tried` is the rows of the list when a split of it last
 //! came to nothing; a rewrite in place keeps both
 //! ([`ListBody::finish_rewrite`]).
@@ -74,7 +75,8 @@ mod list;
 
 pub(crate) use dir::{
     DirPage, Packed, dir_entry, dir_page_body, dir_used_bytes,
-    put_dir_entry, set_dir_count, set_dir_next, unpacked_by,
+    put_dir_entry, set_dir_count, set_dir_entry_chain, set_dir_next,
+    unpacked_by,
 };
 pub(crate) use list::{
     BlockScalars, ListBody, ListPage, ListRecord, append_in_place,

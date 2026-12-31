@@ -10,7 +10,7 @@ import re
 import sys
 
 ERROR = re.compile(r"(^|[^`\w])error!\(")
-BANNED = re.compile(r"(^|[^`\w])(ereport!\(\s*(?:PgLogLevel::)?ERROR|error_with_hint\()")
+BANNED = re.compile(r"(^|[^`\w])(ereport!\(\s*(?:\w+\s*::\s*)*ERROR\b|error_with_hint\()")
 
 
 def main():

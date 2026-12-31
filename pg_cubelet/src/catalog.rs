@@ -21,11 +21,11 @@ pub(crate) struct ColumnCatalog {
     pub(crate) type_name: String,
 }
 
-/// A `schema.table` display name for error messages. Only meaningful
-/// for a still-open `PgRelation` — [`display_name_of`] tolerates a
-/// since-dropped relid.
+/// A `schema.table` display name for error messages, quoted by
+/// Postgres. Only meaningful for a still-open `PgRelation` —
+/// [`display_name_of`] tolerates a since-dropped relid.
 pub(crate) fn display_name(tbl: &PgRelation) -> String {
-    format!("{}.{}", tbl.namespace(), tbl.name())
+    crate::spi::format_sql("%I.%I", &[&tbl.namespace(), &tbl.name()])
 }
 
 /// Returns the namespace pgvector's `vector` type is installed into
@@ -131,7 +131,9 @@ pub(crate) fn index_first_opclass_name(
 /// `PgRelation` (falls back to `<dropped:OID>`).
 pub(crate) fn display_name_of(relid: pg_sys::Oid) -> String {
     resolve_table_name(relid)
-        .map(|(schema, table)| format!("{schema}.{table}"))
+        .map(|(schema, table)| {
+            crate::errors::qualified(Some(&schema), &table)
+        })
         .unwrap_or_else(|| format!("<dropped:{relid}>"))
 }
 

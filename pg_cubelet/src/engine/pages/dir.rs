@@ -247,6 +247,23 @@ pub(crate) fn put_dir_entry(
     contents[at..at + entry.len()].copy_from_slice(entry);
 }
 
+/// Gives slot `slot` of directory page contents `contents` the list
+/// head `head` and chain id `chain_id`; its centroid, of `dim`
+/// dimensions, stays.
+pub(crate) fn set_dir_entry_chain(
+    contents: &mut [u8],
+    slot: usize,
+    dim: usize,
+    head: u32,
+    chain_id: u32,
+) {
+    let at = DIR_HEADER_SIZE
+        + slot * dir_entry_size(dim)
+        + Packed::size(dim);
+    contents[at..at + 4].copy_from_slice(&head.to_le_bytes());
+    contents[at + 4..at + 8].copy_from_slice(&chain_id.to_le_bytes());
+}
+
 /// Sets a directory page's entry count.
 pub(crate) fn set_dir_count(
     contents: &mut [u8],

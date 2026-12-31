@@ -534,7 +534,9 @@ AS $$
                 EXECUTE pg_catalog.format('SET ROLE %I', v_owner);
                 EXECUTE pg_catalog.format('REINDEX INDEX %I.%I',
                     v_schema, v_index);
-                RESET ROLE;
+                -- Not RESET, which goes back to a role the database
+                -- sets (ALTER DATABASE .. SET role).
+                SET ROLE NONE;
                 PERFORM pg_catalog.set_config('lock_timeout',
                     v_lock_timeout, TRUE);
                 reindexed := TRUE;

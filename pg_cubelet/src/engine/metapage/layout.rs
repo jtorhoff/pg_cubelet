@@ -67,9 +67,9 @@ pub(super) struct MetaPageRaw {
     pub(super) calib_recall_bits: u32,
     pub(super) target_recall_bits: u32,
     /// Bumped by each change to the directory after the build (a
-    /// split, `engine::split`, or new groups, `engine::regroup`) and
-    /// by a new calibration (`engine::recalibrate`): caches of an
-    /// older one reload.
+    /// split or a rewrite, `engine::split`, or new groups,
+    /// `engine::regroup`) and by a new calibration
+    /// (`engine::recalibrate`): caches of an older one reload.
     pub(super) generation: u32,
     /// The chain id the next new chain gets; a build numbers its
     /// lists `1..=n_lists`, then its groups, then the center pages.
@@ -83,9 +83,9 @@ pub(super) struct MetaPageRaw {
     /// never published), 0 when none wait: they are reused once no
     /// snapshot is older (`engine::split`).
     pub(super) recycle_xid: u64,
-    /// Bit 0: a VACUUM began to split lists or to group them anew
-    /// and has not finished. Bit 1: groups made anew came to
-    /// nothing, and no list was split since.
+    /// Bit 0: a VACUUM began to split or rewrite lists or to group
+    /// them anew and has not finished. Bit 1: groups made anew came
+    /// to nothing, and no list was split since.
     pub(super) split_state: u32,
     /// The chain id of the center pages.
     pub(super) centers_chain: u32,

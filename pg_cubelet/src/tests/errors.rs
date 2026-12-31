@@ -60,7 +60,11 @@ fn an_opclass_outside_the_table_is_refused() {
         "CREATE INDEX err_custom_idx ON err_custom USING cubelet ( \
          embedding err_custom_ops)",
     );
-    assert_sql_error(&error, "0A000", &["'err_custom_ops'"]);
+    assert_sql_error(
+        &error,
+        "0A000",
+        &["class err_custom_ops is not"],
+    );
     assert_sql_hint(&error, "vector_cosine_ops");
 }
 
@@ -494,4 +498,60 @@ fn format_sql_runs_with_no_active_snapshot() {
     assert_eq!(sql, "\"No Snapshot\"");
     assert!(!left, "the snapshot format_sql pushed is popped");
     assert!(!held.is_empty(), "the test ran with none");
+}
+
+/// A name that needs quotes is shown as Postgres quotes it, after
+/// its schema: a message puts no quotes of its own around one.
+#[pg_test]
+fn messages_quote_names_as_postgres_does() {
+    install_am_opclasses();
+    run_sql(
+        r#"
+            CREATE TABLE "Err Quoted" (
+                id BIGINT PRIMARY KEY,
+                "A Text" TEXT,
+                "A Vec" VECTOR
+            );
+
+            CREATE INDEX "Err Quoted Idx" ON "Err Quoted" (id)
+        "#,
+    );
+    let create = |column: &'static str| {
+        error_of(move || {
+            Spi::run_with_args(
+                "SELECT cubelet.create_index($1::REGCLASS, $2)",
+                &[r#""Err Quoted""#.into(), column.into()],
+            )
+            .expect("an ERROR, not an SpiError");
+        })
+    };
+    assert_sql_error(
+        &create("A Text"),
+        "42804",
+        &[r#"column "A Text" of public."Err Quoted" has type text"#],
+    );
+    assert_sql_error(
+        &create("No Col"),
+        "42703",
+        &[r#"column "No Col" not found on public."Err Quoted""#],
+    );
+    let error = sql_error(
+        r#"
+            CREATE INDEX ON "Err Quoted"
+            USING cubelet ("A Vec" vector_l2_ops)
+        "#,
+    );
+    assert_sql_error(
+        &error,
+        "42P16",
+        &[r#"column "A Vec" of public."Err Quoted" has an"#],
+    );
+    let error = sql_error(
+        r#"SELECT * FROM cubelet.index_format('"Err Quoted Idx"')"#,
+    );
+    assert_sql_error(
+        &error,
+        "42809",
+        &[r#"public."Err Quoted Idx" is not a pg_cubelet"#],
+    );
 }

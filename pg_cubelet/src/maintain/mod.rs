@@ -156,9 +156,11 @@ pub(super) fn open_native(
         .flatten()
         .unwrap_or_else(|| {
             not_am_index(format!(
-                "{func}: \"{}\" is not a pg_cubelet access-method \
-                 index",
-                idx.name()
+                "{func}: {} is not a pg_cubelet access-method index",
+                crate::spi::format_sql(
+                    "%I.%I",
+                    &[&idx.namespace(), &idx.name()]
+                )
             ))
         })
 }

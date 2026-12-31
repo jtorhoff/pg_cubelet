@@ -219,8 +219,9 @@ pub(crate) fn append_in_place(
 pub(crate) struct PageFlags(u32);
 
 impl PageFlags {
-    /// A split retired the chain, or is about to: an insert appends
-    /// only if the metapage's generation has not moved.
+    /// A split or a rewrite retired the chain, or is about to: an
+    /// insert appends only if the metapage's generation has not
+    /// moved.
     const SEALED: u32 = 1;
     /// The page belongs to no chain and waits for reuse.
     const FREE: u32 = 2;

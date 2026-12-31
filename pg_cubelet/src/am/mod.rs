@@ -386,15 +386,18 @@ pub(crate) fn report_maintenance(
         done.failed.iter().filter(|f| f.step == Step::Split).count();
     log!(
         "pg_cubelet: index {}: {} lists split, {} dead rows \
-         dropped, {} pages freed; {} halves nearly as long as their \
-         list; left unsplit: {} with too few rows, {} whose rows \
-         2-means cannot part, {} not grown a quarter since a split \
-         came to nothing, {} that inserts kept ahead of, {} at the \
-         list ceiling, {} by an error{}{}{}",
+         dropped, {} pages freed, {} sparse lists rewritten and {} \
+         left for the next VACUUM; {} halves nearly as long as \
+         their list; left unsplit: {} with too few rows, {} whose \
+         rows 2-means cannot part, {} not grown a quarter since a \
+         split came to nothing, {} that inserts kept ahead of, {} \
+         at the list ceiling, {} by an error{}{}{}",
         index.qualified_name(),
         done.splits,
         done.dead,
         done.freed,
+        done.compacted,
+        done.sparse_left,
         left.not_shrunk,
         left.too_few,
         left.unparted,

@@ -5,6 +5,35 @@
 pg_cubelet's first release. Entries are relative to pg_pinecone 0.13.0; the ones below this section are
 pg_pinecone's history.
 
+- **Fixed: an index whose rows are updated or deleted grew without end.** Inserts only append to a list and
+  `VACUUM` emptied pages where they were, so every round of updates added pages that nothing filled again, and
+  searches read them. `VACUUM` now rewrites a list that takes more than twice the pages its rows fill onto full
+  pages, with inserts and searches going on as during a split; a later `VACUUM` frees the old pages for reuse.
+  With half of the rows replaced before each `VACUUM`, an index levelled off at 3.7 times its built size, where
+  it had grown by 0.4 times a round. No list is rewritten while pages of an earlier split or rewrite still wait
+  for an open snapshot, so a transaction left open holds this up as it holds up `VACUUM`. The server log's VACUUM
+  line counts the lists rewritten and those left for the next one.
+- **Fixed: a database's own `role`, `session_authorization` or `default_transaction_read_only` stopped its
+  maintenance.** With one of them set by `ALTER DATABASE .. SET`, every round of the worker in that database ended
+  in an ERROR: it read the extension's tables as that role, or could not record what it found. The worker now pins
+  all three for its session, as it does `search_path`, and a rebuild goes back to the worker's own role, not the
+  database's, when it is done.
+- **The maintenance worker does not start under `pg_upgrade`**, as autovacuum does not. `pg_upgrade` reads the old
+  cluster's next transaction id before it starts that server, so a round's writes there took ids the new cluster
+  gave out again.
+- **Fixed: a build with more lists than the memory holds took the server down.** k-means allocated its centroids
+  (`n_lists` vectors, twice) outside Postgres's memory accounting, and an allocation the system refused ended the
+  backend, and with it every session. It is now an ERROR (SQLSTATE 53200) whose HINT names `n_lists`, as is a
+  refusal of the memory for the first batch of its sample, whose HINT names `cubelet.build_work_mem`.
+- **The worker's rebuild runs no code of a table's owner to read `calibration_queries`.** It read a view there as
+  the owner and without a time limit, so a view that was slow or never ended held up the maintenance of every
+  index in the database. It now reads the queries as the worker's tests do: from a table or a populated
+  materialized view only. For anything else it warns in the server log and calibrates on rows of the table
+  (`queries_source` reads `fallback`). A `REINDEX` of your own reads a view as before.
+- **The worker passes over a database an interrupted `DROP DATABASE` left invalid.** It started a worker for it
+  every round, which could not connect.
+- **Messages quote names as Postgres does**: `table public.queries`, `column "My Col"`, not a name in quotes of
+  the message's own. A name that needs no quotes has none.
 - **A cosine index leaves zero vectors out**, as pgvector's indexes do. pgvector's `<=>` is `NaN` for them, which
   sorts last; the index took their distance for 1 and returned them ahead of every row further than that, in whose
   place they came under a `LIMIT`. They no longer take part in k-means or calibration either. `REINDEX` an index

@@ -27,8 +27,11 @@ pub extern "C-unwind" fn _PG_init() {
     // Background workers and shared memory are given out only while
     // shared_preload_libraries is processed: without the preload
     // indexes work but nothing runs maintenance (`cubelet.doctor()`
-    // says so).
-    if worker::should_register_launcher(pg::preloading()) {
+    // says so). Nor under pg_upgrade, as for autovacuum.
+    if worker::should_register_launcher(
+        pg::preloading(),
+        pg::binary_upgrade(),
+    ) {
         worker::register_launcher();
         worker::wake::init();
     }
@@ -166,9 +169,12 @@ mod cubelet {
             crate::errors::SqlError::new(
                 PgSqlErrorCode::ERRCODE_WRONG_OBJECT_TYPE,
                 format!(
-                    "pg_cubelet: _debug_list_pages: \"{}\" is not a \
+                    "pg_cubelet: _debug_list_pages: {} is not a \
                      pg_cubelet access-method index",
-                    index.name()
+                    crate::spi::format_sql(
+                        "%I.%I",
+                        &[&index.namespace(), &index.name()]
+                    )
                 ),
             )
             .hint("CREATE INDEX ... USING cubelet first")

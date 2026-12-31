@@ -55,6 +55,19 @@
 //! it read (`metapage::read` reloads one of another generation), and
 //! the old chain's pages stay as they were until they are reused.
 //!
+//! ## Sparse lists
+//! Inserts only append (`engine::insert`) and VACUUM empties a page
+//! where it is (`engine::vacuum`): under updates a list's chain
+//! grows while its rows do not, and every probe of it reads the
+//! emptied pages. A list whose chain holds over [`SPARSE_FACTOR`]
+//! times the pages its rows fill is copied into a new chain, its
+//! records as they are (the centroid stays, and no heap row is
+//! read), by 2 and 3; in 4 its entry takes the new chain and the
+//! metapage moves its generation and stamps the retirement. A list
+//! past its bound is split instead, which fills its pages too. No
+//! list is rewritten while retired pages wait for their stamp: each
+//! rewrite moves the stamp, and they might wait for ever.
+//!
 //! ## Page reuse
 //! After 4 no entry names `l`'s old chain. Its pages are reused once
 //! no snapshot is older than the index's one stamp: the next full
@@ -74,11 +87,11 @@
 //! ## Interruption
 //! Until 4 nothing names the new chains, so a split that stops leaves
 //! `l` whole. The metapage's split flag is set before the first split
-//! and cleared after the last: a crash or a cancel between leaves at
-//! most unnamed pages, which the next VACUUM frees if an older stamp
-//! is past, else stamps, freed like retired ones. One between 4's
-//! seal and its record also leaves the seal: the generation has not
-//! moved, so inserts go on appending.
+//! or rewrite and cleared after the last: a crash or a cancel between
+//! leaves at most unnamed pages, which the next VACUUM frees if an
+//! older stamp is past, else stamps, freed like retired ones. One
+//! between 4's seal and its record also leaves the seal: the
+//! generation has not moved, so inserts go on appending.
 //!
 //! Each split runs in a subtransaction of its own, and
 //! `amvacuumcleanup` runs the whole in one: an error is a WARNING,
@@ -139,6 +152,12 @@ const MAX_ROUNDS: usize = 100;
 /// A half past the bound is split again in the same VACUUM only below
 /// this share of the list it came from.
 const SHRINK: f64 = 0.9;
+/// A list is rewritten once its chain holds more than this many
+/// times the pages its rows fill (module docs, "Sparse lists"): a
+/// row is copied once for as many rows deleted. With the old chain,
+/// which stays until the VACUUM after, the list pages come to about
+/// this plus one times a fresh index's.
+const SPARSE_FACTOR: usize = 2;
 
 /// What one VACUUM's [`maintain`] did, for its log line.
 #[derive(Debug, Default)]
@@ -148,6 +167,11 @@ pub(crate) struct Outcome {
     pub(crate) dead: u64,
     /// Pages written free for reuse.
     pub(crate) freed: u32,
+    /// Sparse lists rewritten onto full pages.
+    pub(crate) compacted: u32,
+    /// Sparse lists left as they were: inserts kept ahead of the
+    /// copy, or an error stopped it.
+    pub(crate) sparse_left: u32,
     /// The groups the lists were put in anew (`engine::regroup`).
     pub(crate) regrouped: Option<u32>,
     /// Lists past the bound left unsplit, by why.
@@ -195,6 +219,12 @@ impl Failure {
                      stopped"
                 )
             }
+            Step::Compact => {
+                format!(
+                    "the rewrite of the sparse list of chain \
+                     {chain} stopped"
+                )
+            }
         };
         let next = match (self.waits, self.step) {
             (true, _) => {
@@ -204,8 +234,12 @@ impl Failure {
                 "the next VACUUM may try to split the list again"
             }
             (false, Step::Repair) => {
-                "the next VACUUM may try to split the list again; \
-                 a later one frees the pages the split wrote"
+                "the next VACUUM may try the list again; a later \
+                 one frees the pages this one wrote"
+            }
+            (false, Step::Compact) => {
+                "the next VACUUM tries again, and a later one frees \
+                 the pages this one wrote"
             }
         };
         warn_of(index, &what, next, &self.caught);
@@ -221,6 +255,8 @@ pub(crate) enum Step {
     Repair,
     /// Marking a half nearly as long as its list, for it to wait.
     Mark,
+    /// Rewriting a sparse list.
+    Compact,
 }
 
 /// A WARNING of an error the VACUUM went on after: its SQLSTATE and
@@ -292,6 +328,8 @@ impl Outcome {
             splits,
             dead,
             freed,
+            compacted,
+            sparse_left,
             regrouped,
             unsplit,
             repaired,
@@ -301,6 +339,8 @@ impl Outcome {
         *splits == 0
             && *dead == 0
             && *freed == 0
+            && *compacted == 0
+            && *sparse_left == 0
             && regrouped.is_none()
             && *unsplit == Unsplit::default()
             && !repaired
@@ -347,9 +387,9 @@ pub(crate) fn flat_split_bound(
 /// `amvacuumcleanup`'s list maintenance (module docs): walks every
 /// list; past the stamp, reuses retired pages; then splits each list
 /// past its bound ([`split_bound`], [`flat_split_bound`]), largest
-/// first; then groups the lists anew if they have outgrown their
-/// groups (`engine::regroup`). What it did goes to `outcome`, which
-/// outlives an error.
+/// first; then rewrites the sparse lists left; then groups the lists
+/// anew if they have outgrown their groups (`engine::regroup`). What
+/// it did goes to `outcome`, which outlives an error.
 pub(crate) fn maintain(
     index: Index,
     heap: Heap,
@@ -377,7 +417,7 @@ pub(crate) fn maintain_with(
     // of the filter values missed, not one it has.
     let inserted = metapage::read_inserted_count_fresh(index);
     // First: `recycle` trusts the chain ids this checks.
-    let lists = survey(index, &meta);
+    let Survey { lists, mut sparse } = survey(index, &meta);
     let past = state.recycle.is_some_and(|x| removable(x.get()));
     if past {
         // An interrupted VACUUM's unnamed pages too: no scan ever
@@ -387,6 +427,13 @@ pub(crate) fn maintain_with(
     }
     if state.interrupted && !past {
         stamp(index);
+    }
+    if !past && (state.recycle.is_some() || state.interrupted) {
+        // A rewrite moves the one stamp: under a snapshot always
+        // older than the last, no page would ever be freed. The
+        // chains that wait go first.
+        outcome.sparse_left += sparse.len() as u32;
+        sparse.clear();
     }
     outcome.repaired = state.interrupted;
     let rows: u64 = lists.iter().map(|l| l.rows as u64).sum();
@@ -412,15 +459,17 @@ pub(crate) fn maintain_with(
         // The build's counts say nothing: better one exact list.
         queue.clear();
     }
-    let splitting = !queue.is_empty();
-    if splitting {
+    let writing = !queue.is_empty() || !sparse.is_empty();
+    if writing {
         set_running(index, true);
-        if !split_all(index, heap, queue, bound, outcome) {
+        if !split_all(index, heap, queue, bound, outcome)
+            || !compact_all(index, sparse, outcome)
+        {
             // The flag stays: the next VACUUM repairs.
             return;
         }
     }
-    if splitting || state.interrupted {
+    if writing || state.interrupted {
         set_running(index, false);
     }
     outcome.regrouped = regroup_lists(index);
@@ -735,15 +784,34 @@ impl Pending {
     }
 }
 
-/// Each non-empty list. Raises where the metapage's next chain id is
-/// not past every chain's (a new one could take a live one's id), and
-/// where [`recycle`] could free pages in use: one chain id named
+/// What [`survey`] found.
+struct Survey {
+    /// Each list with a head.
+    lists: Vec<Pending>,
+    /// The chain ids of those that are [`sparse`].
+    sparse: Vec<u32>,
+}
+
+/// Whether a list of `rows` rows on `pages` pages of `capacity`
+/// records is rewritten (module docs, "Sparse lists"). One without
+/// a row keeps a page: a list never loses its head.
+fn sparse(
+    rows: usize,
+    pages: usize,
+    capacity: usize,
+) -> bool {
+    pages > SPARSE_FACTOR * rows.div_ceil(capacity.max(1)).max(1)
+}
+
+/// Each list with a head. Raises where the metapage's next chain id
+/// is not past every chain's (a new one could take a live one's id),
+/// and where [`recycle`] could free pages in use: one chain id named
 /// twice, or an empty entry of an id the build gave no list (only a
-/// split changes an entry's id, and none empties one).
+/// split or a rewrite changes an entry's id, and none empties one).
 fn survey(
     index: Index,
     meta: &MetaPage,
-) -> Vec<Pending> {
+) -> Survey {
     let directory = cached_directory(index, meta);
     let walker = Walker::new(index);
     let geometry = walker.geometry(meta);
@@ -777,38 +845,189 @@ fn survey(
         }
     }
 
-    (0..directory.n_entries())
-        .filter(|&entry| directory.list_head(entry) != INVALID_BLOCK)
-        .map(|entry| {
-            let chain = directory.chain(entry);
-            let (mut rows, mut tried) = (0, 0);
-            let mut hops = walker.hops(Chain::List);
-            let mut block = chain.head;
-            while block != INVALID_BLOCK {
-                hops.step();
-                let page =
-                    read_chain_page(index, chain, block, Lock::Share);
-                let (page, (n, waits, next)) =
-                    parsed(index, page, &geometry, |page| {
-                        (page.n, page.tried, page.next_block)
-                    });
-                // No lock is held through a cost delay.
-                drop(page);
-                if block == chain.head {
-                    tried = waits;
-                }
-                rows += n;
-                block = next;
-                crate::pg::vacuum_delay();
+    let mut found = Survey {
+        lists: Vec::new(),
+        sparse: Vec::new(),
+    };
+    for entry in 0..directory.n_entries() {
+        if directory.list_head(entry) == INVALID_BLOCK {
+            continue;
+        }
+        let chain = directory.chain(entry);
+        let (mut rows, mut tried, mut pages) = (0, 0, 0);
+        let mut hops = walker.hops(Chain::List);
+        let mut block = chain.head;
+        while block != INVALID_BLOCK {
+            hops.step();
+            let page =
+                read_chain_page(index, chain, block, Lock::Share);
+            let (page, (n, waits, next)) =
+                parsed(index, page, &geometry, |page| {
+                    (page.n, page.tried, page.next_block)
+                });
+            // No lock is held through a cost delay.
+            drop(page);
+            if block == chain.head {
+                tried = waits;
+            }
+            rows += n;
+            pages += 1;
+            block = next;
+            crate::pg::vacuum_delay();
+        }
+        if sparse(rows, pages, geometry.capacity) {
+            found.sparse.push(chain.id);
+        }
+        found.lists.push(Pending {
+            rows,
+            chain: chain.id,
+            tried,
+        });
+    }
+
+    found
+}
+
+/// Rewrites the lists of `chains` that no split has replaced, each
+/// onto full pages ([`compact`]). False if pages may be left with no
+/// stamp.
+fn compact_all(
+    index: Index,
+    chains: Vec<u32>,
+    outcome: &mut Outcome,
+) -> bool {
+    if chains.is_empty() {
+        return true;
+    }
+    // Read once, after the splits: a rewrite moves the generation,
+    // but changes no entry but its own, and no directory page's
+    // place. Read anew for each, the directory would be loaded as
+    // often as there are sparse lists.
+    let meta = metapage::read(index);
+    let directory = cached_directory(index, &meta);
+    let dir = Walker::new(index).dir_blocks(&meta);
+    let mut stamped = true;
+    for chain in chains {
+        check_for_interrupts();
+        // Its own subtransaction, as a split's.
+        let ended = isolated(|| {
+            let rewritten =
+                compact(index, &meta, &directory, &dir, chain);
+            if rewritten == Some(false) {
+                // Inserts kept ahead of the copy: its pages wait.
+                stamp(index);
             }
 
-            Pending {
-                rows,
-                chain: chain.id,
-                tried,
+            rewritten
+        });
+        match ended {
+            Ok(Some(true)) => outcome.compacted += 1,
+            // Busy: the next VACUUM looks again.
+            Ok(Some(false)) => outcome.sparse_left += 1,
+            // Split meanwhile.
+            Ok(None) => {}
+            Err(caught) => {
+                outcome.sparse_left += 1;
+                let repaired = isolated(|| stamp(index));
+                let failure = Failure {
+                    chain,
+                    step: Step::Compact,
+                    waits: false,
+                    caught,
+                };
+                outcome.fail(index, failure);
+                if let Err(caught) = repaired {
+                    stamped = false;
+                    let failure = Failure {
+                        chain,
+                        step: Step::Repair,
+                        waits: false,
+                        caught,
+                    };
+                    outcome.fail(index, failure);
+                }
             }
-        })
-        .collect()
+        }
+    }
+
+    stamped
+}
+
+/// Copies the list of chain `chain` into a new chain of full pages
+/// and gives its entry that one (module docs, "Sparse lists"): true.
+/// False if inserts kept ahead of the copy, whose pages nothing
+/// names; `None`, nothing written, if no entry names `chain` any
+/// more: this VACUUM split the list. `meta`, `directory` and its
+/// pages `dir` are as the splits left them.
+fn compact(
+    index: Index,
+    meta: &MetaPage,
+    directory: &Directory,
+    dir: &[DirBlock],
+    chain: u32,
+) -> Option<bool> {
+    let entry = directory.entry_of(chain)?;
+    let walker = Walker::new(index);
+    let geometry = walker.geometry(meta);
+    let chain = directory.chain(entry);
+    let (mut rows, mut tried) = (0, 0);
+    walker.chain_pages(chain, &geometry, |block, page| {
+        rows += page.n;
+        if block == chain.head {
+            tried = page.tried;
+        }
+    });
+    let id =
+        edit_meta_result(index, |fields| fields.reserve_chain_ids(1));
+    let mut writer = ChainWriter::new(index, &geometry, id);
+    let mut end = Cursor::start(chain);
+    // The first round copies the list, the others what came since.
+    let mut unread = rows;
+    for _round in 0..MAX_ROUNDS {
+        end = walk_records(
+            index,
+            chain,
+            &geometry,
+            end,
+            unread,
+            |record| {
+                check_for_interrupts();
+                writer.push(record);
+            },
+        );
+        let written = writer.save_any();
+        #[cfg(feature = "pg_test")]
+        test_after_round(entry, _round);
+        let whole = || end.tail_if_read(index, chain, &geometry);
+        if republish(index, meta, dir, entry, &written, whole) {
+            carry_tried(index, &written, tried);
+
+            return Some(true);
+        }
+        let came = end.unread(index, chain, &geometry);
+        if came > unread.max(geometry.capacity) {
+            break;
+        }
+        unread = came;
+    }
+
+    Some(false)
+}
+
+/// Marks the head of the chain `written`, now its list's, as the old
+/// head was: a list whose split came to nothing still waits to grow.
+fn carry_tried(
+    index: Index,
+    written: &Written,
+    tried: u32,
+) {
+    if tried == 0 {
+        return;
+    }
+    let mut head = index.read(written.head, Lock::Exclusive);
+    buffer::write(index, [(&mut head, Image::Delta)], |[image]| {
+        pages::set_tried_in_place(image.contents_mut(), tried)
+    });
 }
 
 /// How a [`split`] ended, but in an error.
@@ -1425,6 +1644,20 @@ impl<'a> ChainWriter<'a> {
             rows: self.rows,
         })
     }
+
+    /// [`save`](Self::save), with an empty head for no record: a
+    /// list keeps one, and the records to come go on it.
+    fn save_any(&mut self) -> Written {
+        if self.pages.is_none() {
+            let block = self.claim();
+            self.pages = Some(Taken {
+                head: block,
+                current: block,
+            });
+        }
+
+        self.save().expect("pg_cubelet: a chain with a head")
+    }
 }
 
 /// Records on the head of `list` its rows, as a split of it came to
@@ -1520,27 +1753,8 @@ fn publish(
         })
         .and_then(|published| published)
     };
-    // A page must end where its entries do: an edit reaches no byte
-    // past `pd_lower`, and a new entry moves it by one entry. It must
-    // also be free up to its end, as every page is written: the
-    // record clears `pd_lower..pd_upper`, and a `pd_lower` moved past
-    // `pd_upper` has it clear the memory after the page.
-    let ends = |image: &PageImage, dir: &DirBlock| {
-        let want = pages::CONTENTS_OFFSET
-            + pages::dir_used_bytes(dir.n_entries, dim);
-        let (lower, upper) = (image.lower(), image.upper());
-        let end = pg_sys::BLCKSZ as usize;
-
-        (lower == want && upper == end).then_some(()).ok_or_else(
-            || {
-                format!(
-                    "directory page {} is free from {lower} to \
-                     {upper}, its {} entries leave {want} to {end}",
-                    dir.block, dir.n_entries
-                )
-            },
-        )
-    };
+    let ends =
+        |image: &PageImage, dir: &DirBlock| dir_ends(image, dir, dim);
 
     // From here to the record no insert appends to the list. The lock
     // order is an insert's: a list's tail, then block 0.
@@ -1654,6 +1868,99 @@ fn publish(
         };
     if let Err(problem) = done {
         drop((head, other, tail, fresh, old));
+        corrupt!(index, "pg_cubelet: corrupt index — {problem}");
+    }
+
+    true
+}
+
+/// A directory page must end where its entries do: an edit reaches no
+/// byte past `pd_lower`, and a new entry moves it by one entry. It
+/// must also be free up to its end, as every page is written: the
+/// record clears `pd_lower..pd_upper`, and a `pd_lower` moved past
+/// `pd_upper` has it clear the memory after the page.
+fn dir_ends(
+    image: &PageImage,
+    dir: &DirBlock,
+    dim: usize,
+) -> Result<(), String> {
+    let want = pages::CONTENTS_OFFSET
+        + pages::dir_used_bytes(dir.n_entries, dim);
+    let (lower, upper) = (image.lower(), image.upper());
+    let end = pg_sys::BLCKSZ as usize;
+
+    (lower == want && upper == end).then_some(()).ok_or_else(|| {
+        format!(
+            "directory page {} is free from {lower} to {upper}, its \
+             {} entries leave {want} to {end}",
+            dir.block, dir.n_entries
+        )
+    })
+}
+
+/// [`publish`] for a list rewritten (module docs, "Sparse lists"):
+/// entry `entry` keeps its centroid and takes the chain `written`,
+/// and the metapage moves its generation and stamps the retirement,
+/// in one WAL record; the old chain's seal is a record of its own
+/// before it. True, or false, with nothing written, if `whole` gives
+/// no tail. The locks, in [`publish`]'s order: the old list's tail,
+/// held throughout, then the metapage, then the entry's page.
+fn republish(
+    index: Index,
+    meta: &MetaPage,
+    blocks: &[DirBlock],
+    entry: usize,
+    written: &Written,
+    whole: impl FnOnce() -> Option<PageBuf>,
+) -> bool {
+    let dim = meta.dim as usize;
+    let Some((home, slot)) = place_of(blocks, entry) else {
+        corrupt!(
+            index,
+            "pg_cubelet: corrupt centroid directory — no entry \
+             {entry}"
+        )
+    };
+    // From here to the record no insert appends to the list.
+    let Some(mut old) = whole() else {
+        return false;
+    };
+    buffer::write(index, [(&mut old, Image::Delta)], |[image]| {
+        pages::seal_in_place(image.contents_mut())
+    });
+    let mut head = index.read(0, Lock::Exclusive);
+    let mut page = index.read(home.block, Lock::Exclusive);
+    // `try_write` would raise it with the list's tail still locked.
+    let bad =
+        [&head, &page].into_iter().find_map(PageBuf::bounds_problem);
+    let done: Result<(), String> = match bad {
+        Some(problem) => Err(problem),
+        None => buffer::try_write(
+            index,
+            [(&mut head, Image::Delta), (&mut page, Image::Delta)],
+            |[m, h]| {
+                dir_ends(h, home, dim)?;
+                metapage::edit_on_page(m.contents_mut(), |fields| {
+                    fields.republish(
+                        written.id,
+                        crate::pg::next_full_xid(),
+                    )
+                })
+                .and_then(|published| published)?;
+                pages::set_dir_entry_chain(
+                    h.contents_mut(),
+                    slot,
+                    dim,
+                    written.head,
+                    written.id,
+                );
+
+                Ok(())
+            },
+        ),
+    };
+    if let Err(problem) = done {
+        drop((head, page, old));
         corrupt!(index, "pg_cubelet: corrupt index — {problem}");
     }
 
@@ -2164,14 +2471,30 @@ mod tests {
         assert_eq!(unsplit.waiting, 1);
     }
 
+    /// A list is sparse past twice the pages its rows fill; one
+    /// without a row keeps a page, and is sparse past two.
+    #[test]
+    fn a_list_is_sparse_past_twice_its_rows_pages() {
+        assert!(!sparse(640, 10, 64));
+        assert!(!sparse(640, 20, 64));
+        assert!(sparse(640, 21, 64));
+        assert!(!sparse(641, 22, 64));
+        assert!(!sparse(1, 2, 64));
+        assert!(sparse(1, 3, 64));
+        assert!(!sparse(0, 2, 64));
+        assert!(sparse(0, 3, 64));
+    }
+
     /// Any field set makes an outcome worth a log line.
     #[test]
     fn an_outcome_is_empty_only_with_nothing_in_it() {
         assert!(Outcome::default().is_empty());
-        let each: [fn(&mut Outcome); 5] = [
+        let each: [fn(&mut Outcome); 7] = [
             |o| o.splits = 1,
             |o| o.dead = 1,
             |o| o.freed = 1,
+            |o| o.compacted = 1,
+            |o| o.sparse_left = 1,
             |o| o.unsplit.waiting = 1,
             |o| o.repaired = true,
         ];

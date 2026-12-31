@@ -140,10 +140,14 @@ pub(super) fn plan_calibration(
             ctx.dim,
             ctx.seed,
             calibrate::query_sample_size(live as usize),
-            if ctx.rebuild {
-                Purpose::Rebuild
-            } else {
+            // The worker's REINDEX runs no code of the table's
+            // owner to read them, as its tests run none.
+            if !ctx.rebuild {
                 Purpose::Create
+            } else if crate::worker::is_this_process() {
+                Purpose::WorkerRebuild(ctx.heap_id)
+            } else {
+                Purpose::Rebuild
             },
         );
         let source = draw.source();
