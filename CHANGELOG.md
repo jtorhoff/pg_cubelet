@@ -9,8 +9,9 @@ pg_pinecone's history.
   `VACUUM` emptied pages where they were, so every round of updates added pages that nothing filled again, and
   searches read them. `VACUUM` now rewrites a list that takes more than twice the pages its rows fill onto full
   pages, with inserts and searches going on as during a split; a later `VACUUM` frees the old pages for reuse.
-  The new lists are switched to together at the end, as sessions read the centroid directory again after it: with
-  3,956 lists rewritten in one `VACUUM`, four clients' searches waited 0.34 s at most (M1, Docker).
+  The new lists are switched to together, 4,096 at a time, as sessions read the centroid directory again after a
+  switch. With 3,950 lists of 768 dimensions rewritten in one `VACUUM` at autovacuum's pace, four clients' searches
+  waited 0.18 s at most, and 0.23 s with 1,000 rows inserted a second (one run each, M1, Docker).
   With half of the rows replaced before each `VACUUM`, an index levelled off at 3.7 times its built size, where
   it had grown by 0.4 times a round. No list is rewritten while pages of an earlier split or rewrite still wait
   for an open snapshot, so a transaction left open holds this up as it holds up `VACUUM`. The server log's VACUUM

@@ -5,8 +5,8 @@
 //!
 //! A copy is a dynamic shared memory segment of its own, written by
 //! the session that read the directory and never changed once
-//! [`Words::share`]d. A split, new groups, a recalibration or a
-//! rebuild make another.
+//! [`Words::share`]d. A split, a rewrite, new groups, a
+//! recalibration or a rebuild make another.
 //! Postgres counts the sessions that map a segment and removes it
 //! with the last, so a scan keeps the copy it began with, a dropped
 //! index leaves nothing behind, and a session that dies is not

@@ -66,13 +66,18 @@
 //! metapage moves its generation and stamps the retirement. A list
 //! past its bound is split instead, which fills its pages too.
 //!
-//! All sparse lists are copied (2, 3) before the first is published
-//! (4). A session keeps a directory it read only if no list was
-//! published meanwhile, and a rewrite takes less than that read: one
-//! published after another, searches and inserts would wait for the
-//! last. Published together they wait some 0.05 ms a list. A
-//! VACUUM that finds retired pages still waiting rewrites no list:
-//! each rewrite moves the stamp, and they might wait for ever.
+//! A session keeps a directory it read only if no list was published
+//! meanwhile, and a rewrite takes less than that read: lists
+//! rewritten one after another would hold searches and inserts up
+//! until the last. So they are rewritten in runs of [`TOGETHER`]: all
+//! of a run are copied (2, 3), and only then published (4), one right
+//! after another. VACUUM reads the directory before the next run, so
+//! the others get theirs too.
+//!
+//! A VACUUM that finds retired pages still waiting rewrites no list:
+//! each rewrite moves the stamp, and they might wait for ever. After
+//! an error that is not the list's (a full disk) it copies no more,
+//! and publishes only the copies no row came after.
 //!
 //! ## Page reuse
 //! After 4 no entry names `l`'s old chain. Its pages are reused once
@@ -96,9 +101,10 @@
 //! or rewrite and cleared after the last: a crash or a cancel between
 //! leaves at most unnamed pages, which the next VACUUM frees if an
 //! older stamp is past, else stamps, freed like retired ones. One
-//! between 4's seal and its record also leaves the seal: the
-//! generation has not moved, so inserts go on appending. Rewrites are
-//! published together, so a cancel before that loses their copies.
+//! between 4's seal and its record also leaves the seal: if the
+//! generation has not moved, inserts go on appending, and if another
+//! list's publish moved it, they do once they read the directory
+//! again. A cancel before a run is published loses its copies.
 //!
 //! Each split or rewrite runs in a subtransaction of its own, and
 //! `amvacuumcleanup` runs the whole in one: an error is a WARNING,
@@ -159,6 +165,9 @@ const MAX_ROUNDS: usize = 100;
 /// A half past the bound is split again in the same VACUUM only below
 /// this share of the list it came from.
 const SHRINK: f64 = 0.9;
+/// The sparse lists rewritten in one run (module docs): the more, the
+/// longer the wait at its end, the fewer, the more often it comes.
+const TOGETHER: usize = 4_096;
 /// A list is rewritten once its chain holds more than this many
 /// times the pages its rows fill (module docs, "Sparse lists"): a
 /// row is copied once for as many rows deleted. With the old chain,
@@ -916,31 +925,31 @@ fn still_listed(
 }
 
 /// Rewrites the lists of `chains` that no split has replaced, each
-/// onto full pages: copies them all, then publishes them all (module
-/// docs, "Sparse lists"). False if pages may be left with no stamp.
+/// onto full pages, in runs of [`TOGETHER`] (module docs, "Sparse
+/// lists"). False if pages may be left with no stamp.
 fn compact_all(
     index: Index,
     chains: &[u32],
     outcome: &mut Outcome,
 ) -> bool {
-    if chains.is_empty() {
-        return true;
-    }
-    // Read once, after the splits: a rewrite moves the generation,
-    // but changes no entry but its own, and no directory page's
-    // place. Read anew for each, the directory would be loaded as
-    // often as there are sparse lists.
-    let meta = metapage::read(index);
-    let directory = cached_directory(index, &meta);
-    let dir = Walker::new(index).dir_blocks(&meta);
-    // A copy keeps the records of its last page.
-    let most = crate::pg::vacuum_work_mem_bytes()
-        / 2
-        / pg_sys::BLCKSZ as usize;
     let mut stamped = true;
-    for chains in chains.chunks(most.max(1)) {
-        let mut copies = Vec::with_capacity(chains.len());
-        for &chain in chains {
+    // An error that is not the list's: the next would meet it too.
+    let mut stopped = false;
+    let mut unreached = Vec::new();
+    for run in chains.chunks(together()) {
+        if stopped {
+            unreached.extend_from_slice(run);
+            continue;
+        }
+        // Once a run, not once a list: a rewrite moves the
+        // generation, but changes no entry but its own, and no
+        // directory page's place. And before each run, for the
+        // searches to have read it too.
+        let meta = metapage::read(index);
+        let directory = cached_directory(index, &meta);
+        let dir = Walker::new(index).dir_blocks(&meta);
+        let mut copies = Vec::with_capacity(run.len());
+        for (at, &chain) in run.iter().enumerate() {
             check_for_interrupts();
             // Its own subtransaction, as a split's.
             match isolated(|| copy(index, &meta, &directory, chain)) {
@@ -948,16 +957,57 @@ fn compact_all(
                 // Split meanwhile.
                 Ok(None) => {}
                 Err(caught) => {
-                    stamped &= left(index, chain, caught, outcome)
+                    stopped = caught.transient;
+                    stamped &= left(index, chain, caught, outcome);
                 }
             }
+            if stopped {
+                unreached.extend_from_slice(&run[at + 1..]);
+                break;
+            }
         }
+        // The rows that came during the copies, then the few that
+        // came during that: searches wait for what is left to copy
+        // once the first list is published.
+        let paces: [fn(); 2] =
+            [crate::pg::vacuum_delay, check_for_interrupts];
+        for pace in paces {
+            copies.retain_mut(|copied| {
+                if stopped {
+                    return true;
+                }
+                check_for_interrupts();
+                let chain = copied.chain.id;
+                let Err(caught) =
+                    isolated(|| catch_up(index, copied, None, pace))
+                else {
+                    return true;
+                };
+                stopped = caught.transient;
+                stamped &= left(index, chain, caught, outcome);
+
+                false
+            });
+        }
+        // Past an error, only what needs no more copies.
+        let more = !stopped;
+        let mut failed = false;
         for mut copied in copies {
             check_for_interrupts();
             let chain = copied.chain.id;
+            if failed {
+                // `left` stamped its pages with the failed one's.
+                unreached.push(chain);
+                continue;
+            }
             let ended = isolated(|| {
-                let published =
-                    publish_copy(index, &meta, &dir, &mut copied);
+                let published = publish_copy(
+                    index,
+                    &meta,
+                    &dir,
+                    &mut copied,
+                    more,
+                );
                 if !published {
                     // Its pages wait.
                     stamp(index);
@@ -967,16 +1017,30 @@ fn compact_all(
             });
             match ended {
                 Ok(true) => outcome.compacted += 1,
-                // Busy: the next VACUUM looks again.
+                // Rows still came: a VACUUM past the stamp looks
+                // again.
                 Ok(false) => outcome.sparse_left += 1,
                 Err(caught) => {
-                    stamped &= left(index, chain, caught, outcome)
+                    failed = caught.transient;
+                    stopped |= failed;
+                    stamped &= left(index, chain, caught, outcome);
                 }
             }
         }
     }
+    outcome.sparse_left += still_listed(index, &unreached);
 
     stamped
+}
+
+/// [`TOGETHER`], or a test's.
+fn together() -> usize {
+    #[cfg(feature = "pg_test")]
+    if let Some(lists) = TEST_TOGETHER.get() {
+        return lists;
+    }
+
+    TOGETHER
 }
 
 /// Stamps the pages of the rewrite of the list of chain `chain` that
@@ -1016,8 +1080,10 @@ struct Copied<'a> {
     /// The list's own.
     chain: ChainRef,
     writer: ChainWriter<'a>,
-    /// How far it was copied.
+    written: Written,
+    /// How far it was copied, and in how many rounds.
     end: Cursor,
+    rounds: usize,
     /// Its head's.
     tried: u32,
 }
@@ -1055,7 +1121,8 @@ fn copy<'a>(
         crate::pg::vacuum_delay,
         |record| writer.push(record),
     );
-    writer.save_any();
+    let written = writer.save_any();
+    writer.rest();
     #[cfg(feature = "pg_test")]
     test_after_round(entry, 0);
 
@@ -1063,58 +1130,90 @@ fn copy<'a>(
         entry,
         chain,
         writer,
+        written,
         end,
+        rounds: 1,
         tried,
     })
 }
 
-/// Copies the rows that came since `copied` was, and gives its entry
-/// the new chain: true. False if inserts kept ahead of it, whose
-/// pages nothing names. `dir` is the directory's pages. With no cost
-/// delay: searches wait for the last list's.
+/// Copies the rows that came since `copied` was and returns how many;
+/// `None`, nothing copied, after [`MAX_ROUNDS`], or for more than
+/// `most` and than a page holds.
+fn catch_up(
+    index: Index,
+    copied: &mut Copied<'_>,
+    most: Option<usize>,
+    pace: impl Fn(),
+) -> Option<usize> {
+    let (chain, end) = (copied.chain, copied.end);
+    let geometry = copied.writer.geometry;
+    let came = end.unread(index, chain, &geometry);
+    if copied.rounds == MAX_ROUNDS
+        || most.is_some_and(|n| came > geometry.capacity.max(n))
+    {
+        return None;
+    }
+    let _round = copied.rounds;
+    copied.rounds += 1;
+    if came == 0 {
+        return Some(0);
+    }
+    let writer = &mut copied.writer;
+    writer.resume();
+    copied.end = walk_records(
+        index,
+        chain,
+        &geometry,
+        end,
+        came,
+        pace,
+        |record| writer.push(record),
+    );
+    copied.written = writer.save_any();
+    writer.rest();
+    #[cfg(feature = "pg_test")]
+    test_after_round(copied.entry, _round);
+
+    Some(came)
+}
+
+/// Gives `copied`'s entry the new chain, once it holds the rows that
+/// came since: true. False, its pages named by nothing, if inserts
+/// keep ahead, or if rows came and `more` allows no further copies.
+/// `dir` is the directory's pages. With no cost delay: searches wait
+/// for the run's last list.
 fn publish_copy(
     index: Index,
     meta: &MetaPage,
     dir: &[DirBlock],
     copied: &mut Copied<'_>,
+    more: bool,
 ) -> bool {
+    #[cfg(feature = "pg_test")]
+    test_before_publish(copied.entry);
     let (entry, chain) = (copied.entry, copied.chain);
     let geometry = copied.writer.geometry;
-    let mut written = copied.writer.save_any();
-    // The first catch-up is over what came while the other lists were
-    // copied: only a later one tells of inserts that keep ahead.
+    // The first catch-up tells nothing of inserts that keep ahead:
+    // its rows came while other lists had their turn.
     let mut last = None;
-    for round in 1..=MAX_ROUNDS {
+    loop {
         let end = copied.end;
         let whole = || end.tail_if_read(index, chain, &geometry);
-        if republish(index, meta, dir, entry, &written, whole) {
-            carry_tried(index, &written, copied.tried);
+        if republish(index, meta, dir, entry, &copied.written, whole)
+        {
+            carry_tried(index, &copied.written, copied.tried);
 
             return true;
         }
-        let came = end.unread(index, chain, &geometry);
-        if round == MAX_ROUNDS
-            || last.is_some_and(|n| came > geometry.capacity.max(n))
-        {
-            break;
+        if !more {
+            return false;
         }
-        last = Some(came);
-        let writer = &mut copied.writer;
-        copied.end = walk_records(
-            index,
-            chain,
-            &geometry,
-            end,
-            came,
-            check_for_interrupts,
-            |record| writer.push(record),
-        );
-        written = writer.save_any();
-        #[cfg(feature = "pg_test")]
-        test_after_round(entry, round);
+        last = catch_up(index, copied, last, check_for_interrupts);
+        if last.is_none() {
+            return false;
+        }
     }
-
-    false
 }
 
 /// Marks the head of the chain `written`, now its list's, as the old
@@ -1759,6 +1858,38 @@ impl<'a> ChainWriter<'a> {
         })
     }
 
+    /// Lets go of the memory of a chain [`save`](Self::save)d, until
+    /// [`resume`](Self::resume).
+    fn rest(&mut self) {
+        self.body = ListBody::with_capacity(&self.geometry, 0);
+    }
+
+    /// Takes the last page's records up again, for more to follow.
+    fn resume(&mut self) {
+        let taken = self.pages.expect("pg_cubelet: a chain saved");
+        let chain = ChainRef {
+            head: taken.head,
+            id: self.id,
+            generation: 0,
+        };
+        let page = read_chain_page(
+            self.index,
+            chain,
+            taken.current,
+            Lock::Share,
+        );
+        let mut body = ListBody::with_capacity(
+            &self.geometry,
+            self.geometry.capacity,
+        );
+        parsed(self.index, page, &self.geometry, |page| {
+            for i in 0..page.n {
+                body.push(&page.record(i));
+            }
+        });
+        self.body = body;
+    }
+
     /// [`save`](Self::save), with an empty head for no record: a
     /// list keeps one, and the records to come go on it.
     fn save_any(&mut self) -> Written {
@@ -2219,6 +2350,13 @@ thread_local! {
     /// TEST-ONLY: runs after each round of a split's copy.
     pub(crate) static TEST_ROUND: Cell<Option<OnRound>> =
         const { Cell::new(None) };
+    /// TEST-ONLY: [`TOGETHER`].
+    pub(crate) static TEST_TOGETHER: Cell<Option<usize>> =
+        const { Cell::new(None) };
+    /// TEST-ONLY: runs before a rewritten list, by its entry, is
+    /// published.
+    pub(crate) static TEST_BEFORE_PUBLISH: Cell<Option<OnPublish>> =
+        const { Cell::new(None) };
     /// TEST-ONLY: runs once, at the first row a split copies.
     pub(crate) static TEST_MID_ROUND: Cell<Option<OnRound>> =
         const { Cell::new(None) };
@@ -2228,6 +2366,18 @@ thread_local! {
     /// TEST-ONLY: the most rows a split sampled.
     pub(crate) static TEST_MAX_SAMPLE: Cell<usize> =
         const { Cell::new(0) };
+}
+
+/// TEST-ONLY: a [`TEST_BEFORE_PUBLISH`], given the entry.
+#[cfg(feature = "pg_test")]
+type OnPublish = Box<dyn Fn(usize)>;
+
+#[cfg(feature = "pg_test")]
+fn test_before_publish(entry: usize) {
+    if let Some(run) = TEST_BEFORE_PUBLISH.take() {
+        run(entry);
+        TEST_BEFORE_PUBLISH.set(Some(run));
+    }
 }
 
 #[cfg(feature = "pg_test")]

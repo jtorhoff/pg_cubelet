@@ -3940,24 +3940,34 @@ fn a_damaged_directory_page_takes_no_rewrite() {
     }
 }
 
-/// No rewrite is published before the last list is copied: each
-/// publish has every session read the directory again, and one after
-/// another, quicker than that read, would hold searches up until the
-/// last.
+/// No rewrite of a run is published before its last list is copied
+/// and the rows that came meanwhile are: each publish has every
+/// session read the directory again, and one after another, quicker
+/// than that read, would hold searches up until the last.
 #[pg_test]
 fn rewrites_are_published_together() {
     install_am_opclasses();
     let vectors = gaussian_mixture(277, 2_000, 8, 2, 2.0);
     let case = split_sparse_case("split_sparse_together");
     let oid = case.build(&vectors);
-    split_delete(&case, oid, |_, i| i % 8 != 0);
+    let gone = split_delete(&case, oid, |_, i| i % 8 != 0);
     let before = index_meta(&case.index()).generation;
     let copied = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
     let seen = copied.clone();
     crate::engine::split::TEST_ROUND.set(Some(Box::new(
-        move |entry, _| {
+        move |entry, round| {
             let now = split_with(oid, |_, meta| meta.generation);
-            seen.borrow_mut().push((entry, now));
+            seen.borrow_mut().push((entry, round, now - before));
+            if round == 0 {
+                let id = 10_000 + entry as i64;
+                split_insert_into(
+                    "split_sparse_together",
+                    oid,
+                    entry,
+                    id,
+                    1,
+                );
+            }
         },
     )));
 
@@ -3965,13 +3975,213 @@ fn rewrites_are_published_together() {
 
     crate::engine::split::TEST_ROUND.set(None);
     assert_eq!(done.compacted, 2, "{done:?}");
-    assert_eq!(*copied.borrow(), [(0, before), (1, before)]);
-    assert_ne!(index_meta(&case.index()).generation, before);
+    assert_eq!(
+        *copied.borrow(),
+        [(0, 0, 0), (1, 0, 0), (0, 1, 0), (1, 1, 0)]
+    );
+    assert_eq!(index_meta(&case.index()).generation, before + 2);
+    assert_eq!(split_rows(oid), vectors.len() - gone + 2);
 }
 
-/// More rows than a page holds, and than the list had, that came
-/// while the others were copied do not stop a rewrite: one catch-up
-/// takes them.
+/// More lists than a run holds are rewritten in several, with the
+/// directory read between one's publishes and the next one's copies:
+/// searches get theirs then too.
+#[pg_test]
+fn sparse_lists_are_rewritten_in_runs() {
+    install_am_opclasses();
+    let vectors = gaussian_mixture(283, 2_000, 8, 2, 2.0);
+    let case = split_sparse_case("split_sparse_runs");
+    let oid = case.build(&vectors);
+    let gone = split_delete(&case, oid, |_, i| i % 8 != 0);
+    let mut kept = split_listed_tids(oid);
+    let before = index_meta(&case.index()).generation;
+    let steps = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
+    let seen = steps.clone();
+    crate::engine::split::TEST_ROUND.set(Some(Box::new(
+        move |entry, _| {
+            let now = split_with(oid, |_, meta| meta.generation);
+            seen.borrow_mut().push(("copied", entry, now - before));
+        },
+    )));
+    let seen = steps.clone();
+    crate::engine::split::TEST_BEFORE_PUBLISH.set(Some(Box::new(
+        move |entry| {
+            let seen = seen.clone();
+            crate::engine::scan::TEST_DIRECTORY_READ.set(Some(
+                Box::new(move || {
+                    seen.borrow_mut().push(("read after", entry, 1));
+                }),
+            ));
+        },
+    )));
+    crate::engine::split::TEST_TOGETHER.set(Some(1));
+
+    let done = crate::am::test_vacuum_cleanup(oid, false);
+
+    crate::engine::split::TEST_TOGETHER.set(None);
+    crate::engine::split::TEST_BEFORE_PUBLISH.set(None);
+    crate::engine::split::TEST_ROUND.set(None);
+    crate::engine::scan::TEST_DIRECTORY_READ.set(None);
+    assert_eq!(done.compacted, 2, "{done:?}");
+    assert_eq!(
+        steps.borrow()[..3],
+        [("copied", 0, 0), ("read after", 0, 1), ("copied", 1, 1)]
+    );
+    let full = split_capacity(oid);
+    for (pages, rows) in split_sizes(oid) {
+        assert_eq!(pages, rows.div_ceil(full), "{rows} rows");
+    }
+    let mut listed = split_listed_tids(oid);
+    kept.sort();
+    listed.sort();
+    assert_eq!(listed, kept);
+    assert_eq!(listed.len(), vectors.len() - gone);
+}
+
+/// A cancel between two publishes of a run: the list published stays
+/// so, the other as it was, and the next VACUUMs free the pages of
+/// its copy and rewrite it.
+#[pg_test]
+fn a_cancel_between_publishes_loses_no_list() {
+    install_am_opclasses();
+    let vectors = gaussian_mixture(293, 2_000, 8, 2, 2.0);
+    let case = split_sparse_case("split_sparse_half");
+    let oid = case.build(&vectors);
+    let gone = split_delete(&case, oid, |_, i| i % 8 != 0);
+    let pages = split_sizes(oid);
+    let chains = [split_chain(oid, 0), split_chain(oid, 1)];
+    crate::engine::split::TEST_BEFORE_PUBLISH.set(Some(Box::new(
+        |entry| {
+            if entry == 1 {
+                crate::errors::error_with_code(
+                    PgSqlErrorCode::ERRCODE_QUERY_CANCELED,
+                    "a test cancelled the publish".to_string(),
+                    None,
+                    None,
+                )
+            }
+        },
+    )));
+
+    let error = error_of(|| {
+        crate::am::test_vacuum_cleanup(oid, false);
+    });
+
+    crate::engine::split::TEST_BEFORE_PUBLISH.set(None);
+    assert_sql_error(&error, "57014", &["a test cancelled"]);
+    let state = split_state(oid);
+    assert!(state.interrupted && state.recycle.is_some());
+    assert_ne!(split_chain(oid, 0), chains[0], "published");
+    assert_eq!(split_chain(oid, 1), chains[1], "as it was");
+    let sizes = split_sizes(oid);
+    assert!(sizes[0].0 < pages[0].0, "{sizes:?} from {pages:?}");
+    assert_eq!(sizes[1], pages[1]);
+    assert_eq!(split_rows(oid), vectors.len() - gone);
+
+    let done = crate::am::test_vacuum_cleanup(oid, false);
+
+    assert!(done.repaired && done.failed.is_empty(), "{done:?}");
+    assert_eq!((done.compacted, done.sparse_left), (0, 1));
+    let past = crate::am::test_vacuum_cleanup(oid, true);
+    assert!(past.freed > 0 && past.compacted == 1, "{past:?}");
+    assert_eq!(split_rows(oid), vectors.len() - gone);
+}
+
+/// A full disk, whether a copy or a publish meets it, stops the
+/// rewrites with one WARNING: every list is as it was, and counted
+/// as left. A VACUUM past the stamp frees the pages and rewrites
+/// them.
+#[pg_test]
+fn a_full_disk_stops_the_rewrites() {
+    install_am_opclasses();
+    let vectors = gaussian_mixture(307, 2_000, 8, 2, 2.0);
+    for (table, publish) in
+        [("split_sparse_full", false), ("split_sparse_full_p", true)]
+    {
+        let case = split_sparse_case(table);
+        let oid = case.build(&vectors);
+        let gone = split_delete(&case, oid, |_, i| i % 8 != 0);
+        let pages = split_sizes(oid);
+        if publish {
+            crate::engine::split::TEST_BEFORE_PUBLISH.set(Some(
+                Box::new(|_| {
+                    crate::errors::error_with_code(
+                        PgSqlErrorCode::ERRCODE_DISK_FULL,
+                        "a test filled the disk".to_string(),
+                        None,
+                        None,
+                    )
+                }),
+            ));
+        } else {
+            crate::engine::split::TEST_FAIL_SPLIT
+                .set(Some((0, PgSqlErrorCode::ERRCODE_DISK_FULL)));
+        }
+
+        let done = crate::am::test_vacuum_cleanup(oid, false);
+
+        crate::engine::split::TEST_BEFORE_PUBLISH.set(None);
+        crate::engine::split::TEST_FAIL_SPLIT.set(None);
+        assert_eq!(done.failed.len(), 1, "{table}: {done:?}");
+        assert_eq!(
+            (done.compacted, done.sparse_left),
+            (0, 2),
+            "{table}: {done:?}"
+        );
+        assert_eq!(split_sizes(oid), pages, "{table}: as they were");
+        let state = split_state(oid);
+        assert!(!state.interrupted && state.recycle.is_some());
+
+        let past = crate::am::test_vacuum_cleanup(oid, true);
+
+        assert!(past.freed > 0, "{table}: {past:?}");
+        assert_eq!((past.compacted, past.sparse_left), (2, 0));
+        assert_eq!(split_rows(oid), vectors.len() - gone);
+    }
+}
+
+/// More rows each round than a page holds, and than the round before
+/// copied: the rewrite gives up at the second catch-up of its
+/// publish, not after every round.
+#[pg_test]
+fn a_rewrite_that_falls_behind_gives_up() {
+    install_am_opclasses();
+    let vectors = gaussian_mixture(311, 2_000, 8, 2, 2.0);
+    let case = split_sparse_case("split_sparse_behind");
+    let oid = case.build(&vectors);
+    let gone = split_delete(&case, oid, |_, i| i % 8 != 0);
+    let full = split_capacity(oid);
+    crate::engine::split::TEST_ROUND.set(Some(Box::new(
+        move |entry, round| {
+            if entry == 0 {
+                split_insert_into(
+                    "split_sparse_behind",
+                    oid,
+                    entry,
+                    100_000 * (round as i64 + 1),
+                    ((round + 2) * full) as i64,
+                );
+            }
+        },
+    )));
+
+    let done = crate::am::test_vacuum_cleanup(oid, false);
+
+    crate::engine::split::TEST_ROUND.set(None);
+    assert_eq!(
+        (done.compacted, done.sparse_left),
+        (1, 1),
+        "{done:?}"
+    );
+    // After the copy, the two catch-ups before the publishes and the
+    // publish's first.
+    let came = (2 + 3 + 4 + 5) * full;
+    assert_eq!(split_rows(oid), vectors.len() - gone + came);
+}
+
+/// Rows that came while the other lists had their turn do not stop a
+/// rewrite, however many: more than a page holds and than the
+/// catch-up before took.
 #[pg_test]
 fn rows_that_come_during_the_copies_do_not_stop_a_rewrite() {
     install_am_opclasses();
@@ -3979,17 +4189,17 @@ fn rows_that_come_during_the_copies_do_not_stop_a_rewrite() {
     let case = split_sparse_case("split_sparse_burst");
     let oid = case.build(&vectors);
     let gone = split_delete(&case, oid, |_, i| i % 8 != 0);
-    let came = 2 * split_capacity(oid);
-    assert!(came > split_sizes(oid)[0].1, "more than it had");
+    let full = split_capacity(oid);
+    let came = [1, 2 * full, 3 * full];
     crate::engine::split::TEST_ROUND.set(Some(Box::new(
         move |entry, round| {
-            if (entry, round) == (0, 0) {
+            if entry == 0 && round < came.len() {
                 split_insert_into(
                     "split_sparse_burst",
                     oid,
                     entry,
-                    10_000,
-                    came as i64,
+                    100_000 * (round as i64 + 1),
+                    came[round] as i64,
                 );
             }
         },
@@ -4003,5 +4213,58 @@ fn rows_that_come_during_the_copies_do_not_stop_a_rewrite() {
         (2, 0),
         "{done:?}"
     );
-    assert_eq!(split_rows(oid), vectors.len() - gone + came);
+    assert_eq!(
+        split_rows(oid),
+        vectors.len() - gone + came.iter().sum::<usize>()
+    );
+}
+
+/// A full disk at the second list's copy: the first is published if
+/// it is whole, and left, with no copy or WARNING more, if a row came
+/// since.
+#[pg_test]
+fn a_full_disk_leaves_whole_copies_to_publish() {
+    install_am_opclasses();
+    let vectors = gaussian_mixture(313, 2_000, 8, 2, 2.0);
+    for (table, came) in
+        [("split_sparse_whole", 0), ("split_sparse_short", 1)]
+    {
+        let case = split_sparse_case(table);
+        let oid = case.build(&vectors);
+        let gone = split_delete(&case, oid, |_, i| i % 8 != 0);
+        crate::engine::split::TEST_ROUND.set(Some(Box::new(
+            move |entry, round| {
+                assert_eq!(round, 0, "no catch-up");
+                if entry == 0 {
+                    split_insert_into(table, oid, 0, 10_000, came);
+                }
+            },
+        )));
+        crate::engine::split::TEST_FAIL_SPLIT
+            .set(Some((1, PgSqlErrorCode::ERRCODE_DISK_FULL)));
+
+        let done = crate::am::test_vacuum_cleanup(oid, false);
+
+        crate::engine::split::TEST_FAIL_SPLIT.set(None);
+        crate::engine::split::TEST_ROUND.set(None);
+        assert_eq!(done.failed.len(), 1, "{table}: {done:?}");
+        assert_eq!(
+            (done.compacted, done.sparse_left),
+            if came == 0 {
+                (1, 1)
+            } else {
+                (0, 2)
+            },
+            "{table}: {done:?}"
+        );
+        assert!(split_state(oid).recycle.is_some());
+        let rows = vectors.len() - gone + came as usize;
+        assert_eq!(split_rows(oid), rows);
+
+        let past = crate::am::test_vacuum_cleanup(oid, true);
+
+        assert!(past.freed > 0, "{table}: {past:?}");
+        assert_eq!(past.sparse_left, 0, "{table}: {past:?}");
+        assert_eq!(split_rows(oid), rows);
+    }
 }

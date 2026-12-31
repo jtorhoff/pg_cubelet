@@ -635,11 +635,11 @@ pub(crate) fn native_codec(dim: u32) -> (u32, u32, u32) {
 }
 
 /// Reads and validates block 0 (module docs). Cached per relcache
-/// lifetime ([`super::cache`]) and generation: a split, new groups
-/// or a new calibration bump [`MetaPage::generation`], so each call
-/// reads that word fresh (one share-locked page) and decodes the page
-/// again only when it moved. A format or page layout other than this
-/// build's raises 55000.
+/// lifetime ([`super::cache`]) and generation: a split, a rewrite,
+/// new groups or a new calibration bump [`MetaPage::generation`], so
+/// each call reads that word fresh (one share-locked page) and
+/// decodes the page again only when it moved. A format or page layout
+/// other than this build's raises 55000.
 pub(crate) fn read(index: Index) -> MetaPage {
     let payload = read_payload(index);
     if let Some(meta) = super::cache::meta(index)
@@ -1378,9 +1378,9 @@ pub(crate) fn bump_inserted_on_page(
 
 /// The fields of a metapage image's payload VACUUM (`engine::split`,
 /// `engine::regroup`) changes in place, through [`edit_on_page`].
-/// Only [`publish`](Self::publish) and
-/// [`publish_groups`](Self::publish_groups) move the generation: the
-/// others leave the directory as it was.
+/// Only [`publish`](Self::publish), [`republish`](Self::republish)
+/// and [`publish_groups`](Self::publish_groups) move the generation:
+/// the others leave the directory as it was.
 pub(crate) struct SplitFields<'a>(&'a mut MetaPageRaw);
 
 impl SplitFields<'_> {
