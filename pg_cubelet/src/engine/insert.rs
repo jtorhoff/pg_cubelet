@@ -100,7 +100,6 @@ use super::{
     pages::{self, ListBody, ListPage, ListRecord},
     rabitq, scan,
 };
-use crate::gucs::RebuildSizes;
 
 /// [`append_to_chain`] did not append: a split has retired the chain
 /// since this backend read its directory (or the index is corrupt).
@@ -108,16 +107,18 @@ use crate::gucs::RebuildSizes;
 pub(crate) struct Retired;
 
 /// `aminsert` (module docs) of a row's vector and filter value.
-/// `am::aminsert` has skipped NULL vectors. `outgrown` gets the
+/// `am::aminsert` has skipped NULL vectors; a cosine index skips
+/// zero ones too ([`Metric::indexes`]). `outgrown` gets the
 /// index's [`FlatRows`] where this insert warns that it outgrew
-/// `small_n_threshold`.
+/// `small_n_threshold`, and says whether the worker rebuilds an
+/// index of its size.
 pub(crate) fn insert_row(
     idx: Index,
     vector: Vec<f32>,
     filter: Option<i64>,
     heap_tid: (pg_sys::BlockNumber, pg_sys::OffsetNumber),
     meta: &MetaPage,
-    outgrown: impl FnOnce(FlatRows),
+    outgrown: impl FnOnce(FlatRows) -> bool,
 ) {
     super::cpu_paths::report_rejected_paths();
 
@@ -135,6 +136,9 @@ pub(crate) fn insert_row(
         .raise();
     }
     reject_non_finite(&vector);
+    if !meta.metric.indexes(&vector) {
+        return;
+    }
 
     let fnull = meta.has_filter() && filter.is_none();
     let fval = filter.unwrap_or(0);
@@ -158,10 +162,10 @@ pub(crate) fn insert_row(
     let mut meta = *meta;
     let mut directory = scan::cached_directory(idx, &meta);
     loop {
-        // k-means centroids come from data, so some list is
-        // non-empty; a flat index's one chain always has a head; no
-        // list loses its head. A directory with no head is a corrupt
-        // one.
+        // A build that finds rows gives some list one, and one that
+        // finds none is flat (`build::build_index`); a flat index's
+        // one chain always has a head; no list loses its head. A
+        // directory with no head is a corrupt one.
         let Some(entry) = directory.nearest(meta.metric, &vector)
         else {
             crate::engine::buffer::corrupt!(
@@ -292,13 +296,14 @@ fn bump_inserted_count(index: Index) -> u32 {
 /// Warns that a flat index has outgrown `small_n_threshold`
 /// ([`should_warn_flat_growth`]), `inserted` rows since its build,
 /// and hands its rows to `outgrown`: the worker's round may rebuild
-/// it (`maintain::wake_for_outgrown`). Before the append, so an
-/// append that fails still asks: the counter bump is kept.
+/// it (`maintain::wake_for_outgrown`), which the warning promises
+/// only if that says so. Before the append, so an append that fails
+/// still asks: the counter bump is kept.
 fn warn_flat_growth(
     idx: Index,
     meta: &MetaPage,
     inserted: u32,
-    outgrown: impl FnOnce(FlatRows),
+    outgrown: impl FnOnce(FlatRows) -> bool,
 ) {
     let effective_total =
         u64::from(meta.total_vectors) + u64::from(inserted);
@@ -306,8 +311,11 @@ fn warn_flat_growth(
         effective_total,
         meta.small_n_threshold,
     ) {
-        let rebuilds = crate::gucs::AUTO_MAINTAIN.get()
-            && RebuildSizes::current().allow(effective_total);
+        let rebuilds = outgrown(FlatRows {
+            built: meta.total_vectors,
+            inserted,
+            small_n_threshold: meta.small_n_threshold,
+        });
         let advice = if rebuilds {
             "; the maintenance worker (cubelet.auto_maintain, \
              cubelet.auto_rebuild_at) rebuilds it once the table's \
@@ -323,18 +331,13 @@ fn warn_flat_growth(
         };
         warning!(
             "pg_cubelet: index \"{}\" bootstrapped as a flat \
-             (one-list) index below small_n_threshold = {} rows and \
-             has now grown to ~{} rows via inserts — VACUUM splits \
-             its list, but a rebuilt index searches faster{advice}",
+             (one-list) index with {} rows and has now grown to ~{} \
+             rows via inserts — VACUUM splits its list, but a \
+             rebuilt index searches faster{advice}",
             idx.name(),
-            meta.small_n_threshold,
+            meta.total_vectors,
             effective_total,
         );
-        outgrown(FlatRows {
-            built: meta.total_vectors,
-            inserted,
-            small_n_threshold: meta.small_n_threshold,
-        });
     }
 }
 

@@ -4,14 +4,17 @@
 //! sample is stored, so codes are only meaningful against what the
 //! seed regenerates.
 //!
-//! [SplitMix64](https://prng.di.unimi.it/splitmix64.c) (Steele, Lea,
-//! Flood 2014) instead of `rand`: ~15 lines, no dependencies to keep
-//! in step with pgrx's, and enough quality for random signs, a
-//! Fisher–Yates shuffle and Floyd's sampling (Bentley & Floyd, "A
+//! SplitMix64 (Steele, Lea & Flood, "Fast Splittable Pseudorandom
+//! Number Generators", OOPSLA 2014: the golden gamma and
+//! `mix64variant13`) instead of `rand`: ~15 lines, no dependencies
+//! to keep in step with pgrx's, and enough quality for random signs,
+//! a Fisher–Yates shuffle and Floyd's sampling (Bentley & Floyd, "A
 //! sample of brilliance", CACM 1987). Bounded draws are Lemire's
 //! ("Fast Random Integer Generation in an Interval", ACM TOMACS
 //! 2019), unbiased; the rotation's shuffle keeps the biased ones it
 //! was built with ([`SplitMix64::shuffle_multiply_shift`]).
+//! Clean-room from the papers: no code from any proprietary or
+//! third-party implementation.
 
 #![forbid(unsafe_code)]
 
@@ -35,6 +38,9 @@ pub(crate) mod domain {
     /// (`calibrate.rs`): not on-disk format, they decide which
     /// rows stand in for queries. ASCII "CALIBRAT".
     pub(crate) const CALIBRATION: u64 = 0x4341_4C49_4252_4154;
+    /// The rows that stand in for sample queries a cosine index
+    /// leaves out (`source.rs`). ASCII "SPAREROW".
+    pub(crate) const SPARES: u64 = 0x5350_4152_4552_4F57;
     /// Which blocks a build's count reads when it does not read
     /// them all (`source.rs`). ASCII "BLOCKS__".
     pub(crate) const BLOCKS: u64 = 0x424C_4F43_4B53_5F5F;

@@ -172,7 +172,7 @@ pub(crate) fn init() {
             c"Table of real queries ('schema.table' or \
               'schema.table(column)') the build calibrates the probe \
               count and rescore pool on, instead of table rows; read \
-              at the next CREATE INDEX or REINDEX."
+              by every build, recalibration and overread test."
                 .as_ptr(),
             std::ptr::null(),
             Some(validate_calibration_queries),
@@ -219,9 +219,9 @@ fn resolve_parallelism(
 
 /// `calibration_queries`'s check at DDL time (`CREATE INDEX ...
 /// WITH`, `ALTER INDEX ... SET`): the shape only, as the table may
-/// not exist yet and `SET` takes effect at the next rebuild. Postgres
-/// also calls it with the default, `NULL`, when the option is
-/// registered.
+/// not exist yet: the next build, recalibration or overread test
+/// reads it. Postgres also calls it with the default, `NULL`, when
+/// the option is registered.
 #[pg_guard]
 unsafe extern "C-unwind" fn validate_calibration_queries(
     value: *const std::ffi::c_char

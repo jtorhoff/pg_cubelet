@@ -5,13 +5,18 @@
 use pgrx::prelude::*;
 
 use crate::engine::{
-    buffer::Index, calibrate, calibration_queries::Drawn, kmeans,
-    metric::l2_norm, options::Options, rebuild::Rebuild,
+    buffer::Index,
+    calibrate,
+    calibration_queries::Drawn,
+    kmeans,
+    metric::{Metric, l2_norm},
+    options::Options,
+    rebuild::Rebuild,
 };
 use crate::{errors::Notice, spi::format_sql};
 
 use super::{
-    BuildCtx,
+    BuildCtx, Plan,
     memory::{Batches, DRAW_BYTES, memory_for, memory_hint},
 };
 
@@ -22,6 +27,37 @@ pub(super) fn report_fallback(
     hint: String,
 ) {
     Notice::new(message).hint(hint).notice_or_warning();
+}
+
+/// Says that the build, planned with lists, is flat: when it
+/// `verb` them ("sampled", "read"), the table's `seen` live rows
+/// held none for the index.
+pub(super) fn report_no_rows(
+    ctx: &BuildCtx,
+    plan: &Plan,
+    seen: u64,
+    verb: &str,
+) {
+    let gone = if ctx.metric == Metric::Cosine {
+        "gone, or zero vectors, which a cosine index leaves out,"
+    } else {
+        "gone"
+    };
+    let lost = if plan.drawn.is_some() {
+        ", and calibration_queries is not used"
+    } else {
+        ""
+    };
+    report_fallback(
+        format!(
+            "pg_cubelet: the index is flat: the {seen} live rows \
+             counted were {gone} when the build {verb} them{lost}"
+        ),
+        format!(
+            "once the table has its rows: {}",
+            Rebuild::of(ctx.idx).reindex()
+        ),
+    );
 }
 
 /// Says that the system refused the memory a held table takes

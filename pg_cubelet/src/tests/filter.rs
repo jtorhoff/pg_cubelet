@@ -784,6 +784,72 @@ fn am_filtered_null_filter_values() {
     );
 }
 
+/// A filter key that is NULL only when the scan starts matches no
+/// row: read as the number 0, it would return tenant 0's rows, which
+/// nothing checks again.
+#[pg_test]
+fn a_filter_key_null_at_run_time_matches_no_row() {
+    install_am_opclasses();
+    let table = "null_key";
+    run_fmt(
+        r#"
+            CREATE TABLE %I (
+                id BIGINT PRIMARY KEY,
+                embedding VECTOR(16),
+                tenant BIGINT
+            )
+        "#,
+        &[&table],
+    );
+    let vectors = deterministic_clustered_vectors(67, 1_000, 16, 5);
+    bulk_insert_vectors_with_tenant(table, &vectors, |i| {
+        (i % 5 != 4).then(|| (i % 5).to_string())
+    });
+    run_fmt(
+        "CREATE INDEX null_key_idx ON %I USING cubelet (embedding \
+         vector_l2_ops, tenant) WITH (small_n_threshold = 100)",
+        &[&table],
+    );
+    run_fmt(
+        r#"
+            PREPARE by_tenant (BIGINT) AS
+            SELECT id
+            FROM %I
+            WHERE
+                tenant = $1
+            ORDER BY embedding <-> %L
+            LIMIT 10
+        "#,
+        &[&table, &vector_literal(&vectors[0])],
+    );
+    run_sql("SET plan_cache_mode = force_generic_plan");
+    run_sql("SET enable_seqscan = OFF");
+    let subquery = format_sql(
+        r#"
+            SELECT id
+            FROM %I
+            WHERE
+                tenant = (SELECT NULL::BIGINT)
+            ORDER BY embedding <-> %L
+            LIMIT 10
+        "#,
+        &[&table, &vector_literal(&vectors[0])],
+    );
+
+    for mode in ["l", "h"] {
+        run_fmt("SET cubelet.force_scan_mode = %L", &[&mode]);
+        for (sql, rows) in [
+            ("EXECUTE by_tenant(0)", 10),
+            ("EXECUTE by_tenant(NULL)", 0),
+            (&subquery, 0),
+        ] {
+            let plan = explain_lines(sql).join("\n");
+            assert!(plan.contains("null_key_idx"), "{plan}");
+            assert_eq!(rq_ids(sql).len(), rows, "{mode}: {sql}");
+        }
+    }
+}
+
 /// A flat index with a filter column is exact: its list keeps the
 /// filter values, and every match is rescored.
 #[pg_test]

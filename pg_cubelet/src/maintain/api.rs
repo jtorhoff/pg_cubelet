@@ -36,7 +36,7 @@ pub(super) fn require_table_owner(
 
 /// Implements `cubelet.schedule_maintenance`: upserts the schedule
 /// and clears a park (the only way to retry one) and the pause after
-/// a rebuild that gave up on a lock. Requires table
+/// rebuilds that failed. Requires table
 /// ownership (see [`require_table_owner`]); `scheduled_by` records
 /// the caller. A new threshold keeps the debt run up so far.
 pub(crate) fn schedule_maintenance(

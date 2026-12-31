@@ -20,10 +20,11 @@
 #   D5 mid-VACUUM sweep   -- the O(churn) list-page sweep (engine::vacuum) is
 #                            one GenericXLog record per *changed* page; a
 #                            torn sweep must still leave every page valid.
-#   D6 streaming replica  -- nice-to-have, not gate (SKIPs with a reason if
-#                            it doesn't come up cleanly): GenericXLog is
-#                            ordinary WAL, so a hot standby should serve the
-#                            same scans as the primary.
+#   D6 streaming replica  -- inserts, a VACUUM that splits lists and groups
+#                            them, one that sweeps, and a recalibration reach
+#                            a hot standby as WAL alone: its lists, answers
+#                            and calibration must equal the primary's. So must
+#                            the primary's own after a kill -9 and replay.
 #   D7 mid-insert batch   -- aminsert: kill -9 partway through a
 #                            long autocommit INSERT batch against a clustered
 #                            index; committed inserts must replay into the
@@ -58,12 +59,18 @@
 # still reused -- only the DATA directory is private -- so the whole run
 # stays under the same `lockf` convention as every other cargo-pgrx-touching
 # script here (serializes against concurrent installs from other worktrees
-# sharing ~/.pgrx).
+# sharing ~/.pgrx). `flock` where there is no `lockf` (Linux).
+#
+# CARGO_PGRX_INSTALL_FLAGS: how the extension is built, `--release` unless set
+# (CI passes its tests' profile, whose dependencies are built by then).
 set -uo pipefail
 
 LOCK=/tmp/pg_cubelet-pgrx.lock
 if [ "${1:-}" != "--locked" ]; then
-    exec lockf -t 1800 "$LOCK" "$0" --locked
+    if command -v lockf >/dev/null; then
+        exec lockf -t 1800 "$LOCK" "$0" --locked
+    fi
+    exec flock -w 1800 "$LOCK" "$0" --locked
 fi
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -72,11 +79,12 @@ PG_CUBELET_DIR="$REPO_ROOT/pg_cubelet"
 PGDATA=/tmp/pg_cubelet_crash_pgdata
 SOCKDIR=/tmp/pg_cubelet_crash_sock
 SERVER_LOG=/tmp/pg_cubelet_crash_server.log
+REP_LOG=/tmp/pg_cubelet_crash_replica_server.log
 DBNAME=crashdrill
 PGUSER="$(whoami)"
 PORT=""
 
-echo "== crash-drill: dedicated instance PGDATA=$PGDATA (own port/socket, release build) ==" >&2
+echo "== crash-drill: dedicated instance PGDATA=$PGDATA (own port/socket) ==" >&2
 
 # ---------------------------------------------------------------------------
 # Bookkeeping + reporting (macOS ships
@@ -89,6 +97,26 @@ record() {
     printf -v "RESULT_$1" '%s' "$2"
     printf -v "NOTE_$1" '%s' "$3"
     echo "== leg $1: $2 -- $3 ==" >&2
+    # Now: later legs write to the logs too, and the teardown removes them.
+    if [ "$2" = FAIL ]; then
+        local log
+        for log in "$SERVER_LOG" "$REP_LOG"; do
+            [ -s "$log" ] || continue
+            echo "-- the end of $log:" >&2
+            tail -n 60 "$log" >&2
+        done
+    fi
+}
+
+# Runs leg $1 by "$2". A kill that missed its moment (the leg records MISSED) proves nothing: tried again,
+# and a FAIL if it misses each time.
+run_leg() {
+    local result="RESULT_$1" note="NOTE_$1" attempt
+    for attempt in 1 2 3; do
+        "$2"
+        [ "${!result}" = MISSED ] || return 0
+    done
+    record "$1" FAIL "each of $attempt kills missed: ${!note}"
 }
 
 # ---------------------------------------------------------------------------
@@ -97,6 +125,8 @@ record() {
 free_port() {
     python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()'
 }
+
+now_ms() { python3 -c 'import time; print(int(time.time() * 1000))'; }
 
 postmaster_pid() { sed -n '1p' "$PGDATA/postmaster.pid" 2>/dev/null; }
 
@@ -279,7 +309,7 @@ explain_uses_index() {
     local table="$1" idxname="$2" order_expr="$3" plan
     plan="$(db -c "SET enable_seqscan = off; SET cubelet.am_enabled = on; \
         EXPLAIN SELECT id FROM $table ORDER BY $order_expr LIMIT 10" 2>&1)"
-    echo "$plan" | grep -q "$idxname"
+    [[ $plan == *"$idxname"* ]]
 }
 
 # Mean recall@k over evenly-spaced probe rows: exact = brute-force seqscan
@@ -336,11 +366,13 @@ cleanup() {
         "$PG_CTL" -D "$PGDATA" -m immediate -w stop >/dev/null 2>&1
         crash_kill >/dev/null 2>&1
     fi
-    rm -rf "$PGDATA" "$SOCKDIR" "$SERVER_LOG" /tmp/pg_cubelet_crash_replica_pgdata /tmp/pg_cubelet_crash_replica_sock \
-        /tmp/pg_cubelet_crash_initdb.log /tmp/pg_cubelet_crash_basebackup.log /tmp/pg_cubelet_crash_replica_server.log \
+    # Not yet defined if SETUP failed.
+    if declare -f stop_replica >/dev/null; then stop_replica; fi
+    rm -rf "$PGDATA" "$SOCKDIR" "$SERVER_LOG" \
+        /tmp/pg_cubelet_crash_initdb.log /tmp/pg_cubelet_crash_basebackup.log \
         /tmp/pg_cubelet_crash_inserts.*
 
-    record TEARDOWN PASS "instance stopped, /tmp dirs and server log removed (failing legs already captured what they needed into their own NOTE before this point)"
+    record TEARDOWN PASS "instance stopped, /tmp dirs and server log removed (a failing leg has printed the end of its log above)"
 
     echo "" >&2
     echo "================= CRASH-DRILL REPORT =================" >&2
@@ -348,7 +380,7 @@ cleanup() {
     for leg in "${LEG_ORDER[@]}"; do
         rv="RESULT_$leg"; nv="NOTE_$leg"
         printf '%-14s %-9s %s\n' "$leg" "${!rv:-NOT-RUN}" "${!nv:-}" >&2
-        [ "${!rv:-}" = "FAIL" ] && any_fail=1
+        [ "${!rv:-}" = PASS ] || any_fail=1
     done
     echo "=====================================================================================" >&2
 
@@ -358,14 +390,16 @@ cleanup() {
 trap cleanup EXIT
 
 # ---------------------------------------------------------------------------
-# SETUP: release-build install (shared pgrx Postgres install, under the
+# SETUP: install (shared pgrx Postgres install, under the
 # lock), initdb a private cluster, own port/socket, start it.
 # ---------------------------------------------------------------------------
-record SETUP RUNNING "release build + initdb + start dedicated instance"
+INSTALL_FLAGS="${CARGO_PGRX_INSTALL_FLAGS:---release}"
+record SETUP RUNNING "install ($INSTALL_FLAGS) + initdb + start dedicated instance"
 
 PG_CONFIG="$(cd "$PG_CUBELET_DIR" && cargo pgrx info pg-config pg19)"
-if ! (cd "$PG_CUBELET_DIR" && cargo pgrx install --release -c "$PG_CONFIG"); then
-    record SETUP FAIL "cargo pgrx install --release failed"
+# shellcheck disable=SC2086 # the flags are words of their own
+if ! (cd "$PG_CUBELET_DIR" && cargo pgrx install $INSTALL_FLAGS -c "$PG_CONFIG"); then
+    record SETUP FAIL "cargo pgrx install $INSTALL_FLAGS failed"
     exit 1
 fi
 PG_BINDIR="$(dirname "$PG_CONFIG")"
@@ -407,7 +441,7 @@ db -c "CREATE EXTENSION vector"
 db -c "CREATE EXTENSION pg_cubelet"
 installed_version="$(db -tAc "SELECT extversion FROM pg_extension WHERE extname = 'pg_cubelet'" | tail -n1)"
 
-record SETUP PASS "dedicated instance up on port $PORT (data checksums on, pg_cubelet $installed_version, release build)"
+record SETUP PASS "dedicated instance up on port $PORT (data checksums on, pg_cubelet $installed_version, $INSTALL_FLAGS)"
 
 # ---------------------------------------------------------------------------
 # D1: kill mid-ambuild -- transactional DDL must roll back cleanly.
@@ -429,14 +463,13 @@ drill_ambuild() {
     # the window without weakening what the leg verifies.
     # The SIMD distance kernels then took the serial build from ~7.5 s to ~2.5 s and a fixed sleep missed it:
     # time one serial build of this table first and kill at 40 % of it.
-    local pilot_start pilot_end build_ms
-    pilot_start="$(python3 -c 'import time; print(int(time.time() * 1000))')"
+    local pilot_start build_ms
+    pilot_start="$(now_ms)"
     if ! db -c "SET cubelet.build_parallelism = 0; CREATE INDEX ${table}_idx ON $table USING cubelet (embedding vector_l2_ops) WITH (seed = 42)" >/dev/null 2>&1; then
         record D1_AMBUILD FAIL "the pilot build failed"
         return
     fi
-    pilot_end="$(python3 -c 'import time; print(int(time.time() * 1000))')"
-    build_ms=$((pilot_end - pilot_start))
+    build_ms=$(($(now_ms) - pilot_start))
     db -c "DROP INDEX ${table}_idx" >/dev/null
     db -c "SET cubelet.build_parallelism = 0; CREATE INDEX ${table}_idx ON $table USING cubelet (embedding vector_l2_ops) WITH (seed = 42)" \
         >"$outfile" 2>&1 &
@@ -464,20 +497,16 @@ drill_ambuild() {
         return
     fi
 
+    # The build's own client printed 'CREATE INDEX': it committed before the kill, a miss of the drill's.
+    if [ "$raced_ahead" -eq 1 ]; then
+        record D1_AMBUILD MISSED "the build committed before the kill"
+        return
+    fi
+
     local relcount rowcount
     relcount="$(db -tAc "SELECT count(*) FROM pg_class WHERE relname = '${table}_idx'" | tail -n1)"
     rowcount="$(db -tAc "SELECT count(*) FROM $table" | tail -n1)"
     if [ "$relcount" != "0" ]; then
-        # A kill that provably missed its window (the
-        # build's own psql client printed a completed 'CREATE INDEX' before
-        # the kill landed) is a DRILL-TIMING miss, not a transactional-DDL
-        # violation -- SKIP with the rerun instruction instead of a false
-        # FAIL. A surviving relation WITHOUT that race evidence stays a hard
-        # FAIL: that would be the real bug this leg exists to catch.
-        if [ "$raced_ahead" -eq 1 ]; then
-            record D1_AMBUILD SKIPPED "kill missed the window (the build committed first; index legitimately exists) -- rerun the drill for a mid-build kill"
-            return
-        fi
         record D1_AMBUILD FAIL "aborted CREATE INDEX left a ${table}_idx relation behind (relcount=$relcount) -- transactional DDL violated"
         return
     fi
@@ -494,11 +523,10 @@ drill_ambuild() {
         return
     fi
     local recall; recall="$(recall_check "$table" 10 10 "$n")"
-    local note=""; [ "$raced_ahead" -eq 1 ] && note=" (race note: build finished before the kill this run)"
     if recall_ok "$recall"; then
-        record D1_AMBUILD PASS "aborted build left index+catalog absent (rows intact: $rowcount); retry succeeded; recall@10=$recall$note"
+        record D1_AMBUILD PASS "aborted build left index+catalog absent (rows intact: $rowcount); retry succeeded; recall@10=$recall"
     else
-        record D1_AMBUILD FAIL "post-recovery recall too low: recall@10=$recall$note"
+        record D1_AMBUILD FAIL "post-recovery recall too low: recall@10=$recall"
     fi
 }
 
@@ -577,10 +605,19 @@ drill_mid_scan() {
     # pgvector's own TOASTed vector storage makes each rescore fetch pay a
     # real toast lookup (measured in the sweeps), which is what turns
     # this into a multi-second scan worth killing mid-flight.
+    # Timed first, as D1's build is, so that the kill lands inside it on any machine.
+    local scan="SET enable_seqscan = off; SET cubelet.am_enabled = on; SET cubelet.scan_fraction = 1.0; SET cubelet.rescore_multiplier = 1000; \
+        SELECT count(*) FROM (SELECT id FROM $table ORDER BY embedding <-> (SELECT embedding FROM $table WHERE id = 1) LIMIT 5000) s"
+    local pilot_start scan_ms
+    pilot_start="$(now_ms)"
+    if ! db -c "$scan" >/dev/null; then
+        record D3_MIDSCAN FAIL "the pilot scan failed"
+        return
+    fi
+    scan_ms=$(($(now_ms) - pilot_start))
     local outfile; outfile="$(mktemp)"
-    db -c "SET enable_seqscan = off; SET cubelet.am_enabled = on; SET cubelet.scan_fraction = 1.0; SET cubelet.rescore_multiplier = 1000; \
-        SELECT count(*) FROM (SELECT id FROM $table ORDER BY embedding <-> (SELECT embedding FROM $table WHERE id = 1) LIMIT 5000) s" \
-        >"$outfile" 2>&1 &
+    # -tA: the count alone on its line, which tells a scan that finished.
+    db -tA -c "$scan" >"$outfile" 2>&1 &
     local bgpid=$!
 
     if ! wait_for_active_query "SELECT id FROM $table" 200; then
@@ -588,7 +625,7 @@ drill_mid_scan() {
         record D3_MIDSCAN FAIL "the long-running scan never showed up as an active backend"
         return
     fi
-    sleep 0.7 # ~40% into the ~1.6s forced-full-fraction scan.
+    sleep "$(awk -v ms="$scan_ms" 'BEGIN { printf "%.2f", ms * 0.3 / 1000 }')"
     local mark; mark="$(log_mark)"
     crash_kill
     wait "$bgpid" 2>/dev/null
@@ -604,16 +641,19 @@ drill_mid_scan() {
         record D3_MIDSCAN FAIL "PANIC/ERROR after a crash mid-read (a read-only scan should never need WAL replay to matter)"
         return
     fi
+    if [ "$raced_ahead" -eq 1 ]; then
+        record D3_MIDSCAN MISSED "the scan finished before the kill"
+        return
+    fi
     if ! explain_uses_index "$table" "${table}_idx" "embedding <-> (SELECT embedding FROM $table WHERE id = 1)"; then
         record D3_MIDSCAN FAIL "index unusable after the mid-scan crash"
         return
     fi
     local recall; recall="$(recall_check "$table" 10 10 "$n")"
-    local note=""; [ "$raced_ahead" -eq 1 ] && note=" (race note: scan finished before the kill this run)"
     if recall_ok "$recall"; then
-        record D3_MIDSCAN PASS "index unharmed by a crash mid-read; recall@10=$recall$note"
+        record D3_MIDSCAN PASS "index unharmed by a crash mid-read; recall@10=$recall"
     else
-        record D3_MIDSCAN FAIL "post-crash recall too low: recall@10=$recall$note"
+        record D3_MIDSCAN FAIL "post-crash recall too low: recall@10=$recall"
     fi
 }
 
@@ -716,6 +756,11 @@ drill_unlogged() {
 # D5: kill mid-VACUUM's list-page sweep -- a torn sweep must still leave
 # every page valid (one GenericXLog record per page that actually changed).
 # ---------------------------------------------------------------------------
+# The records in the lists of index $1.
+listed_records() {
+    db -tAc "SELECT sum(n_records) FROM cubelet._debug_list_pages('$1')" | tail -n1
+}
+
 drill_vacuum_sweep() {
     record D5_VACUUM RUNNING "kill -9 mid-VACUUM sweep on a table with deletions"
     leg_precheck D5_VACUUM || return
@@ -727,36 +772,35 @@ drill_vacuum_sweep() {
         record D5_VACUUM FAIL "CREATE INDEX failed before the VACUUM drill could start"
         return
     fi
-    db -c "DELETE FROM $table WHERE id % 5 = 0"
+    # A fifth of every cluster (rows go to cluster 1 + id % 400), so every list page holds dead rows and is
+    # rewritten. Remainder 1 spares the rows the checks below query by.
+    db -c "DELETE FROM $table WHERE (id / $nclust) % 5 = 1"
     # Bound the post-kill recovery to the SWEEP's own WAL -- the thing this
     # leg actually tests. Without this, recovery replays the whole 200k-row
     # build first, which once outran the restart timeout and failed the leg spuriously.
     db -c "CHECKPOINT"
 
-    # The sweep is 850 pages of 26-byte records, over in a few milliseconds: no sleep lands in it. A cost delay
+    # The sweep is some 1,500 pages, over in a few milliseconds: no sleep lands in it. A cost delay
     # makes it last: with a dirty-page cost of 200 the sweep (`vacuum_delay_point` between list pages) sleeps
-    # 1 ms after every page it rewrites, about a second whatever the machine. A timing lever only, never a
-    # correctness knob.
+    # 1 ms after every page it rewrites, a second and a half whatever the machine. A timing lever only, never a
+    # correctness knob. It slows the heap scan and the primary key's sweep before ours as well: ours has begun
+    # once pg_stat_progress_vacuum counts the primary key as processed (PARALLEL 0: one index at a time).
     local outfile; outfile="$(mktemp)"
     PGOPTIONS='-c vacuum_cost_delay=1 -c vacuum_cost_page_dirty=200 -c vacuum_cost_limit=200' \
-        "$PSQL" -h "$SOCKDIR" -p "$PORT" -U "$PGUSER" -v ON_ERROR_STOP=1 -d "$DBNAME" -c "VACUUM $table" >"$outfile" 2>&1 &
-    local bgpid=$!
-    if ! wait_for_active_query "VACUUM $table" 200; then
-        kill "$bgpid" 2>/dev/null; wait "$bgpid" 2>/dev/null
-        record D5_VACUUM FAIL "VACUUM never showed up as an active backend"
-        return
-    fi
-    sleep 0.5 # ~half way into the ~1 s sweep (the cost delay above sets its length).
+        "$PSQL" -h "$SOCKDIR" -p "$PORT" -U "$PGUSER" -v ON_ERROR_STOP=1 -d "$DBNAME" -c "VACUUM (PARALLEL 0) $table" >"$outfile" 2>&1 &
+    local bgpid=$! sweeping=0
+    while kill -0 "$bgpid" 2>/dev/null; do
+        sweeping="$(db -tAc "SELECT count(*) FROM pg_stat_progress_vacuum
+            WHERE relid = '$table'::regclass AND phase = 'vacuuming indexes' AND indexes_processed = 1")"
+        [ "$sweeping" = 1 ] && break
+        sleep 0.02
+    done
+    [ "$sweeping" = 1 ] && sleep 0.5 # about a third of the way, whose WAL is mostly on disk.
     local mark; mark="$(log_mark)"
     crash_kill
     wait "$bgpid" 2>/dev/null
-    local raced_ahead=0
-    grep -q "^VACUUM$" "$outfile" && raced_ahead=1
+    local vacuum_out; vacuum_out="$(tr '\n' ' ' <"$outfile")"
     rm -f "$outfile"
-    if [ "$raced_ahead" -eq 1 ]; then
-        record D5_VACUUM SKIPPED "kill missed the window (the VACUUM finished first) -- rerun the drill for a mid-sweep kill"
-        return
-    fi
 
     if ! restart_instance; then
         record D5_VACUUM FAIL "instance did not come back up after the mid-VACUUM crash"
@@ -764,6 +808,18 @@ drill_vacuum_sweep() {
     fi
     if ! log_since_clean "$mark"; then
         record D5_VACUUM FAIL "PANIC/ERROR recovering from the mid-VACUUM crash"
+        return
+    fi
+    # Torn: some of the dead rows are off the lists, not all.
+    local listed live
+    listed="$(listed_records "${table}_idx")"
+    live="$(db -tAc "SELECT count(*) FROM $table" | tail -n1)"
+    if [ -z "$listed" ] || [ "$listed" -lt "$live" ]; then
+        record D5_VACUUM FAIL "the lists hold ${listed:-no} records after the crash, fewer than the $live live rows"
+        return
+    fi
+    if [ "$listed" -eq "$live" ] || [ "$listed" -ge "$n" ]; then
+        record D5_VACUUM MISSED "the lists hold $listed records after the crash, of $live live and $n indexed rows; VACUUM said: ${vacuum_out:-nothing}"
         return
     fi
 
@@ -786,84 +842,156 @@ drill_vacuum_sweep() {
         record D5_VACUUM FAIL "re-VACUUM after the crash did not complete"
         return
     fi
+    local swept; swept="$(listed_records "${table}_idx")"
+    if [ "$swept" != "$live" ]; then
+        record D5_VACUUM FAIL "the re-VACUUM left $swept records in the lists for $live live rows"
+        return
+    fi
     local recall; recall="$(recall_check "$table" 10 10 "$n")"
     if recall_ok "$recall"; then
-        record D5_VACUUM PASS "mid-sweep crash left valid pages (pre-re-VACUUM scans already worked); re-VACUUM completed; recall@10=$recall"
+        record D5_VACUUM PASS "a crash with $((listed - live)) of $((n - live)) dead rows still listed left valid pages (pre-re-VACUUM scans already worked); re-VACUUM completed; recall@10=$recall"
     else
         record D5_VACUUM FAIL "post-recovery recall too low: recall@10=$recall"
     fi
 }
 
 # ---------------------------------------------------------------------------
-# D6: streaming-replica smoke -- nice-to-have (SKIP with reason if setup
-# exceeds ~30min). SKIPs cleanly on any setup hiccup rather than
-# spending the budget debugging replication plumbing unrelated to the engine.
+# D6: replay of what VACUUM and recalibration write -- on a hot standby, then
+# on the primary itself after a kill. The index is built with just under 1,000
+# lists, so that the splits take it past the count from which VACUUM groups
+# the lists. The standby starts from a base backup taken before all that: the
+# changes reach it as WAL only.
 # ---------------------------------------------------------------------------
-drill_replica_smoke() {
-    record D6_REPLICA RUNNING "pg_basebackup + hot standby smoke"
-    leg_precheck D6_REPLICA || return
-    local table=crash2 # reuse D2's already-built, already-verified fixture
+REP_PGDATA=/tmp/pg_cubelet_crash_replica_pgdata
+REP_SOCK=/tmp/pg_cubelet_crash_replica_sock
+REP_PORT=""
 
-    if [ "$(db -tAc "SELECT count(*) FROM pg_class WHERE relname = '${table}_idx'" | tail -n1)" != "1" ]; then
-        record D6_REPLICA SKIPPED "prerequisite table/index from D2 isn't in a good state"
+rep() { "$PSQL" -h "$REP_SOCK" -p "$REP_PORT" -U "$PGUSER" -v ON_ERROR_STOP=1 -d "$DBNAME" "$@"; }
+
+stop_replica() {
+    [ -f "$REP_PGDATA/postmaster.pid" ] && "$PG_CTL" -D "$REP_PGDATA" -m immediate -w stop >/dev/null 2>&1
+    rm -rf "$REP_PGDATA" "$REP_SOCK" "$REP_LOG"
+}
+
+# What must be the same wherever the WAL was replayed, by `$1` (db or rep): every list page with its TIDs, the
+# calibration, and the answers to ten rows' own vectors.
+index_state() {
+    local run="$1" table="$2"
+    "$run" -tA <<SQL 2>&1 | grep -v '^SET$'
+SET enable_seqscan = off;
+SELECT count(*), sum(n_records),
+       md5(string_agg(concat_ws(':', list_idx, blkno, next_blkno, tids::text), ';' ORDER BY list_idx, blkno))
+FROM cubelet._debug_list_pages('${table}_idx');
+SELECT * FROM cubelet.index_calibration('${table}_idx');
+SELECT p.id, (SELECT string_agg(s.id::text, ',')
+              FROM (SELECT id FROM $table ORDER BY embedding <-> p.embedding LIMIT 10) s)
+FROM $table p WHERE p.id IN (1, 5001, 10001, 20001, 30001, 40001, 50001, 50002, 60001, 69998) ORDER BY p.id;
+SQL
+}
+
+drill_replica() {
+    drill_replica_legs
+    stop_replica
+}
+
+drill_replica_legs() {
+    record D6_REPLICA RUNNING "splits, groups, sweeps and a recalibration replayed on a hot standby and after a kill -9"
+    leg_precheck D6_REPLICA || return
+    local table=crash6 n=50000 dim=64 nclust=400
+
+    db -c "DROP TABLE IF EXISTS $table, ${table}_centers CASCADE" >/dev/null
+    gen_clustered_table "$table" "$n" "$dim" "$nclust"
+    if ! db -c "CREATE INDEX ${table}_idx ON $table USING cubelet (embedding vector_l2_ops) WITH (seed = 17, n_lists = 990)"; then
+        record D6_REPLICA FAIL "CREATE INDEX failed before the drill could start"
         return
     fi
 
-    local rep_pgdata=/tmp/pg_cubelet_crash_replica_pgdata
-    local rep_sock=/tmp/pg_cubelet_crash_replica_sock
-    local rep_log=/tmp/pg_cubelet_crash_replica_server.log
-    rm -rf "$rep_pgdata" "$rep_sock"
-    mkdir -p "$rep_sock"
-
-    if ! "$PG_BASEBACKUP" -h "$SOCKDIR" -p "$PORT" -U "$PGUSER" -D "$rep_pgdata" -Fp -Xstream -R -c fast \
+    stop_replica
+    mkdir -p "$REP_SOCK"
+    if ! "$PG_BASEBACKUP" -h "$SOCKDIR" -p "$PORT" -U "$PGUSER" -D "$REP_PGDATA" -Fp -Xstream -R -c fast \
         >/tmp/pg_cubelet_crash_basebackup.log 2>&1
     then
-        record D6_REPLICA SKIPPED "pg_basebackup failed: $(tail -3 /tmp/pg_cubelet_crash_basebackup.log | tr '\n' ' ')"
-        rm -rf "$rep_pgdata" "$rep_sock"
+        record D6_REPLICA FAIL "pg_basebackup failed: $(tail -3 /tmp/pg_cubelet_crash_basebackup.log | tr '\n' ' ')"
         return
     fi
-
-    local rep_port; rep_port="$(free_port)"
-    touch "$rep_pgdata/standby.signal"
-    cat >>"$rep_pgdata/postgresql.conf" <<CONF
-port = $rep_port
-unix_socket_directories = '$rep_sock'
+    REP_PORT="$(free_port)"
+    cat >>"$REP_PGDATA/postgresql.conf" <<CONF
+port = $REP_PORT
+unix_socket_directories = '$REP_SOCK'
 listen_addresses = 'localhost'
 primary_conninfo = 'host=$SOCKDIR port=$PORT user=$PGUSER'
 CONF
-
-    if ! "$PG_CTL" -D "$rep_pgdata" -l "$rep_log" -w start >/dev/null 2>&1; then
-        record D6_REPLICA SKIPPED "standby did not start: $(tail -5 "$rep_log" 2>/dev/null | tr '\n' ' ')"
-        rm -rf "$rep_pgdata" "$rep_sock"
+    # -w: until it accepts connections, so a hot standby.
+    if ! "$PG_CTL" -D "$REP_PGDATA" -l "$REP_LOG" -w -t 120 start >/dev/null 2>&1; then
+        record D6_REPLICA FAIL "standby did not start: $(tail -5 "$REP_LOG" 2>/dev/null | tr '\n' ' ')"
         return
     fi
 
-    local tries=0
-    until "$PSQL" -h "$rep_sock" -p "$rep_port" -U "$PGUSER" -d "$DBNAME" -c 'SELECT 1' >/dev/null 2>&1; do
+    # 1,000 rows more for each of 20 clusters, whose lists hold some 50 rows each.
+    local before mark; before="$(index_state db "$table")"; mark="$(log_mark)"
+    if ! db -c "INSERT INTO $table (id, embedding)
+                SELECT gs, (ARRAY(SELECT (e + (random() - 0.5) * 0.5)::real
+                                  FROM unnest(c.v::real[]) WITH ORDINALITY AS u(e, ord) ORDER BY ord))::vector
+                FROM generate_series($((n + 1)), $((n + 20000))) gs JOIN ${table}_centers c ON c.c = 1 + (gs % 20)" \
+        || ! db -c "VACUUM $table" \
+        || ! db -c "DELETE FROM $table WHERE id % 7 = 3" \
+        || ! db -c "VACUUM $table" \
+        || ! db -c "SELECT * FROM cubelet.recalibrate('${table}_idx')"
+    then
+        record D6_REPLICA FAIL "the changes to replay failed on the primary"
+        return
+    fi
+    local split_log; split_log="$(tail -n "+$((mark + 1))" "$SERVER_LOG" | grep 'lists split' || true)"
+    if ! [[ $split_log =~ \ [1-9][0-9]*\ lists\ split && $split_log == *"new groups"* ]]; then
+        record D6_REPLICA FAIL "VACUUM did not both split and group the lists, so there is nothing to replay: ${split_log:-it logged nothing}"
+        return
+    fi
+    if ! explain_uses_index "$table" "${table}_idx" "embedding <-> (SELECT embedding FROM $table WHERE id = 1)"; then
+        record D6_REPLICA FAIL "the index is not chosen by the planner"
+        return
+    fi
+
+    local lsn tries=0
+    # Not the flush LSN: the recalibration's commit has no xid, so nothing waits for its flush.
+    lsn="$(db -tAc "SELECT pg_current_wal_insert_lsn()")"
+    until [ "$(rep -tAc "SELECT pg_last_wal_replay_lsn() >= '$lsn'" 2>/dev/null)" = t ]; do
         tries=$((tries + 1))
-        if [ "$tries" -ge 60 ]; then
-            record D6_REPLICA SKIPPED "standby never accepted connections within 30s"
-            "$PG_CTL" -D "$rep_pgdata" -m immediate stop >/dev/null 2>&1
-            rm -rf "$rep_pgdata" "$rep_sock"
+        if [ "$tries" -ge 240 ]; then
+            record D6_REPLICA FAIL "the standby did not replay up to $lsn in 60 s: $(tail -5 "$REP_LOG" | tr '\n' ' ')"
             return
         fi
-        sleep 0.5
+        sleep 0.25
     done
-
-    local q="SET enable_seqscan = off; SET cubelet.am_enabled = on; \
-        SELECT string_agg(id::text, ',') FROM (SELECT id FROM $table ORDER BY embedding <-> (SELECT embedding FROM $table WHERE id = 1) LIMIT 10) s"
-    local primary_ids replica_ids
-    primary_ids="$(db -tAc "$q" | tail -n1)"
-    replica_ids="$("$PSQL" -h "$rep_sock" -p "$rep_port" -U "$PGUSER" -d "$DBNAME" -tAc "$q" | tail -n1)"
-
-    "$PG_CTL" -D "$rep_pgdata" -m fast -w stop >/dev/null 2>&1
-    rm -rf "$rep_pgdata" "$rep_sock" "$rep_log"
-
-    if [ -n "$primary_ids" ] && [ "$primary_ids" = "$replica_ids" ]; then
-        record D6_REPLICA PASS "standby from pg_basebackup served an identical index scan: [$primary_ids]"
-    else
-        record D6_REPLICA FAIL "standby's scan diverged: primary=[$primary_ids] replica=[$replica_ids]"
+    local primary standby
+    primary="$(index_state db "$table")"
+    standby="$(index_state rep "$table")"
+    if [ -z "$primary" ] || [ "$primary" = "$before" ] || [[ $primary == *ERROR:* ]]; then
+        record D6_REPLICA FAIL "the primary's index did not change, or cannot be read: $(echo "$primary" | head -3 | tr '\n' ' ')"
+        return
     fi
+    if [ "$primary" != "$standby" ]; then
+        record D6_REPLICA FAIL "the standby's index differs: $(diff <(echo "$primary") <(echo "$standby") | head -6 | tr '\n' ' ')"
+        return
+    fi
+
+    # No checkpoint since the base backup's: all of it is replayed here too.
+    mark="$(log_mark)"
+    crash_kill
+    if ! restart_instance; then
+        record D6_REPLICA FAIL "instance did not come back up after the crash"
+        return
+    fi
+    if ! log_since_clean "$mark"; then
+        record D6_REPLICA FAIL "PANIC/ERROR replaying the splits, groups and recalibration"
+        return
+    fi
+    local replayed; replayed="$(index_state db "$table")"
+    if [ "$primary" != "$replayed" ]; then
+        record D6_REPLICA FAIL "the index differs after the replay: $(diff <(echo "$primary") <(echo "$replayed") | head -6 | tr '\n' ' ')"
+        return
+    fi
+
+    record D6_REPLICA PASS "lists, answers and calibration equal on the standby and after a kill -9, past $(echo "$split_log" | head -1 | grep -oE '[0-9]+ lists split')"
 }
 
 # ---------------------------------------------------------------------------
@@ -922,7 +1050,20 @@ drill_insert_batch() {
         record D7_INSERT FAIL "the INSERT batch never showed up as an active backend"
         return
     fi
-    sleep 2 # partway into the multi-second batch -- a committed prefix + a live tail.
+    # Partway into the multi-second batch: a committed prefix, seen here so that none after the crash is a loss,
+    # and a live tail.
+    local tries=0
+    until [ "$(db -tAc "SELECT count(*) > 0 FROM $table WHERE id > $n")" = t ]; do
+        tries=$((tries + 1))
+        if [ "$tries" -ge 100 ]; then
+            kill "$bgpid" 2>/dev/null; wait "$bgpid" 2>/dev/null
+            record D7_INSERT FAIL "the INSERT batch committed nothing: $(tail -3 "$outfile" | tr '\n' ' ')"
+            rm -f "$sqlfile" "$outfile"
+            return
+        fi
+        sleep 0.05
+    done
+    sleep 2
     local mark; mark="$(log_mark)"
     crash_kill
     wait "$bgpid" 2>/dev/null
@@ -939,12 +1080,14 @@ drill_insert_batch() {
 
     local committed
     committed="$(db -tAc "SELECT count(*) FROM $table WHERE id > $n" | tail -n1)"
-    local race=""
-    if [ "$committed" = "0" ]; then
-        record D7_INSERT FAIL "no committed inserts survived -- the kill landed before the first commit (widen the window) or committed inserts were lost"
+    if [ "$committed" = 0 ]; then
+        record D7_INSERT FAIL "no committed insert survived the crash"
         return
     fi
-    [ "$committed" = "$n_insert" ] && race=" (race note: the whole batch committed before the kill this run)"
+    if [ "$committed" = "$n_insert" ]; then
+        record D7_INSERT MISSED "all $n_insert inserts had committed before the kill"
+        return
+    fi
 
     if ! explain_uses_index "$table" "${table}_idx" "embedding <-> (SELECT embedding FROM $table WHERE id = 1)"; then
         record D7_INSERT FAIL "index unusable after the mid-insert crash"
@@ -1003,9 +1146,9 @@ drill_insert_batch() {
     fi
     local recall; recall="$(recall_check "$table" 10 10 "$n")"
     if recall_ok "$recall"; then
-        record D7_INSERT PASS "committed prefix $committed/$n_insert replayed into the index (ALL committed ctids chain-resident + 5/5 sampled self-findable); no uncommitted leak served; post-crash VACUUM + scans OK; CIC rejection verified; recall@10=$recall$race"
+        record D7_INSERT PASS "committed prefix $committed/$n_insert replayed into the index (ALL committed ctids chain-resident + 5/5 sampled self-findable); no uncommitted leak served; post-crash VACUUM + scans OK; CIC rejection verified; recall@10=$recall"
     else
-        record D7_INSERT FAIL "post-recovery recall too low: recall@10=$recall$race"
+        record D7_INSERT FAIL "post-recovery recall too low: recall@10=$recall"
     fi
 }
 
@@ -1107,13 +1250,13 @@ drill_concurrent_inserts() {
 # Run all eight legs. Each is independent (its own table/index), so one
 # leg's failure never blocks the rest -- the report is the deliverable.
 # ---------------------------------------------------------------------------
-drill_ambuild
-drill_post_build_crash
-drill_mid_scan
-drill_unlogged
-drill_vacuum_sweep
-drill_replica_smoke
-drill_insert_batch
-drill_concurrent_inserts
+run_leg D1_AMBUILD drill_ambuild
+run_leg D2_POST_BUILD drill_post_build_crash
+run_leg D3_MIDSCAN drill_mid_scan
+run_leg D4_UNLOGGED drill_unlogged
+run_leg D5_VACUUM drill_vacuum_sweep
+run_leg D6_REPLICA drill_replica
+run_leg D7_INSERT drill_insert_batch
+run_leg D8_CONCURRENT drill_concurrent_inserts
 
 echo "== all legs complete; handing off to teardown (EXIT trap) ==" >&2

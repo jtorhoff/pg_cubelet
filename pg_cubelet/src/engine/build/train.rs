@@ -10,7 +10,6 @@ use crate::engine::{
     kmeans::{self, KMeans, TrainConfig},
     metric::Metric,
     pages::Packed,
-    rebuild::Rebuild,
     rows::{Fit, Held, Sample},
     sorter::SampleRows,
     source::{HeldRows, Sampler, SpillSink},
@@ -25,7 +24,7 @@ use super::{
     memory::Batches,
     phases::{Phase, Phases, SCAN_SAMPLE_ROWS},
     report::{
-        Shortfall, report_fallback, report_short_count,
+        Shortfall, report_no_rows, report_short_count,
         report_short_memory,
     },
 };
@@ -44,7 +43,45 @@ pub(super) fn train(
     } else {
         sample_and_train(ctx, counted, plan, held, phases)
     };
+
+    let fell_flat = km.is_none() && !plan.planned_flat;
+
+    trained(ctx, counted, km, found, fell_flat)
+}
+
+/// What a build planned with lists writes a flat index with.
+pub(super) fn fallen_flat(
+    ctx: &BuildCtx,
+    counted: &Counted,
+) -> Trained {
+    trained(ctx, counted, None, Vec::new(), true)
+}
+
+/// The threshold to store for a cosine index that fell flat, and
+/// would each time while nearly all of the table's `rows` have a
+/// zero vector: a tenth of those the build read, so that the inserts
+/// between two such rebuilds are in proportion to what one reads. By
+/// the rows the index holds it could be due after every insert.
+fn fallen_threshold(
+    small_n_threshold: u32,
+    rows: u64,
+) -> u32 {
+    let tenth = u32::try_from(rows / 10).unwrap_or(u32::MAX);
+
+    small_n_threshold.max(tenth)
+}
+
+/// `km`'s lists in their groups, as the pages hold them; `None` for
+/// a flat index. `fell_flat`: it was planned with lists.
+fn trained(
+    ctx: &BuildCtx,
+    counted: &Counted,
+    km: Option<KMeans>,
+    found: Vec<(calibrate::Tid, Vec<f32>)>,
+    fell_flat: bool,
+) -> Trained {
     let is_flat = km.is_none();
+    let threshold = ctx.opts.small_n_threshold;
     let mut km = km.unwrap_or_else(|| KMeans {
         centroids: vec![vec![0.0; ctx.dim_n]],
     });
@@ -59,6 +96,13 @@ pub(super) fn train(
         centers,
         found,
         is_flat,
+        small_n_threshold: if fell_flat
+            && ctx.metric == Metric::Cosine
+        {
+            fallen_threshold(threshold, counted.rows)
+        } else {
+            threshold
+        },
     }
 }
 
@@ -135,7 +179,8 @@ fn sample_and_train(
     };
     let unit = ctx.metric == Metric::Cosine;
     let mut sampler =
-        Sampler::new(places, query_rows, fit, empty, unit);
+        Sampler::new(places, query_rows, fit, empty, unit)
+            .with_spares(seen, ctx.seed);
     let mut later = LaterBatches::new(ctx.memory.spill());
     fill_sampler(
         ctx,
@@ -162,23 +207,9 @@ fn sample_and_train(
     let mut next = |batch: &mut Sample| later.next(batch, batch_rows);
     // A first batch that lost its every row leaves the next first.
     if sample.rows() == 0 && !next(&mut sample) {
-        // A concurrent build's table lost every row.
-        let lost = if plan.drawn.is_some() {
-            ", and calibration_queries is not used"
-        } else {
-            ""
-        };
-        report_fallback(
-            format!(
-                "pg_cubelet: the index is flat: the {seen} live \
-                 rows counted were gone when the build sampled \
-                 them{lost}"
-            ),
-            format!(
-                "once the table has its rows: {}",
-                Rebuild::of(ctx.idx).reindex()
-            ),
-        );
+        // A concurrent build's table lost every row, or a cosine
+        // index's holds none but zero vectors.
+        report_no_rows(ctx, plan, seen as u64, "sampled");
 
         return (None, found);
     }
@@ -395,4 +426,17 @@ fn fill_sampler(
         Some(chosen) => ctx.scan_chosen(chosen, &mut each),
     }
     phases.report_rows(offered as u64);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fallen_threshold;
+
+    #[test]
+    fn a_fallen_flat_index_waits_for_a_tenth_of_what_it_read() {
+        assert_eq!(fallen_threshold(1, 2_000_000), 200_000);
+        assert_eq!(fallen_threshold(1_000, 5_000), 1_000);
+        assert_eq!(fallen_threshold(0, 9), 0);
+        assert_eq!(fallen_threshold(1, u64::MAX), u32::MAX);
+    }
 }

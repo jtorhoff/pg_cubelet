@@ -240,6 +240,9 @@ pub(crate) struct MetaPage {
     pub(crate) code_bits: u32,
     /// The `rescore_multiplier` reloption as given: `0` = not set.
     pub(crate) rescore_multiplier: u32,
+    /// The reloption at the build, which it was built flat under; of
+    /// a cosine index that fell flat at least a tenth of the table's
+    /// rows (`engine::build`).
     pub(crate) small_n_threshold: u32,
     /// What the build's calibration found (`engine::calibrate`), or
     /// `engine::recalibrate` since: the probe count for
@@ -1047,8 +1050,8 @@ fn too_few_live_in(payload: &Payload) -> bool {
         == Fallback::TooFewLive
 }
 
-/// The rows of an index built flat ([`MetaPage::built_flat`]) and the
-/// `small_n_threshold` it was built under.
+/// The rows of an index built flat ([`MetaPage::built_flat`]) and its
+/// [`MetaPage::small_n_threshold`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FlatRows {
     pub built: u32,

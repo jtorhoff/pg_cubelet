@@ -612,7 +612,8 @@ fn native_prune_gucs_default_on_and_validate() {
 /// after farther rows (and `strict_order` would drop them).
 /// Behind a 1 % and a 10 % key it rescores the same rows and
 /// returns the same ids with `scan_prune` on as
-/// off, and fills `LIMIT 100` either way.
+/// off, and fills `LIMIT 100` either way. `auto`, whose first batch
+/// does stop early, shows that these batches are large enough to.
 #[pg_test]
 fn native_prune_iterative_scan_fills_limit_100_with_the_ids_of_the_unpruned_scan()
  {
@@ -639,8 +640,7 @@ fn native_prune_iterative_scan_fills_limit_100_with_the_ids_of_the_unpruned_scan
         .expect("force mode H");
     Spi::run("SET cubelet.scan_fraction = 0.1")
         .expect("a small first batch");
-    set_iterative_scan("relaxed_order");
-    rq_set_pool(30);
+    rq_set_pool(2);
     rq_assert_uses_index(
         table,
         RQ_L2,
@@ -648,8 +648,28 @@ fn native_prune_iterative_scan_fills_limit_100_with_the_ids_of_the_unpruned_scan
         &queries[0],
     );
     Spi::run("SET enable_seqscan = OFF").expect("index scans only");
+    set_iterative_scan("auto");
+    let first_batch = |on: bool| {
+        rq_prune(on);
+        rq_ids(&rq_query_sql(
+            table,
+            RQ_L2,
+            "WHERE tenant = 8",
+            &queries[0],
+            10,
+        ));
 
-    for (key, share) in [(7, "1 %"), (8, "10 %")] {
+        scan_stats().rescored
+    };
+    let (pruned, whole) = (first_batch(true), first_batch(false));
+    assert!(pruned < whole, "premise: {pruned} of {whole}");
+
+    for (order, key, share) in [
+        ("relaxed_order", 7, "1 %"),
+        ("relaxed_order", 8, "10 %"),
+        ("strict_order", 8, "10 %"),
+    ] {
+        set_iterative_scan(order);
         let where_sql = format_sql("WHERE tenant = %L", &[&key]);
         let run = |on: bool| -> Vec<(Vec<i64>, i64)> {
             rq_prune(on);

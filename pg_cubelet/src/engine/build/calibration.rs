@@ -12,6 +12,7 @@ use crate::engine::{
     calibrate,
     calibration_queries::{self, Drawn, Purpose},
     metapage::{self, Fallback, QueriesSource},
+    metric::Metric,
     options::ASSUMED_TOP_K,
     rebuild::Rebuild,
 };
@@ -246,7 +247,7 @@ fn fallback(
     }
     // SAFETY: plain backend state.
     let block = unsafe { pg_sys::IsTransactionBlock() };
-    let hint = vacuum_hint(
+    let mut hint = vacuum_hint(
         block,
         &ctx.idx.table_sql_name(),
         &Rebuild::of(ctx.idx).reindex(),
@@ -262,13 +263,25 @@ fn fallback(
             calibrate::MIN_ROWS
         )
     } else {
+        let and_not_zero = if ctx.metric == Metric::Cosine {
+            " and not zero vectors"
+        } else {
+            ""
+        };
+        if ctx.metric == Metric::Cosine {
+            hint.push_str(
+                ". VACUUM does not help where most of the rows \
+                 have a zero vector: give them another first",
+            );
+        }
         format!(
             "pg_cubelet: not calibrated: {} of {} sample rows \
-             were still live when the build read them, {} \
+             were still live{} when the build read them, {} \
              needed, and the index takes the uncalibrated \
              defaults",
             queries.len(),
             calibrate::sample_size(live as usize),
+            and_not_zero,
             calibrate::MIN_SAMPLES
         )
     };

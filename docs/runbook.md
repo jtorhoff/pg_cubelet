@@ -30,7 +30,7 @@ stays NULL (it cannot be tested: the server log says why), or `cubelet.doctor()`
 its threshold is no symptom: the worker rebuilds it only into lists, see [Index
 maintenance](#index-maintenance). Nor is one whose `debt` is past its threshold: the worker warns of it and
 leaves the `REINDEX` to you. Nor is an index with a `retry_after`: it waits until then, as another transaction
-was in the way of a rebuild on its table, see [How long a rebuild waits](#how-long-a-rebuild-waits).)
+was in the way of a rebuild on its table, or as its own rebuilds were cut off (`last_error` says which), see [How long a rebuild waits](#how-long-a-rebuild-waits).)
 Checklist, in order:
 
 1. **Preloaded?** `SHOW shared_preload_libraries;` must include `pg_cubelet`. Not there → add it and
@@ -79,8 +79,8 @@ An upgrade is install, restart, `ALTER EXTENSION pg_cubelet UPDATE` ([steps](#up
 A preloaded library keeps its code until Postgres restarts, and a worker must not run maintenance with code
 that does not match the catalog. Every round the worker compares its compiled version with
 `pg_extension.extversion`; while they differ it skips the whole round, naps, and logs one WARNING per
-database: `pg_cubelet worker 0.2.0 idle: extension is 0.1.0 — restart Postgres to load the new
-worker`.
+database: `pg_cubelet worker 0.2.0 idle: extension is 0.1.0 — run ALTER EXTENSION pg_cubelet UPDATE if the
+worker's version is the newer, else restart Postgres to load the new library`.
 
 ```sql
 SELECT * FROM cubelet.worker_version();   -- compiled | installed | idle
@@ -88,9 +88,8 @@ SELECT * FROM cubelet.worker_version();   -- compiled | installed | idle
 
 `idle = true`, and which way the versions differ says what is missing:
 
-- `compiled` newer than `installed`: the normal state between the restart and the update (the WARNING
-  still says "restart", but the restart is done). Run the `ALTER EXTENSION`; the worker resumes within a
-  naptime.
+- `compiled` newer than `installed`: the normal state between the restart and the update. Run the
+  `ALTER EXTENSION`; the worker resumes within a naptime.
 - `compiled` older than `installed`: the update ran before the restart, or the old library file is still in
   place. Restart Postgres, with the new file installed.
 
@@ -125,7 +124,7 @@ SELECT * FROM cubelet.index_calibration('items_idx');
 -- nprobe | pool | calib_nprobe | calib_pool | calib_recall | calib_samples | target_recall | calib_reached | queries_source | queries_count | calib_fallback
 ```
 
-- `nprobe` and `pool` are what an unfiltered scan uses (`SET cubelet.scan_fraction` and `cubelet.rescore_multiplier` override them per session). `calib_samples = 0` on a clustered index means the build measured nothing and the fallback defaults apply, `ceil(4 x sqrt(n_lists))` lists and 1,000 rows. `calib_fallback` says why: `NULL` for a table under 500 rows; `too_few_live` for a clustered table of 500 rows or more with fewer than 500 live, or a concurrent build that found fewer than 50 of its sample rows still live. `VACUUM` and `REINDEX` fix the latter. A flat index scans exactly and shows `NULL`s; once `VACUUM` has split its list it shows the fallback defaults with `calib_samples = 0`, at any size, until it is rebuilt.
+- `nprobe` and `pool` are what an unfiltered scan uses (`SET cubelet.scan_fraction` and `cubelet.rescore_multiplier` override them per session). `calib_samples = 0` on a clustered index means the build measured nothing and the fallback defaults apply, `ceil(4 x sqrt(n_lists))` lists and 1,000 rows. `calib_fallback` says why: `NULL` for a table under 500 rows; `too_few_live` for a clustered table of 500 rows or more with fewer than 500 live, or a build that found fewer than 50 of its sample rows fit to be queries: still live (a concurrent build's table can lose them) and, for a cosine index, with a vector that is not zero. `VACUUM` and `REINDEX` fix it, unless most vectors are zero: give those rows others first. A flat index scans exactly and shows `NULL`s; once `VACUUM` has split its list it shows the fallback defaults with `calib_samples = 0`, at any size, until it is rebuilt.
 - `calib_reached = f` means no pair on the grid reached the target (the NOTICE said so) and the cheapest pair near the best recall was kept, which on data with no cluster structure can be a near-exhaustive scan. Lower `target_recall` to trade recall for speed, unset a `rescore_multiplier` that pins the pool too low, or raise `n_lists`.
 - By default the sample is rows of the table (each left out of its own search), so the numbers describe queries that look like the rows; for a query set unlike the data, [calibrate on real queries](#calibrate-with-real-queries) instead. A query set unlike the data (question embeddings against passage embeddings, queries concentrated on a few tenants) can land below the target: on wiki_dpr rows read 0.01 to 0.04 above held-out queries, and the build's 0.01 offset covers a part of that. Measure recall@10 of real queries against the exact answers (the same query with `SET cubelet.am_enabled = off`), sweep `cubelet.scan_fraction` and `cubelet.rescore_multiplier` with `SET`, then pin the pool in the index with `ALTER INDEX items_idx SET (rescore_multiplier = 5)` and `REINDEX` (the build calibrates the probe count for that pool), or raise `target_recall` until the measured recall is where you want it.
 - A query the first batch cannot fill (a `LIMIT` above the pool, a selective `WHERE` the index cannot push) goes on under `cubelet.iterative_scan = auto`, up to `cubelet.max_scan_tuples` rescored rows: watch `capped` in `cubelet.last_scan_stats()`; `SET cubelet.iterative_scan = off` returns the whole rescored pool and nothing more (the early stop, `cubelet.scan_prune`, is `auto`'s first batch only).
@@ -244,7 +243,8 @@ and does one of these:
 - **It rebuilds an index that has grown past a size** of `cubelet.auto_rebuild_at`, by default 100,000 and
   1,000,000 rows, searched or not: once a size, and only if the index has at least twice the rows of its last
   build. It counts by the index and by the table's statistics, whichever is less, so rows deleted since do not
-  count once the table is analyzed.
+  count once the table is analyzed. Whether an index is too large for it goes by the column's statistics alone, if
+  it has any: a rebuild reads every vector of the table, those too that a cosine index leaves out as zero.
 - **It rebuilds a flat index that has outgrown its `small_n_threshold`** (at 2,000 rows by default, see below).
 - **It warns of any other index that is due**, once in the server log with the `REINDEX` to run, and again each
   time its debt has doubled: one whose `debt` has reached its `debt_threshold`, and one that has grown as above
@@ -309,7 +309,7 @@ report, and the first round after charges the searches made meanwhile. What the 
 - **Known limitation: its rebuilds do run that code.** A rebuild reads whatever `calibration_queries` names, as
   the table's owner and with no time limit, so a view that is slow, never ends or ends the session holds up or
   stops maintenance of every index in the database. Name a table or a materialized view. To get out of it, set
-  `cubelet.auto_maintain = off` (a respawned worker would start over), end the worker with
+  `cubelet.auto_maintain = off` (a respawned worker would try once more), end the worker with
   `pg_terminate_backend`, `ALTER INDEX .. RESET (calibration_queries)`, and turn it on again.
 - **If queries that its earlier tests read cannot be read**, it keeps the last reading and tests again after as
   many searches; the second time in a row it tests on rows of the table. Queries it never read it replaces with
@@ -359,7 +359,9 @@ A rebuild that leaves a flat index flat changes nothing, and an index built flat
 or not: its growth decides. So the worker rebuilds a scheduled flat index, whatever its `debt_threshold`, by the
 same two counts: only once inserts have grown it to twice its `small_n_threshold`, and not while the table's
 statistics say the rebuild would stay flat (a table without statistics goes by the index's own count).
-`cubelet.maintenance_status()` shows no debt for it.
+`cubelet.maintenance_status()` shows no debt for it. A cosine index whose table has almost only zero vectors is
+built flat whatever its threshold, by a build that reads the whole table: its next rebuild waits until it holds
+a fifth of the rows the table had, if that is more than twice the threshold.
 
 A scheduled index of a format this build does not read (a development build's, or a newer release's after a
 downgrade) fails its attempt each round until it parks; the worker does not rebuild it, so `REINDEX INDEX` it
@@ -441,6 +443,14 @@ worker starts none.
 
 A rebuild that gave up may leave its copy, if the same transaction reads the table: the next attempt drops that
 first, and fails without building another if it cannot, as `last_error` in `cubelet.maintenance_status()` says.
+
+**A rebuild that ends with its worker or the server** (a crash, the kernel's OOM killer, a shutdown,
+`pg_terminate_backend`) records nothing itself. The next round finds that it had begun and counts a failed
+attempt, whose `last_error` begins `its last rebuild was cut off`. The first in a row it tries again at once, as a
+shutdown is no fault of the index's. From the second on the rebuild waits, 20 minutes, then 40 and so on, and parks
+at `cubelet.maintenance_max_attempts`: a rebuild that takes the server down does not do so in every round. If the
+server log shows that it did, lower `cubelet.build_work_mem` for the worker (`ALTER DATABASE .. SET`, then
+`pg_terminate_backend` it: the one that runs keeps the old value) before you unpark the schedule.
 
 Where transactions run for longer than 10 minutes as a rule, let the rebuilds wait longer:
 `ALTER DATABASE app SET lock_timeout = '1h'`. It holds for every new session of that database, and for the
@@ -548,7 +558,7 @@ A changed function signature or default lives in the catalog, so it takes effect
 
 **A native index of an older on-disk format keeps working.** A release that changes the format reads and writes every format a release wrote, as Postgres's btree and GIN do (pg_cubelet writes format 3 and has never written another): the update needs no `REINDEX`. Its changelog says what a `REINDEX INDEX CONCURRENTLY` gains, if anything.
 
-**An index a development build wrote with another format or page layout is refused from the restart until `REINDEX`** (no release wrote one): a query it could serve, an `INSERT` into its table and a `VACUUM` (autovacuum too) that has dead rows to remove fail (one that has none goes on with a WARNING, `list maintenance stopped`) with `pg_cubelet: index metapage has unknown version N` (the metapage layout of an older development build) or `pg_cubelet index '...' has format version 3 with page layout N (this build reads layout 4): REINDEX it` (SQLSTATE 55000 both), and `cubelet.index_format()` says `readable = false`. `cubelet.doctor()`'s `index_format` row lists them; `REINDEX INDEX` each (about 4 minutes per million 768-d rows, blocking writes; `REINDEX INDEX CONCURRENTLY` lets them go on).
+**An index a development build wrote with another format or page layout is refused from the restart until `REINDEX`** (no release wrote one): a query it could serve, an `INSERT` into its table and a `VACUUM` (autovacuum too) that has dead rows to remove fail (one that has none goes on with a WARNING, `list maintenance stopped`) with `pg_cubelet: index metapage has unknown version N` (the metapage layout of an older development build) or `pg_cubelet index '...' has format version 3 with page layout N (this build reads layout 4): REINDEX it` (SQLSTATE 55000 both), and `cubelet.index_format()` says `readable = false`. `cubelet.doctor()`'s `index_format` row lists them; `REINDEX INDEX` each (about 4 minutes per million 768-d rows, blocking writes). `REINDEX INDEX CONCURRENTLY` lets the table's other writes go on, but not an `INSERT` of a row with a vector, or an `UPDATE` that adds index entries: Postgres keeps writing to the old index until the new one replaces it, so they fail as before. To take writes at once, `DROP INDEX` and `CREATE INDEX CONCURRENTLY`; searches are sequential scans meanwhile.
 
 Do not update before the restart. With `pg_cubelet` in `shared_preload_libraries` the session still has the old library mapped, so a release that adds a function fails to update (`could not find function "..._wrapper" in file ".../pg_cubelet.so"`) and the update rolls back; restart and run it again. Check `cubelet.doctor()` and one query per index afterwards. `scripts/upgrade-drill.sh` drills install, restart, update against the last release (in the window between restart and update too, catalog identical to a fresh install).
 
@@ -556,7 +566,7 @@ Do not update before the restart. With `pg_cubelet` in `shared_preload_libraries
 
 pg_cubelet is pg_pinecone's native engine under a new name: extension `pg_cubelet` (was `pg_pinecone`), access
 method `USING cubelet` (was `USING pinecone`), schema and functions `cubelet.*` (was `pinecone.*`), settings
-`cubelet.*` (was `pinecone.*`, same names after the prefix). Postgres cannot rename an installed extension, so
+`cubelet.*` (was `pinecone.*`; not every name is the same, step 2). Postgres cannot rename an installed extension, so
 there is no `ALTER EXTENSION ... UPDATE` across: the indexes are built again. Your tables, rows and vector
 columns stay. Indexes of pg_pinecone have another metapage layout, which pg_cubelet does not read, and they belong to
 the `pinecone` access method and go with it. From pg_pinecone 0.13.0 or earlier, first keep what only pg_pinecone holds
@@ -565,8 +575,12 @@ the `pinecone` access method and go with it. From pg_pinecone 0.13.0 or earlier,
 1. **`DROP EXTENSION pg_pinecone CASCADE;`** in every database that has it. It takes the `USING pinecone`
    indexes and their maintenance schedules with it.
 2. **Install pg_cubelet** ([build from source](../README.md#build-from-source)), replace `pg_pinecone` by `pg_cubelet`
-   in `shared_preload_libraries`, rename the `pinecone.*` settings in `postgresql.conf` or `ALTER SYSTEM`
-   to `cubelet.*`, and restart Postgres.
+   in `shared_preload_libraries`, move the `pinecone.*` settings in `postgresql.conf` or `ALTER SYSTEM`
+   to `cubelet.*`, and restart Postgres. `pinecone.outbox_max_attempts` becomes `cubelet.maintenance_max_attempts`.
+   Drop these, which have no counterpart: `api_key`, `control_plane_url`, `timeout_ms`, `source_tag`, `sync_mode`,
+   `backfill_round_ms`, `am_min_topk`, `am_max_topk`, `am_cloud`, `am_region`, `scan_factor` and `max_candidates`.
+   The others keep their name after the prefix; Postgres ignores a `cubelet.*` setting that does not exist, with a
+   WARNING in the server log.
 3. **`CREATE EXTENSION pg_cubelet;`** in each database, then build each index again (`cubelet.create_index(tbl,
    col)`, or `CREATE INDEX ... USING cubelet`, without pg_pinecone's `mode` or `k_bits` reloptions) and schedule its maintenance again (`cubelet.schedule_maintenance`).
    `cubelet.doctor()` should report no failure.

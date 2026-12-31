@@ -395,7 +395,10 @@ fn the_insert_that_outgrows_a_flat_index_hands_over_its_rows() {
             None,
             (0, i as u16 + 1),
             &meta,
-            |rows| outgrown.push((i, rows)),
+            |rows| {
+                outgrown.push((i, rows));
+                true
+            },
         );
     }
     drop(rel_open);
@@ -678,7 +681,10 @@ fn an_index_built_flat_and_split_still_outgrows_its_threshold() {
             None,
             (0, 200),
             &meta,
-            |rows| outgrown.push(rows),
+            |rows| {
+                outgrown.push(rows);
+                true
+            },
         )
     });
     assert_eq!(

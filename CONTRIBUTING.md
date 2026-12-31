@@ -38,9 +38,13 @@ cargo pgrx init --pg19=download          # or point --pg19 at an existing pg_con
 Before you push:
 
 ```bash
-cd pg_cubelet && cargo pgrx test pg19      # extension tests
-cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings
+(cd pg_cubelet && cargo pgrx test pg19)    # extension tests
+cargo fmt --all
 ```
+
+and the checks CI's `lint` and `pgrx-tests` jobs run, listed in [CLAUDE.md](CLAUDE.md#build--test) under
+"Before pushing": `cargo fmt --all` and a plain `cargo clippy` leave out the test files, the bench crate and the
+repo's own scripts, any of which turns CI red.
 
 When you open the pull request:
 

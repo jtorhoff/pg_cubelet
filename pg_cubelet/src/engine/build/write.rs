@@ -114,7 +114,7 @@ pub(super) fn write_index(
         bq_bits,
         code_bits,
         rescore_multiplier: opts.rescore_multiplier,
-        small_n_threshold: opts.small_n_threshold,
+        small_n_threshold: trained.small_n_threshold,
         calib_nprobe: 0,
         calib_pool: 0,
         calib_samples: 0,
@@ -186,8 +186,13 @@ pub(super) fn write_index(
 
 /// The pages, block 0 first, of a flat index without a row: what a
 /// build on an empty table writes, with the options and the seed of
-/// `built`. An unlogged index's reset image (`am::ambuildempty`).
-pub(crate) fn empty_index(built: &MetaPage) -> Vec<Vec<u8>> {
+/// `built`, but the reloption's `small_n_threshold`: `built`'s can be
+/// of its table's rows. An unlogged index's reset image
+/// (`am::ambuildempty`).
+pub(crate) fn empty_index(
+    built: &MetaPage,
+    small_n_threshold: u32,
+) -> Vec<Vec<u8>> {
     let (code_bytes, has_filter) =
         (built.code_bytes(), built.has_filter());
     let dim = built.dim as usize;
@@ -198,6 +203,7 @@ pub(crate) fn empty_index(built: &MetaPage) -> Vec<Vec<u8>> {
     let meta = MetaPage {
         format: Format::CURRENT,
         n_lists: 1,
+        small_n_threshold,
         calib_nprobe: 0,
         calib_pool: 0,
         calib_samples: 0,

@@ -314,7 +314,12 @@ fn am_costestimate_picks_the_index_for_a_key_on_out_of_line_vectors()
         table,
         "id, embedding, tenant, pad",
         &vectors,
-        |i| format!(", {}, repeat('x', 500)", i % 20),
+        |i| {
+            format_sql(
+                ", %L, pg_catalog.repeat('x', 500)",
+                &[&(i % 20)],
+            )
+        },
     );
     run_fmt(
         "CREATE INDEX %I ON %I USING cubelet (embedding \

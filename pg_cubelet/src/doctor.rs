@@ -522,8 +522,10 @@ fn version_check(
         Some(catalog) => warn(
             "version",
             format!("library {library}, catalog {catalog}"),
-            "run ALTER EXTENSION pg_cubelet UPDATE right after the \
-             restart (runbook: After ALTER EXTENSION UPDATE)",
+            "run ALTER EXTENSION pg_cubelet UPDATE if the library is \
+             the newer, else restart Postgres to load the new \
+             library (runbook: After ALTER EXTENSION pg_cubelet \
+             UPDATE)",
         ),
         None => warn(
             "version",
@@ -966,7 +968,8 @@ fn index_format_check(indexes: Result<&Indexes, &str>) -> DoctorRow {
 }
 
 /// Warns of indexes their last build left on the uncalibrated
-/// defaults: too few of the table's rows were live.
+/// defaults: too few of the table's rows were live, or most have a
+/// zero vector, which is no query of a cosine index.
 fn calibration_check(indexes: Result<&Indexes, &str>) -> DoctorRow {
     let Ok(indexes) = indexes else {
         return warn(
@@ -979,13 +982,15 @@ fn calibration_check(indexes: Result<&Indexes, &str>) -> DoctorRow {
     let mut hint = Vec::new();
     if !indexes.uncalibrated.is_empty() {
         detail.push(format!(
-            "on the uncalibrated defaults, too few rows were live at \
-             the last build: {}",
+            "on the uncalibrated defaults, the last build found too \
+             few live rows to calibrate on (for a cosine index, rows \
+             whose vector is not zero): {}",
             indexes.uncalibrated.join(", ")
         ));
         hint.push(
             "VACUUM each one's table once older transactions end, \
-             then REINDEX INDEX CONCURRENTLY it",
+             then REINDEX INDEX CONCURRENTLY it; where most rows \
+             have a zero vector, give them another first",
         );
     }
     if !indexes.calibration_unseen.is_empty() {
@@ -1037,7 +1042,8 @@ fn worker_check(
         (
             "launcher not running",
             "check the server log for the pg_cubelet launcher \
-             (runbook: NO WORKER)",
+             (runbook: Scheduled maintenance does \
+             not run)",
         )
     };
 
@@ -2073,7 +2079,7 @@ mod tests {
             ..Indexes::default()
         }));
         assert!(
-            both.2.contains("last build: public.a; not checked")
+            both.2.contains("is not zero): public.a; not checked")
                 && both.2.ends_with(": public.b"),
             "{both:?}"
         );

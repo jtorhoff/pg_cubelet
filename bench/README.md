@@ -1,7 +1,9 @@
 # Benchmarks
 
-Harnesses, configs, dataset scripts and the write-ups behind pg_cubelet's performance numbers. Nothing here is
-built or run by CI: `.github/workflows/ci.yml` formats and lints the Rust crates and runs the Rust tests only.
+Harnesses, configs, dataset scripts and the write-ups behind pg_cubelet's performance numbers. Of these CI
+(`.github/workflows/ci.yml`) builds only the Rust crate `vector/kernels`: `lint` checks its format, `pgrx-tests`
+lints it and runs its `kernels` bin with `--quick`, and `simd-bench` runs the others but `groups` and `minibatch`.
+Those two, the Python harness and the scripts run by hand.
 
 | dir | measures |
 |---|---|

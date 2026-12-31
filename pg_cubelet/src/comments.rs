@@ -25,7 +25,8 @@ extension_sql!(
             'The library version (compiled) against the catalog '
         'version (installed) and whether the worker idles '
         'because they differ; then run ALTER EXTENSION '
-        'pg_cubelet UPDATE.';
+        'pg_cubelet UPDATE if the library is the newer, else '
+        'restart Postgres to load the new library.';
 
         -- indexes
 
