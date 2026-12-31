@@ -104,6 +104,9 @@ The index is organized into several types of pages:
   used by the distance estimator, the corresponding tuple location in the PostgreSQL table and, optionally, its
   filter value.
 
+A row whose vector is `NULL` has no record. A cosine index also leaves out rows whose vector is all zeros, as
+pgvector's indexes do: such a vector has no cosine distance, so an index scan never returns these rows.
+
 The compressed representation substantially reduces the amount of data that must be read during search. For
 example, at 768 dimensions, a record occupies 116 bytes, or 125 bytes with a filter column, compared with
 approximately 3 KB for the original `vector`.
@@ -184,7 +187,8 @@ Index construction consists of clustering the data, assigning vectors to lists, 
 calibrating the resulting index.
 
 1. **Sampling.** A random sample [3, 4] is collected for clustering, containing approximately 250 rows per list,
-   with a minimum of 100,000 rows. Smaller tables are sampled in full. For vectors with at least 32 dimensions, the
+   with a minimum of 100,000 rows and at most what a quarter of `cubelet.build_work_mem` can draw (about 2.8
+   million rows by default). Smaller tables are sampled in full. For vectors with at least 32 dimensions, the
    sample is held in memory using an 8-bit floating-point representation, a variant of [5], to reduce memory
    consumption.
 
@@ -207,9 +211,10 @@ calibrating the resulting index.
    comparing the vector against every centroid, at the cost of occasionally missing its globally nearest centroid.
    For example, with 10,000 lists, approximately 1.5% of assignments may not use the globally nearest centroid.
 
-4. **RaBitQ encoding.** Each vector is represented relative to its assigned centroid. The residual (the difference
-   between the vector and its centroid) is padded with zeros to a dimension divisible by 64, with a minimum of 256
-   dimensions. It is then transformed using a deterministic random rotation.
+4. **RaBitQ encoding.** Each vector is represented relative to its assigned centroid; a cosine index first scales
+   the vector to unit length. The residual (the difference between the vector and its centroid) is padded with
+   zeros to a dimension divisible by 64, with a minimum of 256 dimensions. It is then transformed using a
+   deterministic random rotation.
 
    The rotation consists of four rounds of random sign changes, 64-point Walsh-Hadamard transforms and permutations
    [14–17]. The transformation spreads information across dimensions, making a compact binary representation more
@@ -267,8 +272,8 @@ the most promising original vectors for exact reranking.
    final ranking is based on these exact distances, not on the compressed estimates.
 
    The error bound also allows the search to avoid rescoring candidates that are very unlikely to enter the top
-   results. By default, the first batch can stop early once at least 100 candidates have been evaluated and the
-   error bound, doubled for safety, indicates that the remaining candidates are unlikely to affect the result.
+   results. By default, the first batch can stop early once it has rescored at least 100 rows that still exist and
+   the error bound, doubled for safety, indicates that the remaining candidates are unlikely to affect the result.
 
 The distinction between candidate selection and final ranking is important: quantization can cause the index to
 overlook a true nearest neighbor, but an approximate distance is never used as the final ranking distance. Search
@@ -337,12 +342,12 @@ and the table's statistics confirm that it has outgrown the threshold.
 
 The worker rebuilds flat indexes that have outgrown their intended size, and can rebuild larger indexes once they
 pass configured size thresholds (`cubelet.auto_rebuild_at`, 100,000 and 1,000,000 rows by default) and have at
-least doubled since their previous build. It does not rebuild an index holding more than twice the largest of these
-sizes, but warns that a rebuild is due. An index that was not built flat it also recalibrates once a fifth of its
-rows are new, and it warns when the accumulated extra cost of searching an increasingly inefficient index has
-reached the cost of rebuilding it (by default; `debt_threshold` sets how many rebuilds' worth). This last decision
-follows a rent-or-buy principle: continue using the existing index while its additional search overhead remains
-cheaper than paying for a rebuild [23].
+least doubled since their previous build. It does not rebuild an index whose table holds more vectors than twice
+the largest of these sizes, going by the table's statistics, but warns that a rebuild is due. An index that was not
+built flat it also recalibrates once a fifth of its rows are new, and it warns when the accumulated extra cost of
+searching an increasingly inefficient index has reached the cost of rebuilding it (by default; `debt_threshold`
+sets how many rebuilds' worth). This last decision follows a rent-or-buy principle: continue using the existing
+index while its additional search overhead remains cheaper than paying for a rebuild [23].
 
 The [operator runbook](docs/runbook.md#index-maintenance) describes the maintenance procedures and monitoring in
 more detail.
