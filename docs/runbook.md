@@ -173,7 +173,9 @@ searches read in excess of a fresh index's. Measured on wiki_dpr (768d, 50,000 t
 reach recall@10 0.95 against a fresh build of the same rows (two such builds differ by up to 8%):
 
 - **Rows like the built ones** cost next to nothing: -1 to 6% up to 8 times the built rows. In place of
-  built rows (updates, deletes and inserts at a steady size) they cost nothing.
+  built rows (updates, deletes and inserts at a steady size) they cost nothing. Their index pages are reused:
+  `VACUUM` rewrites a list that has come to take more than twice the pages its rows fill, and a later one frees
+  the old pages, so the index levels off at a few times its built size.
 - **Rows unlike the built ones** (a new topic, a new embedding model's rows) cost 4 to 22%, from the first
   tenth of them on, and no more as they go on (13% on wiki_dpr and 8% on SIFT on average).
 - **Every built row replaced by rows of new topics** cost 7 to 12% on wiki_dpr and 41 to 62% on SIFT, more
@@ -304,13 +306,11 @@ report, and the first round after charges the searches made meanwhile. What the 
   every table. So `calibration_queries` must be a table or a populated **materialized view**, every query in it
   of the index's dimension. For a plain view, for a table with row security, partitions or child tables, over
   800 MB, or with one vector of another dimension, it tests on rows of the indexed table and warns in the
-  server log. (`cubelet.index_overread` and a build read a plain view and such tables too, and notice only a
-  vector they draw.)
-- **Known limitation: its rebuilds do run that code.** A rebuild reads whatever `calibration_queries` names, as
-  the table's owner and with no time limit, so a view that is slow, never ends or ends the session holds up or
-  stops maintenance of every index in the database. Name a table or a materialized view. To get out of it, set
-  `cubelet.auto_maintain = off` (a respawned worker would try once more), end the worker with
-  `pg_terminate_backend`, `ALTER INDEX .. RESET (calibration_queries)`, and turn it on again.
+  server log. (`cubelet.index_overread` and a `CREATE INDEX` or `REINDEX` of your own read a plain view and such
+  tables too, and notice only a vector they draw.)
+- **Nor to rebuild one.** The worker's rebuild reads `calibration_queries` as its tests do. What they pass over
+  it passes over too, with a WARNING in the server log: the index is calibrated on rows of the indexed table,
+  and `queries_source` reads `fallback` until a rebuild can read the queries.
 - **If queries that its earlier tests read cannot be read**, it keeps the last reading and tests again after as
   many searches; the second time in a row it tests on rows of the table. Queries it never read it replaces with
   rows at once.
@@ -503,8 +503,8 @@ scheduling and the attempt). A split shows up as a repeated `must be owner of in
 `ALTER TABLE ... OWNER TO <role>` (which reassigns the table's indexes with it), then re-run
 `schedule_maintenance` to unpark.
 
-**What this does NOT do.** No merge of shrunken lists: VACUUM's list splits (above) are the only in-place
-re-cluster, and they do not recalibrate (the worker does, as rows come in). A scheduled REINDEX rebuilds the
+**What this does NOT do.** No merge of shrunken lists (VACUUM only copies a sparse one onto fewer pages): its
+list splits (above) are the only in-place re-cluster, and they do not recalibrate (the worker does, as rows come in). A scheduled REINDEX rebuilds the
 whole index from the live heap. No self-tuning threshold: `debt_threshold` is whatever you set it to until you
 reschedule, and short of it only those splits and the rebuilds by size (`cubelet.auto_rebuild_at`) recluster.
 
@@ -542,7 +542,7 @@ before standardizing on a value.
 
 ## Upgrading pg_cubelet
 
-In place from 0.1.0 on: no drop, tables keep their indexes. The only downtime is the restart. (From pg_pinecone: [move over](#moving-from-pg_pinecone).) On every node, per Postgres major:
+In place from 0.1.0 on: no drop, tables keep their indexes. The only downtime is the restart. On every node, per Postgres major:
 
 1. **Install the new files**: the tarball's library into `pg_config --pkglibdir`, its `.control` and every `.sql` (the install script and the `pg_cubelet--<old>--<new>.sql` upgrade scripts) into `$(pg_config --sharedir)/extension`, or `cargo pgrx install --release`. Delete the old library file first: the running server keeps it mapped, and overwriting it in place (`cp`, `cargo pgrx install`) can crash it (`install -m 755` replaces it safely).
 2. **Restart Postgres** to load the new library. Its worker idles, with one WARNING per database, until step 3 (`worker_version()` shows `compiled` newer than `installed`). Until then the new library serves the old catalog (releases keep that safe, see [contributing](contributing.md#schema-changes-and-upgrade-scripts)), except that a function the release removed errors: do step 3 right after the restart.
@@ -558,36 +558,9 @@ A changed function signature or default lives in the catalog, so it takes effect
 
 **A native index of an older on-disk format keeps working.** A release that changes the format reads and writes every format a release wrote, as Postgres's btree and GIN do (pg_cubelet writes format 3 and has never written another): the update needs no `REINDEX`. Its changelog says what a `REINDEX INDEX CONCURRENTLY` gains, if anything.
 
-**An index a development build wrote with another format or page layout is refused from the restart until `REINDEX`** (no release wrote one): a query it could serve, an `INSERT` into its table and a `VACUUM` (autovacuum too) that has dead rows to remove fail (one that has none goes on with a WARNING, `list maintenance stopped`) with `pg_cubelet: index metapage has unknown version N` (the metapage layout of an older development build) or `pg_cubelet index '...' has format version 3 with page layout N (this build reads layout 4): REINDEX it` (SQLSTATE 55000 both), and `cubelet.index_format()` says `readable = false`. `cubelet.doctor()`'s `index_format` row lists them; `REINDEX INDEX` each (about 4 minutes per million 768-d rows, blocking writes). `REINDEX INDEX CONCURRENTLY` lets the table's other writes go on, but not an `INSERT` of a row with a vector, or an `UPDATE` that adds index entries: Postgres keeps writing to the old index until the new one replaces it, so they fail as before. To take writes at once, `DROP INDEX` and `CREATE INDEX CONCURRENTLY`; searches are sequential scans meanwhile.
+**An index a development build wrote with another format or page layout is refused from the restart until `REINDEX`** (no release wrote one): a query it could serve, an `INSERT` into its table and a `VACUUM` (autovacuum too) that has dead rows to remove fail (one that has none goes on with a WARNING, `list maintenance stopped`) with `pg_cubelet: index metapage has unknown version N` (the metapage layout of an older development build) or `pg_cubelet index ... has format version 3 with page layout N (this build reads layout 4): REINDEX it` (SQLSTATE 55000 both), and `cubelet.index_format()` says `readable = false`. `cubelet.doctor()`'s `index_format` row lists them; `REINDEX INDEX` each (about 4 minutes per million 768-d rows, blocking writes). `REINDEX INDEX CONCURRENTLY` lets the table's other writes go on, but not an `INSERT` of a row with a vector, or an `UPDATE` that adds index entries: Postgres keeps writing to the old index until the new one replaces it, so they fail as before. To take writes at once, `DROP INDEX` and `CREATE INDEX CONCURRENTLY`; searches are sequential scans meanwhile.
 
 Do not update before the restart. With `pg_cubelet` in `shared_preload_libraries` the session still has the old library mapped, so a release that adds a function fails to update (`could not find function "..._wrapper" in file ".../pg_cubelet.so"`) and the update rolls back; restart and run it again. Check `cubelet.doctor()` and one query per index afterwards. `scripts/upgrade-drill.sh` drills install, restart, update against the last release (in the window between restart and update too, catalog identical to a fresh install).
-
-## Moving from pg_pinecone
-
-pg_cubelet is pg_pinecone's native engine under a new name: extension `pg_cubelet` (was `pg_pinecone`), access
-method `USING cubelet` (was `USING pinecone`), schema and functions `cubelet.*` (was `pinecone.*`), settings
-`cubelet.*` (was `pinecone.*`; not every name is the same, step 2). Postgres cannot rename an installed extension, so
-there is no `ALTER EXTENSION ... UPDATE` across: the indexes are built again. Your tables, rows and vector
-columns stay. Indexes of pg_pinecone have another metapage layout, which pg_cubelet does not read, and they belong to
-the `pinecone` access method and go with it. From pg_pinecone 0.13.0 or earlier, first keep what only pg_pinecone holds
-(its `attach_storage` for each detached table, its `recover_quarantine`). On every node, per Postgres major:
-
-1. **`DROP EXTENSION pg_pinecone CASCADE;`** in every database that has it. It takes the `USING pinecone`
-   indexes and their maintenance schedules with it.
-2. **Install pg_cubelet** ([build from source](../README.md#build-from-source)), replace `pg_pinecone` by `pg_cubelet`
-   in `shared_preload_libraries`, move the `pinecone.*` settings in `postgresql.conf` or `ALTER SYSTEM`
-   to `cubelet.*`, and restart Postgres. `pinecone.outbox_max_attempts` becomes `cubelet.maintenance_max_attempts`.
-   Drop these, which have no counterpart: `api_key`, `control_plane_url`, `timeout_ms`, `source_tag`, `sync_mode`,
-   `backfill_round_ms`, `am_min_topk`, `am_max_topk`, `am_cloud`, `am_region`, `scan_factor` and `max_candidates`.
-   The others keep their name after the prefix; Postgres ignores a `cubelet.*` setting that does not exist, with a
-   WARNING in the server log.
-3. **`CREATE EXTENSION pg_cubelet;`** in each database, then build each index again (`cubelet.create_index(tbl,
-   col)`, or `CREATE INDEX ... USING cubelet`, without pg_pinecone's `mode` or `k_bits` reloptions) and schedule its maintenance again (`cubelet.schedule_maintenance`).
-   `cubelet.doctor()` should report no failure.
-
-Queries need no change: they use pgvector's operators, not the index name. Code that calls `pinecone.*`
-functions or sets `pinecone.*` settings moves to `cubelet.*`. A search has no index between steps 1 and 3 and
-falls back to a sequential scan; `CREATE INDEX` takes about 4 minutes per million 768-d rows.
 
 ## See also
 

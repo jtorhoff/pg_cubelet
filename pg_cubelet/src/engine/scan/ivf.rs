@@ -280,8 +280,8 @@ pub(crate) fn nearest(
 struct IvfCont {
     meta: MetaPage,
     /// The directory the lists were ranked in, kept for the scan: a
-    /// split (`engine::split`) may publish another meanwhile, whose
-    /// entries mean other lists.
+    /// split or a rewrite (`engine::split`) may publish another
+    /// meanwhile, whose entries mean other lists.
     directory: Rc<Directory>,
     query: Vec<f32>,
     scorer: Scorer,

@@ -105,11 +105,11 @@ impl Wait {
 /// ([`Index::try_lock_directory_load`]): sharing saves memory, and
 /// is not worth a failed search or VACUUM.
 ///
-/// A split (`engine::split`) or new groups (`engine::regroup`)
-/// change the directory and bump the generation in one WAL record,
-/// but a walk locks one page at a time: a walk is kept only if the
-/// generation it started at is still the one after it, else it
-/// starts again.
+/// A split or a rewrite (`engine::split`) or new groups
+/// (`engine::regroup`) change the directory and bump the generation
+/// in one WAL record, but a walk locks one page at a time: a walk is
+/// kept only if the generation it started at is still the one after
+/// it, else it starts again.
 fn shared_or_read(
     index: Index,
     mut meta: MetaPage,
@@ -243,8 +243,8 @@ fn out_of_memory(
         pgrx::PgSqlErrorCode::ERRCODE_OUT_OF_MEMORY,
         format!(
             "pg_cubelet: out of memory for the centroid directory of \
-             index \"{}\" ({} lists of {} dimensions)",
-            index.name(),
+             index {} ({} lists of {} dimensions)",
+            index.qualified_name(),
             meta.n_lists,
             meta.dim
         ),

@@ -93,7 +93,7 @@ pub(crate) fn check(
                  name"
             )
         });
-    let display = format!("{schema}.{table}");
+    let display = errors::qualified(Some(&schema), &table);
 
     let columns = catalog::all_columns(heap_relid);
     let column = columns
@@ -137,9 +137,9 @@ pub(crate) fn check(
         SqlError::new(
             PgSqlErrorCode::ERRCODE_INVALID_TABLE_DEFINITION,
             format!(
-                "pg_cubelet: column \"{}\" of {display} has an \
+                "pg_cubelet: column {} of {display} has an \
                  undeclared vector dimension",
-                column.name
+                format_sql("%I", &[&column.name])
             ),
         )
         .hint(format!(
@@ -192,9 +192,10 @@ pub(crate) fn check(
 /// opclass's type to the column's.
 fn metric_for_opclass(opclass: &str) -> Metric {
     crate::opclass::metric_of(opclass).unwrap_or_else(|| {
-        errors::unsupported(format!(
-            "pg_cubelet: operator class '{opclass}' is not supported \
-             by the pg_cubelet access method"
+        errors::unsupported(format_sql(
+            "pg_cubelet: operator class %I is not supported by the \
+             pg_cubelet access method",
+            &[&opclass],
         ))
         .hint(
             "use vector_cosine_ops, vector_l2_ops or vector_ip_ops \
@@ -215,8 +216,9 @@ pub(crate) fn not_a_vector(
     ty: &str,
 ) -> SqlError {
     errors::wrong_type(format!(
-        "{prefix}: column \"{column}\" of {display} has type \
-         {ty}, not vector or halfvec"
+        "{prefix}: column {} of {display} has type {ty}, not vector \
+         or halfvec",
+        format_sql("%I", &[&column])
     ))
 }
 
@@ -229,8 +231,8 @@ pub(crate) fn bad_filter_type(
     ty: &str,
 ) -> SqlError {
     errors::wrong_type(format!(
-        "{prefix}: filter column \"{column}\" of {display} has type \
-         {ty}"
+        "{prefix}: filter column {} of {display} has type {ty}",
+        format_sql("%I", &[&column])
     ))
     .hint(
         "a pg_cubelet filter column must be smallint, integer, \

@@ -4,9 +4,8 @@
 //!
 //! **The layout tag is checked first**: a metapage's first 4 bytes
 //! are a `u32` tag, and only [`MetaPageRaw`] (`layout`, tag 8) is
-//! decoded. Any other tag — pg_pinecone's 2 and 3, a development
-//! build's 4 to 7, a corrupt page — is a clear `ERROR` naming
-//! REINDEX rather than a guess.
+//! decoded. Any other tag (a development build's, a corrupt page) is
+//! a clear `ERROR` naming REINDEX rather than a guess.
 //!
 //! ## Format version
 //!
@@ -180,7 +179,7 @@ fn read_payload(index: Index) -> Payload {
 /// metapage's fields are the tag's, whatever the format: a
 /// reader that depends on the format matches the [`Format`].
 enum Decoded {
-    /// A layout tag this build does not know: pg_pinecone's 2 and 3,
+    /// A layout tag this build does not know: a development build's,
     /// a corrupt page.
     UnknownTag(u32),
     /// This tag in a format or page layout this build does not read:
@@ -284,7 +283,8 @@ pub(crate) struct MetaPage {
     /// [`bump_inserted_on_page`]'s return value.
     pub(crate) inserted_since_build: u32,
     /// Bumped by each directory change since the build (a split's
-    /// publish, new groups') and by [`set_calibration`]: [`read`]
+    /// or a rewrite's publish, new groups') and by
+    /// [`set_calibration`]: [`read`]
     /// reloads a cached copy of another.
     pub(crate) generation: u32,
     /// The lists the build trained, 0 for one too small to cluster
@@ -306,8 +306,9 @@ pub(crate) struct SplitState {
     /// The stamp every snapshot must pass before the pages no list
     /// names are reused. `None` when none wait.
     pub(crate) recycle: Option<std::num::NonZeroU64>,
-    /// A VACUUM began to split lists or to group them anew and did
-    /// not finish (a crash, a cancel, pages it could not stamp).
+    /// A VACUUM began to split or rewrite lists or to group them
+    /// anew and did not finish (a crash, a cancel, pages it could
+    /// not stamp).
     pub(crate) interrupted: bool,
     /// New groups of the lists there are were not worth writing
     /// (`engine::regroup`).
@@ -634,11 +635,11 @@ pub(crate) fn native_codec(dim: u32) -> (u32, u32, u32) {
 }
 
 /// Reads and validates block 0 (module docs). Cached per relcache
-/// lifetime ([`super::cache`]) and generation: a split, new groups
-/// or a new calibration bump [`MetaPage::generation`], so each call
-/// reads that word fresh (one share-locked page) and decodes the page
-/// again only when it moved. A format or page layout other than this
-/// build's raises 55000.
+/// lifetime ([`super::cache`]) and generation: a split, a rewrite,
+/// new groups or a new calibration bump [`MetaPage::generation`], so
+/// each call reads that word fresh (one share-locked page) and
+/// decodes the page again only when it moved. A format or page layout
+/// other than this build's raises 55000.
 pub(crate) fn read(index: Index) -> MetaPage {
     let payload = read_payload(index);
     if let Some(meta) = super::cache::meta(index)
@@ -937,7 +938,7 @@ fn refuse_format(
     index: Index,
     stored: Stored,
 ) -> ! {
-    let name = index.name();
+    let name = index.qualified_name();
 
     crate::errors::error_with_code(
         PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
@@ -948,7 +949,7 @@ fn refuse_format(
 }
 
 /// The refusal text of an index in a format or page layout this
-/// build does not read.
+/// build does not read; `name` as Postgres quotes it.
 pub(crate) fn format_message(
     name: &str,
     stored: Stored,
@@ -990,7 +991,7 @@ fn refusal_text(
         )
     };
 
-    format!("pg_cubelet index '{name}' has {what}: REINDEX it")
+    format!("pg_cubelet index {name} has {what}: REINDEX it")
 }
 
 /// `3`, `3 and 4`, `2, 3 and 4`.
@@ -1377,9 +1378,9 @@ pub(crate) fn bump_inserted_on_page(
 
 /// The fields of a metapage image's payload VACUUM (`engine::split`,
 /// `engine::regroup`) changes in place, through [`edit_on_page`].
-/// Only [`publish`](Self::publish) and
-/// [`publish_groups`](Self::publish_groups) move the generation: the
-/// others leave the directory as it was.
+/// Only [`publish`](Self::publish), [`republish`](Self::republish)
+/// and [`publish_groups`](Self::publish_groups) move the generation:
+/// the others leave the directory as it was.
 pub(crate) struct SplitFields<'a>(&'a mut MetaPageRaw);
 
 impl SplitFields<'_> {
@@ -1426,6 +1427,28 @@ impl SplitFields<'_> {
         self.0.n_lists += 1;
         // New centroids may part better.
         self.0.split_state &= !KEEPS_GROUPS;
+        self.0.generation = self.0.generation.wrapping_add(1);
+        self.stamp(recycle_xid);
+
+        Ok(())
+    }
+
+    /// The publish of a list rewritten (`engine::split`, "Sparse
+    /// lists"): as many lists, their centroids as they were, a new
+    /// generation, and `recycle_xid` the old chain's stamp. `Err`
+    /// (nothing changed) where its chain id was never reserved.
+    pub(crate) fn republish(
+        &mut self,
+        new_chain: u32,
+        recycle_xid: u64,
+    ) -> Result<(), String> {
+        if new_chain >= self.0.next_chain_id {
+            return Err(format!(
+                "next_chain_id {} for a list rewritten as chain \
+                 {new_chain}",
+                self.0.next_chain_id
+            ));
+        }
         self.0.generation = self.0.generation.wrapping_add(1);
         self.stamp(recycle_xid);
 

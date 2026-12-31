@@ -411,8 +411,8 @@ fn maintenance_inspect_names_the_index_when_its_table_is_gone() {
             &error,
             "42P01",
             &[&format!(
-                "cubelet.{func}: the table of \"{table}_idx\" was \
-                 dropped meanwhile"
+                "cubelet.{func}: the table of public.{table}_idx \
+                 was dropped meanwhile"
             )],
         );
         assert_sql_hint(

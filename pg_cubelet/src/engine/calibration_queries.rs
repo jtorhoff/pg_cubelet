@@ -11,7 +11,8 @@
 //! owner cannot. The read runs in a
 //! subtransaction that is rolled back: its locks end with the read
 //! and any ERROR comes out as an answer.
-//! The worker's shadow test scans the table instead ([`scan`]).
+//! The worker (its tests, calibrations and rebuilds) scans the
+//! table instead ([`scan`]).
 //!
 //! A problem is an ERROR at CREATE INDEX. At a rebuild it is a
 //! WARNING and the build calibrates on table rows instead: a REINDEX
@@ -58,6 +59,11 @@ const MAX_ROWS: f32 = 100_000.0;
 /// to stall a rebuild that holds the indexed table.
 const LOCK_WAIT_MS: i32 = 2_000;
 
+/// `name` as Postgres quotes it, for a message.
+fn quoted(name: &str) -> String {
+    format_sql("%I", &[&name])
+}
+
 /// The message of a table of queries that cannot be used.
 fn about(problem: impl std::fmt::Display) -> String {
     format!("pg_cubelet: calibration_queries: {problem}")
@@ -87,6 +93,11 @@ pub(crate) enum Purpose {
     /// The worker's calibration (`maintain::recalibrate`), read as a
     /// test's: a WARNING, and the index keeps its probe count.
     WorkerCalibration(pg_sys::Oid),
+    /// The worker's rebuild of an index of this table, read as a
+    /// test's too: a WARNING, and it calibrates on table rows. The
+    /// index is a copy during a `REINDEX CONCURRENTLY`, so the
+    /// table is named.
+    WorkerRebuild(pg_sys::Oid),
 }
 
 /// `index`'s name for a message and its SQL, quoted; `...` if it is
@@ -113,6 +124,21 @@ fn report(
              this; fix or restore the table and REINDEX to \
              calibrate on it again."
                 .to_string(),
+        ),
+        Purpose::WorkerRebuild(table) => (
+            format!(
+                "the index on {} being rebuilt is calibrated on \
+                 table rows instead",
+                crate::catalog::display_name_of(table)
+            ),
+            format!(
+                "{} ALTER INDEX ... RESET (calibration_queries), \
+                 for that index, stops this.",
+                error
+                    .hint
+                    .as_deref()
+                    .unwrap_or("Fix or restore the table.")
+            ),
         ),
         Purpose::Recalibrate(index) => (
             "calibrating on table rows instead".to_string(),
@@ -235,8 +261,9 @@ fn identifiers<const N: usize>(text: &str) -> Option<[String; N]> {
 /// with a restricted search path.
 pub(crate) fn parse_spec(raw: &str) -> Result<Spec, String> {
     split_spec(raw).ok_or_else(|| {
-        format!(
-            "\"{raw}\" must be schema.table or schema.table(column)"
+        format_sql(
+            "%L must be schema.table or schema.table(column)",
+            &[&raw],
         )
     })
 }
@@ -306,13 +333,15 @@ fn describe(
 /// column of the indexed type `ty` (`vector` or `halfvec`) and
 /// dimension (a bare one has no dimension to match, so it is only
 /// ever named). A domain over the type counts only where no column
-/// of the type itself has the dimension.
+/// of the type itself has the dimension. `table` is quoted for a
+/// message, and `quote` quotes a column's name for one.
 pub(crate) fn choose_column<'a>(
     table: &str,
     columns: &'a [Column],
     wanted: Option<&str>,
     ty: &str,
     dim: u32,
+    quote: fn(&str) -> String,
 ) -> Result<&'a Column, SqlError> {
     if let Some(wanted) = wanted {
         let column = columns
@@ -320,7 +349,8 @@ pub(crate) fn choose_column<'a>(
             .find(|c| c.name == wanted)
             .ok_or_else(|| {
                 undefined_column(about(format!(
-                    "table \"{table}\" has no column \"{wanted}\""
+                    "table {table} has no column {}",
+                    quote(wanted)
                 )))
                 .hint(format!(
                     "Name a {ty} column: 'schema.table(column)'."
@@ -328,8 +358,9 @@ pub(crate) fn choose_column<'a>(
             })?;
         if !column.is_vector {
             return Err(wrong_type(about(format!(
-                "column \"{wanted}\" of \"{table}\" has type {}, \
-                 not {ty}({dim})",
+                "column {} of {table} has type {}, not \
+                 {ty}({dim})",
+                quote(wanted),
                 column.type_name
             )))
             .hint(
@@ -339,8 +370,9 @@ pub(crate) fn choose_column<'a>(
         }
         if column.typmod >= 0 && column.typmod != dim as i32 {
             return Err(wrong_type(about(format!(
-                "column \"{wanted}\" of \"{table}\" is {ty}({}), \
-                 the indexed column is {ty}({dim})",
+                "column {} of {table} is {ty}({}), the indexed \
+                 column is {ty}({dim})",
+                quote(wanted),
                 column.typmod
             )))
             .hint(
@@ -369,14 +401,14 @@ pub(crate) fn choose_column<'a>(
                 .collect();
             if vectors.is_empty() {
                 Err(undefined_column(about(format!(
-                    "table \"{table}\" has no {ty} column"
+                    "table {table} has no {ty} column"
                 )))
                 .hint(format!(
                     "Name a {ty} column: 'schema.table(column)'."
                 )))
             } else {
                 Err(wrong_type(about(format!(
-                    "table \"{table}\" has no {ty}({dim}) column \
+                    "table {table} has no {ty}({dim}) column \
                      (its {ty} columns: {})",
                     vectors.join(", ")
                 )))
@@ -387,14 +419,12 @@ pub(crate) fn choose_column<'a>(
             }
         }
         many => {
-            let names: Vec<String> = many
-                .iter()
-                .map(|c| format!("\"{}\"", c.name))
-                .collect();
+            let names: Vec<String> =
+                many.iter().map(|c| quote(&c.name)).collect();
             Err(SqlError::new(
                 PgSqlErrorCode::ERRCODE_AMBIGUOUS_COLUMN,
                 about(format!(
-                    "table \"{table}\" has {} {ty}({dim}) columns \
+                    "table {table} has {} {ty}({dim}) columns \
                      ({})",
                     many.len(),
                     names.join(", ")
@@ -413,7 +443,7 @@ pub(crate) fn check_vector(
 ) -> Result<(), SqlError> {
     if vector.len() != dim {
         return Err(wrong_type(about(format!(
-            "a query in \"{table}\" has {} dimensions, the index \
+            "a query in {table} has {} dimensions, the index \
              has {dim}",
             vector.len()
         )))
@@ -429,7 +459,7 @@ pub(crate) fn check_vector(
         };
 
         return Err(bad_data(about(format!(
-            "a query in \"{table}\" has a non-finite value ({what}) \
+            "a query in {table} has a non-finite value ({what}) \
              in component {}",
             at + 1
         )))
@@ -558,11 +588,11 @@ pub(crate) fn draw(
             let message = if purpose != Purpose::Create {
                 log!(
                     "pg_cubelet: calibration_queries: reading \
-                     \"{name}\" failed: {}",
+                     {name} failed: {}",
                     caught.message
                 );
                 format!(
-                    "reading \"{name}\" failed with SQLSTATE {} \
+                    "reading {name} failed with SQLSTATE {} \
                      (the server log has the message)",
                     sqlstate(caught.code)
                 )
@@ -621,7 +651,7 @@ fn fetch(
     let missing = || {
         SqlError::new(
             PgSqlErrorCode::ERRCODE_UNDEFINED_TABLE,
-            about(format!("table \"{name}\" does not exist")),
+            about(format!("table {name} does not exist")),
         )
         .hint("Create the table, or leave calibration_queries out.")
     };
@@ -640,9 +670,9 @@ fn fetch(
         }
 
         Err(no_privilege(about(format!(
-            "permission denied for schema \"{}\": a build reads the \
-             table as the owner of \"{heap_name}\" ({who})",
-            spec.schema
+            "permission denied for schema {}: a build reads the \
+             table as the owner of {heap_name} ({who})",
+            quoted(&spec.schema)
         )))
         .hint(grant_hint(
             &format_sql("USAGE ON SCHEMA %I", &[&spec.schema]),
@@ -654,7 +684,7 @@ fn fetch(
         .ok_or_else(missing)?;
     if relid == heap_id {
         return Err(invalid(about(format!(
-            "\"{name}\" is the indexed table itself: its rows are \
+            "{name} is the indexed table itself: its rows are \
              the default sample, and as queries each would find \
              itself"
         )))
@@ -668,7 +698,7 @@ fn fetch(
         return Err(SqlError::new(
             PgSqlErrorCode::ERRCODE_WRONG_OBJECT_TYPE,
             about(format!(
-                "\"{name}\" is a foreign table: a foreign server \
+                "{name} is a foreign table: a foreign server \
                  that does not answer would stall the build"
             )),
         )
@@ -680,7 +710,7 @@ fn fetch(
     if !"rpvm".contains(kind) {
         return Err(SqlError::new(
             PgSqlErrorCode::ERRCODE_WRONG_OBJECT_TYPE,
-            about(format!("\"{name}\" is not a table or view")),
+            about(format!("{name} is not a table or view")),
         )
         .hint(
             "Name a table or a materialized view that holds the \
@@ -703,7 +733,7 @@ fn fetch(
     .ok_or_else(missing)?;
     let too_big = |rows: &str| {
         invalid(about(format!(
-            "table \"{name}\" has {rows} rows: drawing the queries \
+            "table {name} has {rows} rows: drawing the queries \
              sorts all of them, and a few hundred are enough"
         )))
         .hint(
@@ -723,6 +753,7 @@ fn fetch(
         spec.column.as_deref(),
         &ty,
         dim,
+        quoted,
     )?;
     let may_read = |column: &Column| {
         let may_select = Spi::get_one_with_args::<bool>(
@@ -738,8 +769,8 @@ fn fetch(
         }
 
         Err(no_privilege(about(format!(
-            "permission denied for table \"{name}\": a build reads \
-             it as the owner of \"{heap_name}\" ({who})"
+            "permission denied for table {name}: a build reads \
+             it as the owner of {heap_name} ({who})"
         )))
         .hint(grant_hint(
             &format_sql("SELECT ON %s", &[&name]),
@@ -771,7 +802,7 @@ fn fetch(
         return Err(SqlError::new(
             PgSqlErrorCode::ERRCODE_LOCK_NOT_AVAILABLE,
             about(format!(
-                "table \"{name}\" is locked by another transaction"
+                "table {name} is locked by another transaction"
             )),
         )
         .hint("Retry once the other transaction has finished."));
@@ -782,9 +813,17 @@ fn fetch(
     {
         return Err(missing());
     }
-    if let Purpose::WorkerTest(index)
-    | Purpose::WorkerCalibration(index) = purpose
-    {
+    // The worker's reads, and the index to name in a hint.
+    let scanned_for = match purpose {
+        Purpose::WorkerTest(index)
+        | Purpose::WorkerCalibration(index) => Some(Some(index)),
+        Purpose::WorkerRebuild(_) => Some(None),
+        Purpose::Create
+        | Purpose::Rebuild
+        | Purpose::Test(_)
+        | Purpose::Recalibrate(_) => None,
+    };
+    if let Some(index) = scanned_for {
         // Checked again under a snapshot taken after the lock: the
         // statement's may miss DDL committed before it.
         return crate::pg::with_latest_snapshot(|| {
@@ -797,6 +836,7 @@ fn fetch(
                 spec.column.as_deref(),
                 &ty,
                 dim,
+                quoted,
             )?;
             may_read(column)?;
             let vectors = scan(
@@ -849,11 +889,11 @@ fn max_scanned_bytes() -> i64 {
 /// Whether [`scan`] may read `relid`, called `name`: a table or a
 /// filled materialized view, without row security or children, of
 /// no more than [`MAX_SCANNED_BYTES`]. The hint of the first refusal
-/// names the tested `index`.
+/// names the tested `index`, if there is one to name.
 fn may_be_scanned(
     relid: pg_sys::Oid,
     name: &str,
-    index: pg_sys::Oid,
+    index: Option<pg_sys::Oid>,
 ) -> Result<(), SqlError> {
     let look_up = |client: &SpiClient<'_>| {
         let row = client
@@ -893,22 +933,21 @@ fn may_be_scanned(
         return Err(SqlError::new(
             PgSqlErrorCode::ERRCODE_WRONG_OBJECT_TYPE,
             about(format!(
-                "\"{name}\" is a view, or has row security, \
+                "{name} is a view, or has row security, \
                  partitions or child tables: reading it may run its \
-                 owner's code, which the maintenance worker does \
-                 only to rebuild"
+                 owner's code, which the maintenance worker does not"
             )),
         )
         .hint(format_sql(
             "Create a materialized view of the queries, as the \
              table's owner, and name it: ALTER INDEX %s SET \
              (calibration_queries = '<schema.materialized_view>');",
-            &[&index_name(index)],
+            &[&index.map_or_else(|| "...".to_string(), index_name)],
         )));
     }
     if !filled {
         return Err(wrong_state(about(format!(
-            "materialized view \"{name}\" has not been populated"
+            "materialized view {name} has not been populated"
         )))
         .hint(format_sql(
             "REFRESH MATERIALIZED VIEW %s;",
@@ -917,7 +956,7 @@ fn may_be_scanned(
     }
     if bytes > max_scanned_bytes() {
         return Err(invalid(about(format!(
-            "table \"{name}\" takes {} MB, dead rows and NULLs \
+            "table {name} takes {} MB, dead rows and NULLs \
              included: a few hundred queries are enough",
             bytes / 1_000_000
         )))
@@ -931,7 +970,7 @@ fn may_be_scanned(
     Ok(())
 }
 
-/// [`read`]'s draw without SQL ([`Purpose::WorkerTest`]), by another
+/// [`read`]'s draw without SQL (the worker's), by another
 /// hash, so not of the same queries: up to `limit` distinct vectors
 /// of `column` of `relid`, which [`may_be_scanned`], those of the
 /// least seeded hash of their components. `None` past [`MAX_ROWS`]
@@ -954,7 +993,7 @@ pub(crate) fn scan(
         // out of line, where no limit counts it.
         let checked = vector
             .map_err(|malformed| {
-                let what = format!("a query in \"{name}\"");
+                let what = format!("a query in {name}");
 
                 bad_data(about(malformed.message(&what))).hint(
                     "Re-embed or delete the row (a materialized \
@@ -1001,9 +1040,9 @@ pub(crate) fn scan(
     );
     if !scanned {
         return Err(wrong_type(about(format!(
-            "column {} of \"{name}\" changed type while it was \
+            "column {} of {name} changed type while it was \
              being read",
-            format_sql("%I", &[&column.name])
+            quoted(&column.name)
         )))
         .hint("Retry."));
     }
@@ -1035,9 +1074,9 @@ fn another_dim(
         .unwrap_or_else(|| "vector".to_string());
 
     wrong_type(about(format!(
-        "a query in \"{name}\" has {got} dimensions, the index has \
-         {dim}: a scheduled test reads every row, and one is enough \
-         to refuse the table"
+        "a query in {name} has {got} dimensions, the index has \
+         {dim}: the maintenance worker reads every row, and one is \
+         enough to refuse the table"
     )))
     // The cast makes pgvector's function the exact match, whatever
     // others there are for a domain over the type.
@@ -1069,9 +1108,10 @@ fn enough(
 ) -> Result<Drawn, SqlError> {
     if vectors.len() < MIN_QUERIES {
         return Err(invalid(about(format!(
-            "table \"{table}\" has {} distinct queries in column \
-             \"{column}\": calibration needs at least {MIN_QUERIES}",
-            vectors.len()
+            "table {table} has {} distinct queries in column {}: \
+             calibration needs at least {MIN_QUERIES}",
+            vectors.len(),
+            quoted(column)
         )))
         .hint(
             "Add a few hundred real queries, embedded with the \
@@ -1218,8 +1258,9 @@ fn read(
         if crate::pg::base_type(returned) != indexed_type {
             rejected = Some(
                 wrong_type(about(format!(
-                    "column \"{column}\" of \"{table}\" changed \
-                     type while it was being read"
+                    "column {} of {table} changed type while it \
+                     was being read",
+                    quoted(column)
                 )))
                 .hint("Retry."),
             );
@@ -1249,7 +1290,7 @@ fn read(
                         .expect("pg_cubelet: a query's hash is NULL");
                     rejected = Some(
                         bad_data(about(malformed.message(&format!(
-                            "a query in \"{table}\""
+                            "a query in {table}"
                         ))))
                         .hint(format!(
                             "Re-embed or delete the row. \
@@ -1291,6 +1332,11 @@ fn read(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A column's name as it is: `quoted` needs Postgres.
+    fn bare(name: &str) -> String {
+        name.to_string()
+    }
 
     /// Every component counts, in its place, and so does the seed.
     #[test]
@@ -1346,9 +1392,11 @@ mod tests {
             vector_column("loose", -1),
         ];
         assert_eq!(
-            choose_column("public.q", &columns, None, "vector", 768)
-                .unwrap()
-                .name,
+            choose_column(
+                "public.q", &columns, None, "vector", 768, bare
+            )
+            .unwrap()
+            .name,
             "embedding"
         );
     }
@@ -1363,9 +1411,11 @@ mod tests {
             ..vector_column(name, 8)
         };
         let choose = |columns: &[Column]| {
-            choose_column("public.q", columns, None, "vector", 8)
-                .map(|c| c.name.clone())
-                .map_err(|problem| problem.code)
+            choose_column(
+                "public.q", columns, None, "vector", 8, bare,
+            )
+            .map(|c| c.name.clone())
+            .map_err(|problem| problem.code)
         };
 
         let mixed =
@@ -1384,16 +1434,16 @@ mod tests {
     fn two_columns_of_the_dimension_are_ambiguous_and_the_error_names_both()
      {
         let columns = [vector_column("a", 8), vector_column("b", 8)];
-        let problem =
-            choose_column("public.q", &columns, None, "vector", 8)
-                .unwrap_err();
+        let problem = choose_column(
+            "public.q", &columns, None, "vector", 8, bare,
+        )
+        .unwrap_err();
         assert_eq!(
             problem.code,
             PgSqlErrorCode::ERRCODE_AMBIGUOUS_COLUMN
         );
         assert!(
-            problem.message.contains("\"a\"")
-                && problem.message.contains("\"b\""),
+            problem.message.contains("columns (a, b)"),
             "{problem:?}"
         );
         assert!(
@@ -1408,7 +1458,8 @@ mod tests {
                 &columns,
                 Some("b"),
                 "vector",
-                8
+                8,
+                bare,
             )
             .unwrap()
             .name,
@@ -1421,7 +1472,7 @@ mod tests {
         let none =
             [other_column("id", "int8"), other_column("q", "text")];
         let problem =
-            choose_column("public.q", &none, None, "vector", 8)
+            choose_column("public.q", &none, None, "vector", 8, bare)
                 .unwrap_err();
         assert_eq!(
             problem.code,
@@ -1436,9 +1487,10 @@ mod tests {
             vector_column("embedding", 1536),
             vector_column("loose", -1),
         ];
-        let problem =
-            choose_column("public.q", &wrong, None, "vector", 8)
-                .unwrap_err();
+        let problem = choose_column(
+            "public.q", &wrong, None, "vector", 8, bare,
+        )
+        .unwrap_err();
         assert_eq!(
             problem.code,
             PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH
@@ -1462,15 +1514,17 @@ mod tests {
             Some("embedding"),
             "halfvec",
             8,
+            bare,
         )
         .unwrap_err();
         assert!(
             named.message.contains("type vector, not halfvec(8)"),
             "{named:?}"
         );
-        let default =
-            choose_column("public.q", &columns, None, "halfvec", 8)
-                .unwrap_err();
+        let default = choose_column(
+            "public.q", &columns, None, "halfvec", 8, bare,
+        )
+        .unwrap_err();
         assert!(
             default.message.contains("no halfvec column"),
             "{default:?}"
@@ -1493,15 +1547,17 @@ mod tests {
             Some("q"),
             "vector",
             8,
+            bare,
         )
         .unwrap_err();
         assert_eq!(
             named.code,
             PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH
         );
-        let default =
-            choose_column("public.q", &lookalike, None, "vector", 8)
-                .unwrap_err();
+        let default = choose_column(
+            "public.q", &lookalike, None, "vector", 8, bare,
+        )
+        .unwrap_err();
         assert_eq!(
             default.code,
             PgSqlErrorCode::ERRCODE_UNDEFINED_COLUMN
@@ -1524,6 +1580,7 @@ mod tests {
                 Some(name),
                 "vector",
                 8,
+                bare,
             )
         };
         assert_eq!(pick("embedding").unwrap().name, "embedding");
@@ -1534,7 +1591,10 @@ mod tests {
             missing.code,
             PgSqlErrorCode::ERRCODE_UNDEFINED_COLUMN
         );
-        assert!(missing.message.contains("\"nope\""), "{missing:?}");
+        assert!(
+            missing.message.contains("no column nope"),
+            "{missing:?}"
+        );
 
         let wrong_type = pick("arr").unwrap_err();
         assert_eq!(

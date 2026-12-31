@@ -388,13 +388,27 @@ impl Sampler {
     /// held as `empty` is, normalized if `unit`, a first batch of
     /// as many of `places` as `fit` holds so; the places past it
     /// are spilled ([`offer`](Self::offer)).
+    #[cfg(test)]
     pub(crate) fn new(
+        places: Vec<usize>,
+        queries: Vec<u32>,
+        fit: Fit,
+        empty: Sample,
+        unit: bool,
+    ) -> Sampler {
+        Self::try_new(places, queries, fit, empty, unit)
+            .expect("pg_cubelet: no memory for the sample")
+    }
+
+    /// [`new`](Self::new), `None` where the memory for the first
+    /// batch is not to be had.
+    pub(crate) fn try_new(
         places: Vec<usize>,
         queries: Vec<u32>,
         fit: Fit,
         mut empty: Sample,
         unit: bool,
-    ) -> Sampler {
+    ) -> Option<Sampler> {
         let mut train: Vec<(usize, usize)> = places
             .iter()
             .enumerate()
@@ -414,9 +428,12 @@ impl Sampler {
                     || empty.held() == Held::FP8E3M4 && fit.rounds()),
             "pg_cubelet: a sampler of another holding"
         );
-        empty.resize(fit.rows(empty.held()).min(places.len()));
+        let first = fit.rows(empty.held()).min(places.len());
+        if !empty.try_resize(first) {
+            return None;
+        }
 
-        Sampler {
+        Some(Sampler {
             train,
             next_train: 0,
             places,
@@ -432,7 +449,7 @@ impl Sampler {
             left_out: HashSet::new(),
             one: None,
             found: Vec::new(),
-        }
+        })
     }
 
     /// With spare query rows of `rows` live ones, drawn by `seed`:
@@ -638,6 +655,25 @@ mod tests {
     /// An empty sample of `f32` rows of `dim`.
     fn f32s(dim: usize) -> Sample {
         Sample::zeroed(Held::FP32, dim, 0)
+    }
+
+    /// A first batch the memory refuses makes no sampler.
+    #[test]
+    fn a_sampler_the_memory_refuses_is_not_made() {
+        let make = || {
+            Sampler::try_new(
+                vec![4, 1, 9],
+                vec![1, 6],
+                own(Held::FP32, 3),
+                f32s(1),
+                false,
+            )
+        };
+        crate::engine::rows::REFUSE_RESIZE.set(true);
+        let refused = make();
+        crate::engine::rows::REFUSE_RESIZE.set(false);
+        assert!(refused.is_none());
+        assert!(make().is_some());
     }
 
     #[test]

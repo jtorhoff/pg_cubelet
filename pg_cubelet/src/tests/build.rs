@@ -2015,6 +2015,53 @@ fn a_table_no_memory_holds_is_read_again_and_says_so() {
     assert_eq!(index_digest(&format!("{table}_idx")), held);
 }
 
+/// Memory the system refuses k-means is an ERROR of this build, with
+/// what to change: left to the allocator it ends the backend, and
+/// the server restarts every session. `n_lists` sets the size, not
+/// `cubelet.build_work_mem`.
+#[pg_test]
+fn a_build_k_means_has_no_memory_for_fails_alone() {
+    install_am_opclasses();
+    let table = "kmeans_no_memory";
+    stream_table(table, 32, 3_000);
+    let refused = |hook: &'static std::thread::LocalKey<
+        std::cell::Cell<bool>,
+    >| {
+        hook.set(true);
+        let error = error_of(|| {
+            Spi::run(&format_sql(
+                "CREATE INDEX %I ON %I USING cubelet (embedding \
+                 vector_l2_ops) WITH (small_n_threshold = 100, \
+                 n_lists = 40)",
+                &[&format!("{table}_idx"), &table],
+            ))
+            .expect("an ERROR, not an SpiError");
+        });
+        hook.set(false);
+
+        error
+    };
+    let error = refused(&crate::engine::build::TEST_NO_SAMPLE_MEMORY);
+    assert_sql_error(
+        &error,
+        "53200",
+        &["out of memory for the rows k-means trains on"],
+    );
+    assert_sql_hint(&error, "lower cubelet.build_work_mem");
+    let error = refused(&crate::engine::build::TEST_NO_KMEANS_MEMORY);
+    assert_sql_error(
+        &error,
+        "53200",
+        &["out of memory for k-means", "40 lists of 32 dimensions"],
+    );
+    let hint = error.hint.as_deref().unwrap_or_default();
+    assert!(
+        hint.starts_with("free memory, or build fewer lists")
+            && hint.contains("then run the failed statement again"),
+        "{error:?}"
+    );
+}
+
 /// A cosine index finds unit rows and rows of other lengths alike,
 /// built or inserted, for a unit query and for the same query at
 /// another length: the rows the exact scan gives.

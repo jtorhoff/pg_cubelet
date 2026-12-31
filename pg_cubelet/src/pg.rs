@@ -1044,6 +1044,8 @@ pub(crate) struct Database {
     pub(crate) oid: pg_sys::Oid,
     /// In whatever encoding it was created in.
     pub(crate) name: CString,
+    /// `datallowconn`, and not one an interrupted `DROP DATABASE`
+    /// left invalid, which refuses every connection too.
     pub(crate) allows_connections: bool,
     pub(crate) is_template: bool,
 }
@@ -1078,7 +1080,9 @@ pub(crate) fn databases() -> Vec<Database> {
                 oid: form.oid,
                 name: CStr::from_ptr(form.datname.data.as_ptr())
                     .to_owned(),
-                allows_connections: form.datallowconn,
+                allows_connections: form.datallowconn
+                    && form.datconnlimit
+                        != pg_sys::DATCONNLIMIT_INVALID_DB,
                 is_template: form.datistemplate,
             });
         }
@@ -1150,6 +1154,13 @@ pub(crate) fn reserve_guc_prefix() {
 pub(crate) fn preloading() -> bool {
     // SAFETY: reads a backend global.
     unsafe { pg_sys::process_shared_preload_libraries_in_progress }
+}
+
+/// Whether pg_upgrade started this server (`-b`).
+pub(crate) fn binary_upgrade() -> bool {
+    // SAFETY: reads a backend global, set as the command line is
+    // parsed, before any library loads.
+    unsafe { pg_sys::IsBinaryUpgrade }
 }
 
 /// Makes this transaction's earlier commands visible to later ones.

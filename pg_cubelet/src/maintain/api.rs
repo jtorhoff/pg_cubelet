@@ -25,9 +25,8 @@ pub(super) fn require_table_owner(
 
     if !pg::owns_relation(table_relid, pg::current_user()) {
         errors::no_privilege(format!(
-            "{func}: must own \"{}\"'s underlying table (or be \
-             superuser)",
-            idx.name()
+            "{func}: must own the table of {} (or be superuser)",
+            format_sql("%I.%I", &[&idx.namespace(), &idx.name()])
         ))
         .hint("run it as the table's owner or a superuser")
         .raise();

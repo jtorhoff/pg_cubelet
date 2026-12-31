@@ -19,13 +19,14 @@ use super::{
     BuildCtx, Counted, Plan, Trained,
     hooks::{
         grouped_from, test_batch_rows, test_cancel_batches,
-        test_directory_groups, test_keep_rows, test_own_sample,
+        test_directory_groups, test_keep_rows, test_no_kmeans_memory,
+        test_no_sample_memory, test_own_sample,
     },
     memory::Batches,
     phases::{Phase, Phases, SCAN_SAMPLE_ROWS},
     report::{
         Shortfall, report_no_rows, report_short_count,
-        report_short_memory,
+        report_short_memory, retry_hint,
     },
 };
 
@@ -178,8 +179,11 @@ fn sample_and_train(
         Sample::zeroed(fit.native(), dim_n, 0)
     };
     let unit = ctx.metric == Metric::Cosine;
+    let lists = kmeans::batch_lists(seen, n_lists);
     let mut sampler =
-        Sampler::new(places, query_rows, fit, empty, unit)
+        Sampler::try_new(places, query_rows, fit, empty, unit)
+            .filter(|_| !test_no_sample_memory())
+            .unwrap_or_else(|| no_sample_memory(ctx))
             .with_spares(seen, ctx.seed);
     let mut later = LaterBatches::new(ctx.memory.spill());
     fill_sampler(
@@ -237,7 +241,7 @@ fn sample_and_train(
     );
     phases.begin(Phase::Kmeans, full as u64);
     let mut trained = sample.rows();
-    let km = KMeans::train_batches(
+    let km = KMeans::try_train_batches(
         &mut sample,
         TrainConfig {
             dim: dim_n,
@@ -259,7 +263,9 @@ fn sample_and_train(
 
             more
         },
-    );
+    )
+    .filter(|_| !test_no_kmeans_memory())
+    .unwrap_or_else(|| no_memory(ctx, lists));
     if batches == Batches::Several {
         debug1!(
             "pg_cubelet: k-means trained on {trained} rows in \
@@ -272,6 +278,49 @@ fn sample_and_train(
     phases.end();
 
     (Some(km), found)
+}
+
+/// The system refused the memory for the first batch of k-means'
+/// sample, which `cubelet.build_work_mem` sizes, down to 10 rows a
+/// list. An ERROR: an allocation that cannot fail would have ended
+/// the backend, and every other session with it.
+fn no_sample_memory(ctx: &BuildCtx) -> ! {
+    crate::errors::SqlError::new(
+        PgSqlErrorCode::ERRCODE_OUT_OF_MEMORY,
+        "pg_cubelet: out of memory for the rows k-means trains on",
+    )
+    .hint(format!(
+        "free memory, lower cubelet.build_work_mem, or build fewer \
+         lists (n_lists), then {}",
+        retry_hint(ctx.idx)
+    ))
+    .raise()
+}
+
+/// The system refused the memory k-means works in. `n_lists` sets
+/// its size, whatever `cubelet.build_work_mem`. An ERROR, as
+/// [`no_sample_memory`].
+fn no_memory(
+    ctx: &BuildCtx,
+    lists: usize,
+) -> ! {
+    let need = kmeans::scratch_bytes(lists, ctx.dim_n);
+
+    crate::errors::SqlError::new(
+        PgSqlErrorCode::ERRCODE_OUT_OF_MEMORY,
+        format!(
+            "pg_cubelet: out of memory for k-means: {lists} lists \
+             of {} dimensions take it {} MB, besides the sample",
+            ctx.dim_n,
+            need.div_ceil(1 << 20)
+        ),
+    )
+    .hint(format!(
+        "free memory, or build fewer lists (n_lists, 0 for the \
+         square root of the row count), then {}",
+        retry_hint(ctx.idx)
+    ))
+    .raise()
 }
 
 /// The k-means sample's rows past its first batch: put into a sort

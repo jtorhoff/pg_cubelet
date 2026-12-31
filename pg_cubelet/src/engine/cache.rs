@@ -1,7 +1,7 @@
 //! The backend's cache of each index's metapage, centroid directory
 //! and rotation: read or built once per relcache lifetime and
-//! metapage generation (a split or new groups reload the directory;
-//! the rotation survives), not once per call.
+//! metapage generation (a split, a rewrite or new groups reload the
+//! directory; the rotation survives), not once per call.
 //!
 //! Owned by Rust and refcounted, so nothing a scan holds can dangle:
 //! an invalidation processed mid-scan (the first lock a backend takes
@@ -14,7 +14,7 @@
 //! of it.
 //!
 //! Staleness: the metapage and the directory change through a
-//! rebuild, which swaps the relfilenode, and a split
+//! rebuild, which swaps the relfilenode, and a split or a rewrite
 //! (`engine::split`) or new groups (`engine::regroup`), which bump
 //! the metapage's generation in the record that changes the
 //! directory, as a new calibration does (`engine::recalibrate`):

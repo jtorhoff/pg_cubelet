@@ -224,6 +224,13 @@ enum Values {
     },
 }
 
+#[cfg(test)]
+thread_local! {
+    /// TEST-ONLY: [`Sample::try_resize`] refuses.
+    pub(crate) static REFUSE_RESIZE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
 impl Sample {
     /// `rows` rows of zeros held as `held`, which is not E3M4: an
     /// E3M4 sample is [`about`](Self::about) a center (panics).
@@ -404,6 +411,43 @@ impl Sample {
         }
     }
 
+    /// [`resize`](Self::resize) to more rows, `false` where the
+    /// memory is not to be had: a failed allocation aborts the
+    /// backend, and the server restarts.
+    pub(crate) fn try_resize(
+        &mut self,
+        rows: usize,
+    ) -> bool {
+        #[cfg(test)]
+        if REFUSE_RESIZE.get() {
+            return false;
+        }
+        let Some(n) = self.dim.checked_mul(rows) else {
+            return false;
+        };
+        let reserved = match &mut self.values {
+            Values::FP32(v) => {
+                v.try_reserve_exact(n.saturating_sub(v.len())).is_ok()
+            }
+            Values::FP16(v) => {
+                v.try_reserve_exact(n.saturating_sub(v.len())).is_ok()
+            }
+            Values::FP8E3M4 { codes, scales, .. } => {
+                let more = rows.saturating_sub(scales.len());
+
+                codes
+                    .try_reserve_exact(n.saturating_sub(codes.len()))
+                    .is_ok()
+                    && scales.try_reserve_exact(more).is_ok()
+            }
+        };
+        if reserved {
+            self.resize(rows);
+        }
+
+        reserved
+    }
+
     /// `rows` rows: the first as they are, any more of zeros.
     pub(crate) fn resize(
         &mut self,
@@ -563,6 +607,20 @@ mod tests {
             Held::FP32 | Held::FP16 => {
                 Sample::zeroed(held, dim, rows)
             }
+        }
+    }
+
+    /// A sample the memory cannot hold is refused and left as it
+    /// was; one it can is resized.
+    #[test]
+    fn a_sample_the_memory_cannot_hold_is_refused() {
+        for held in [Held::FP32, Held::FP16, Held::FP8E3M4] {
+            let mut sample = zeros(held, 8, 2);
+            assert!(!sample.try_resize(usize::MAX / 64), "{held:?}");
+            assert!(!sample.try_resize(usize::MAX), "{held:?}");
+            assert_eq!(sample.rows(), 2, "{held:?}");
+            assert!(sample.try_resize(5), "{held:?}");
+            assert_eq!(sample.rows(), 5, "{held:?}");
         }
     }
 

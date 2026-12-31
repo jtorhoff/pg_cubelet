@@ -4355,9 +4355,9 @@ fn an_advisory_lock_stops_no_worker() {
             &format_sql("SET ROLE %I", &[&owner]),
             "BEGIN",
             &format_sql(
-                "DO $d$ BEGIN PERFORM pg_advisory_lock(%s, (SELECT \
-                 oid::INTEGER FROM pg_database WHERE datname = \
-                 current_database())); END $d$",
+                "DO $d$ BEGIN PERFORM pg_advisory_lock(\
+                 %L::INTEGER, (SELECT oid::INTEGER FROM pg_database \
+                 WHERE datname = current_database())); END $d$",
                 &[&crate::worker::WORKER_LOCK_MAGIC],
             ),
         ],
@@ -4372,16 +4372,25 @@ fn an_advisory_lock_stops_no_worker() {
 
 /// The worker runs its checks at READ COMMITTED whatever its
 /// database's default: their reads under a lock are to see what was
-/// committed before it.
+/// committed before it. Nor does it take the database's role or
+/// read-only default, with which no round could record anything.
 #[pg_test]
 fn the_worker_pins_what_a_databases_owner_can_set() {
     Spi::run(
         r#"
+            CREATE ROLE cubelet_pinned_away;
+
             SET default_transaction_isolation = 'serializable';
 
             SET transaction_timeout = '10min';
 
-            SET search_path = public
+            SET search_path = public;
+
+            SET default_transaction_read_only = ON;
+
+            SET exit_on_error = ON;
+
+            SET ROLE cubelet_pinned_away
         "#,
     )
     .expect("the database's settings");
@@ -4400,6 +4409,73 @@ fn the_worker_pins_what_a_databases_owner_can_set() {
     );
     assert_eq!(setting("search_path"), "pg_catalog, pg_temp");
     assert_eq!(setting("transaction_timeout"), "0");
+    assert_eq!(setting("role"), "none");
+    assert_eq!(setting("default_transaction_read_only"), "off");
+    assert_eq!(setting("exit_on_error"), "off");
+}
+
+/// `ALTER DATABASE .. SET role`, a session user and a read-only
+/// default are for the database's sessions: the worker's round reads
+/// and writes the extension's tables all the same, and after a plain
+/// REINDEX as the table's owner it is no role of the database's
+/// choosing.
+#[pg_test]
+fn a_databases_role_and_read_only_default_stop_no_round() {
+    let db = "cubelet_worker_db_role";
+    let (conninfo, before) = drifted_schedule(db);
+    let here = dblink_conninfo();
+    let owner = format!("{db}_owner");
+    dblink_exec(
+        &here,
+        &format_sql(
+            "ALTER DATABASE %I SET cubelet.maintain_concurrently = \
+             off",
+            &[&db],
+        ),
+    );
+    // No client's session user, but a background worker's.
+    // Before the role, which it would set to none.
+    dblink_exec(
+        &here,
+        &format_sql(
+            "ALTER DATABASE %I SET session_authorization = %I",
+            &[&db, &owner],
+        ),
+    );
+    dblink_exec(
+        &here,
+        &format_sql(
+            "ALTER DATABASE %I SET role = %I",
+            &[&db, &owner],
+        ),
+    );
+    dblink_exec(
+        &here,
+        &format_sql(
+            "ALTER DATABASE %I SET default_transaction_read_only = \
+             on",
+            &[&db],
+        ),
+    );
+    let (worker, _) = start_round(db);
+    worker.wait_for_shutdown().expect("the round ended");
+    // This test's sessions there are to read the schedule.
+    dblink_exec(
+        &here,
+        &format_sql("ALTER DATABASE %I RESET role", &[&db]),
+    );
+
+    assert_eq!(
+        dblink_i64(&conninfo, "SELECT 'ric_idx'::REGCLASS::OID"),
+        before,
+        "a plain REINDEX keeps the index"
+    );
+    assert_eq!(
+        rebuilt_schedule(&conninfo),
+        1,
+        "rebuilt and recorded"
+    );
+    drop_scratch(db);
 }
 
 /// And not for one transaction: the rebuild after a check, with the
@@ -4604,6 +4680,76 @@ fn a_check_runs_no_code_of_the_tables_owner() {
     let (worker, _) = start_round(db);
     worker.wait_for_shutdown().expect("the next round ended");
     assert_eq!(tested("true"), 1, "on the materialized view");
+    drop_scratch(db);
+}
+
+/// Nor does the worker run such a view to rebuild an index: it
+/// calibrates on rows of the table, and on a materialized view's.
+#[pg_test]
+fn a_worker_rebuild_runs_no_code_of_the_tables_owner() {
+    let db = "cubelet_worker_rebuild_view";
+    let (conninfo, _) = drifted_schedule(db);
+    dblink_exec(
+        &conninfo,
+        r#"
+            CREATE FUNCTION ric_trap(v VECTOR) RETURNS VECTOR
+                LANGUAGE plpgsql
+                AS $f$
+            BEGIN
+                -- Ends the session: no handler catches it.
+                PERFORM set_config('transaction_timeout', '1', TRUE);
+                PERFORM pg_sleep(600);
+                RETURN v;
+            END
+            $f$;
+
+            CREATE VIEW ric_queries AS
+            SELECT public.ric_trap(embedding)::VECTOR(16)
+                AS embedding
+            FROM public.ric;
+
+            CREATE MATERIALIZED VIEW ric_sample AS
+            SELECT embedding
+            FROM public.ric
+            WHERE
+                id <= 200;
+
+            GRANT SELECT ON ric_queries, ric_sample TO PUBLIC;
+
+            ALTER INDEX ric_idx SET (calibration_queries =
+                'public.ric_queries')
+        "#,
+    );
+    let calibrated_on = |source: &str| {
+        dblink_i64(
+            &conninfo,
+            &format_sql(
+                r#"
+                    SELECT COUNT(*)
+                    FROM cubelet.index_calibration('ric_idx')
+                    WHERE
+                        queries_source = %L
+                "#,
+                &[&source],
+            ),
+        )
+    };
+
+    let (worker, _) = start_round(db);
+    assert!(ends_within_30s(&worker), "the view held the round");
+    worker.wait_for_shutdown().expect("the round ended");
+    assert_eq!(rebuilt_schedule(&conninfo), 1, "rebuilt");
+    assert_eq!(calibrated_on("fallback"), 1, "on rows");
+
+    dblink_exec(
+        &conninfo,
+        "ALTER INDEX ric_idx SET (calibration_queries = \
+         'public.ric_sample')",
+    );
+    dblink_exec(&conninfo, &owe_sql("ric_idx"));
+    let (worker, _) = start_round(db);
+    worker.wait_for_shutdown().expect("the next round ended");
+    assert_eq!(calibrated_on("table"), 1, "the materialized view");
     drop_scratch(db);
 }
 

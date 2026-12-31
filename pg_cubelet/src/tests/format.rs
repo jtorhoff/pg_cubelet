@@ -160,7 +160,7 @@ fn am_format_older_index_is_refused_until_reindex() {
         assert_eq!(am_format_stored(&index, "main"), 2, "{table}");
 
         let named = format!(
-            "pg_cubelet index '{index}' has format version 2"
+            "pg_cubelet index public.{index} has format version 2"
         );
         let sql = format_sql(
             r#"
@@ -259,7 +259,7 @@ fn am_format_another_format_is_refused_until_reindex() {
             "{what}"
         );
 
-        let named = format!("pg_cubelet index '{index}' {what}");
+        let named = format!("pg_cubelet index public.{index} {what}");
         let hint = format_sql("REINDEX INDEX public.%I", &[&index]);
         let refused = |error: SqlError| {
             assert_sql_error(
@@ -569,11 +569,11 @@ fn am_format_index_format_rejects_other_relations_and_unknown_pages()
     assert_eq!(am_format_of("am_fmt_misc_idx"), (None, false));
 }
 
-/// A layout tag other than 7 (pg_pinecone's 2 and 3, older ones no
-/// release wrote) is unknown: refused like a corrupt block 0.
+/// A layout tag other than this build's 8 is unknown: refused like a
+/// corrupt block 0.
 #[pg_test]
-fn am_format_pg_pinecone_layout_tags_are_unknown() {
-    let table = "am_fmt_pinecone";
+fn am_format_other_layout_tags_are_unknown() {
+    let table = "am_fmt_tags";
     let vectors = am_format_native(table, false);
     let index = format!("{table}_idx");
     let sql = format_sql(
@@ -587,7 +587,7 @@ fn am_format_pg_pinecone_layout_tags_are_unknown() {
     );
     let literal = vector_literal(&vectors[7]);
 
-    for tag in [1, 2, 3, 4, 5, 6] {
+    for tag in [0, 1, 7, 9] {
         am_format_write(&index, 0, tag);
         assert_eq!(am_format_of(&index), (None, false), "tag {tag}");
         Spi::run("SET enable_seqscan = OFF")

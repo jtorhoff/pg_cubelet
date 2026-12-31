@@ -1132,7 +1132,12 @@ drill_insert_batch() {
     # such record exists on disk (the walker containment above is one-way
     # for exactly this reason; VACUUM reclaims the strays).
     local idx_committed
-    idx_committed="$(db -tAc "SET enable_seqscan = off; SET cubelet.am_enabled = on; SET cubelet.scan_fraction = 1.0; SET cubelet.rescore_multiplier = 1000;         SELECT count(*) FROM (SELECT id FROM $table ORDER BY embedding <-> (SELECT embedding FROM $table WHERE id = $((n + 1))) LIMIT 100000) s WHERE s.id > $n" | tail -n1)"
+    # Checked: a scan that fails leaves no count, and `-gt` on none is an error, not a leak found.
+    if ! idx_committed="$(db -tAc "SET enable_seqscan = off; SET cubelet.am_enabled = on; SET cubelet.scan_fraction = 1.0; SET cubelet.rescore_multiplier = 1000;         SELECT count(*) FROM (SELECT id FROM $table ORDER BY embedding <-> (SELECT embedding FROM $table WHERE id = $((n + 1))) LIMIT 100000) s WHERE s.id > $n" | tail -n1)" \
+        || [[ ! $idx_committed =~ ^[0-9]+$ ]]; then
+        record D7_INSERT FAIL "the post-crash scan of the whole index failed (got '$idx_committed')"
+        return
+    fi
     if [ "$idx_committed" -gt "$committed" ]; then
         record D7_INSERT FAIL "index served MORE inserted rows ($idx_committed) than the heap committed ($committed) -- an uncommitted insert leaked"
         return

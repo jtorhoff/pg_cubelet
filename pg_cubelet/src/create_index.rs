@@ -22,8 +22,9 @@ use crate::{
 /// The metric `cubelet.create_index` was passed as `name`.
 fn metric_named(name: &str) -> Metric {
     opclass::metric_named(name).unwrap_or_else(|| {
-        invalid(format!(
-            "cubelet.create_index: metric '{name}' is not supported"
+        invalid(format_sql(
+            "cubelet.create_index: metric %L is not supported",
+            &[&name],
         ))
         .hint("pass metric => 'cosine', 'l2', or 'ip'")
         .raise()
@@ -62,8 +63,8 @@ fn missing_column(
     table_ident: &str,
 ) -> ! {
     undefined_column(format!(
-        "cubelet.create_index: {what} \"{column}\" not found on \
-         {display}"
+        "cubelet.create_index: {what} {} not found on {display}",
+        format_sql("%I", &[&column])
     ))
     .hint(format_sql("\\d %s lists its columns", &[&table_ident]))
     .raise()

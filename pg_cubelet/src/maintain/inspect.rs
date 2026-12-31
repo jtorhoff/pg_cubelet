@@ -31,8 +31,8 @@ fn require_readable(
         errors::SqlError::new(
             PgSqlErrorCode::ERRCODE_UNDEFINED_TABLE,
             format!(
-                "{func}: the table of \"{}\" was dropped meanwhile",
-                idx.name()
+                "{func}: the table of {} was dropped meanwhile",
+                format_sql("%I.%I", &[&idx.namespace(), &idx.name()])
             ),
         )
         .hint(format_sql(
@@ -45,9 +45,9 @@ fn require_readable(
 
     if !readable {
         errors::no_privilege(format!(
-            "{func}: insufficient privilege — SELECT on \"{}\"'s \
-             underlying table is required",
-            idx.name()
+            "{func}: insufficient privilege — SELECT on the table \
+             of {} is required",
+            format_sql("%I.%I", &[&idx.namespace(), &idx.name()])
         ))
         .hint("GRANT SELECT on the underlying table to this role")
         .raise();

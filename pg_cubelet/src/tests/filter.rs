@@ -171,9 +171,7 @@ fn the_filter_check_reads_the_index_collation() {
     );
 }
 
-/// Filtered or not, a build writes the one metapage layout (tag
-/// 8), never pg_pinecone's 2 or 3 or a development build's 4 to
-/// 7.
+/// Filtered or not, a build writes the one metapage layout, tag 8.
 #[pg_test]
 fn am_metapage_tag_is_8_filtered_or_not() {
     install_am_opclasses();

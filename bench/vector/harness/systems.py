@@ -133,8 +133,6 @@ class System:
     dimension: int | None = None  # filled from the dataset before index build
 
     def __post_init__(self):
-        if self.kind == "pg_pinecone_native":  # configs from before the rename to pg_cubelet
-            self.kind = "pg_cubelet_native"
         if self.storage_type not in ("vector", "halfvec"):
             raise ValueError(f"{self.name}: unknown storage_type {self.storage_type!r}")
         if self.index_type not in ("vector", "halfvec"):

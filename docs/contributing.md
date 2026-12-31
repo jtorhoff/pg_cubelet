@@ -3,11 +3,11 @@
 ## Schema changes and upgrade scripts
 
 From 0.1.0, pg_cubelet's first release, on, a release upgrades in place: install the new files, restart
-Postgres, then `ALTER EXTENSION pg_cubelet UPDATE` ([runbook](runbook.md#upgrading-pg_cubelet)). Nothing upgrades
-from pg_pinecone ([runbook](runbook.md#moving-from-pg_pinecone)), so v0.1.0 is the first base. Anything that changes
-what `CREATE EXTENSION` builds (a table, column, constraint, index, event trigger, view, function
-signature or body in SQL, an operator class) needs a line in the upgrade script of the cycle, or the
-upgraded catalog stops matching a fresh install. The upgrade drill says so (below).
+Postgres, then `ALTER EXTENSION pg_cubelet UPDATE` ([runbook](runbook.md#upgrading-pg_cubelet)). Nothing
+upgrades from pg_pinecone, so v0.1.0 is the first base. Anything that changes what `CREATE EXTENSION` builds
+(a table, column, constraint, index, event trigger, view, function signature or body in SQL, an operator
+class) needs a line in the upgrade script of the cycle, or the upgraded catalog stops matching a fresh
+install. The upgrade drill says so (below).
 
 ### Where the script lives
 
@@ -148,8 +148,8 @@ WARNING goes through `errors::Notice`, with `.detail()` and `.hint()`.
 | bad argument value or unknown name | 22023 | `invalid` | `metric 'bogus' is not supported` |
 | vector content (dimension, non-finite) | 22000 | `bad_data` | `cannot index a vector with a non-finite value` |
 | indexed, but in the wrong state | 55000 | `wrong_state` | `index metapage has unknown version` |
-| column not on the table | 42703 | `undefined_column` | `filter column "x" not found on t` |
-| column of a type the index cannot take | 42804 | `wrong_type` | `column "x" of t has type text, not vector or halfvec` |
+| column not on the table | 42703 | `undefined_column` | `filter column x not found on public.t` |
+| column of a type the index cannot take | 42804 | `wrong_type` | `column x of public.t has type text, not vector or halfvec` |
 | refused by design | 0A000 | `unsupported` | `partial indexes are not supported` |
 | privilege | 42501 | `no_privilege` | `must own the table` |
 | dimension or row caps | 54000 | `limit` | `supports at most N dimensions` |

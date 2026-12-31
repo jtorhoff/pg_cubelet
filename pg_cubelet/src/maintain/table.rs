@@ -106,7 +106,7 @@ extension_sql!(
 // as the table's current owner (`SET ROLE`, resolved each attempt),
 // so Postgres's own checks apply to that role instead of the
 // worker's superuser.
-// A failure's rollback undoes the `SET ROLE`, so `RESET ROLE` covers
+// A failure's rollback undoes the `SET ROLE`; `SET ROLE NONE` covers
 // the success path. The function's `SET search_path` pins name
 // resolution for the whole call, restored on any exit.
 extension_sql!(
@@ -193,7 +193,9 @@ extension_sql!(
                 EXECUTE pg_catalog.format('SET ROLE %I', v_owner);
                 EXECUTE pg_catalog.format('REINDEX INDEX %I.%I',
                     v_schema, v_index);
-                RESET ROLE;
+                -- Not RESET, which goes back to a role the database
+                -- sets (ALTER DATABASE .. SET role).
+                SET ROLE NONE;
                 PERFORM pg_catalog.set_config('lock_timeout',
                     v_lock_timeout, TRUE);
                 reindexed := TRUE;

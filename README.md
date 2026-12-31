@@ -181,8 +181,8 @@ and encoded against the centroid as stored, so the rounding hardly affects their
 PostgreSQL page, and so must a block of 16 vector codes, together with the other fields of its records; this
 imposes the current maximum dimensionality of 3,776.
 
-Sessions read the directory into memory, and again after a list split, a regrouping or a recalibration, and compare
-centroids there as 32-bit floats. They share one copy if it takes 1 MB or more, where
+Sessions read the directory into memory, and again after a list split or rewrite, a regrouping or a recalibration,
+and compare centroids there as 32-bit floats. They share one copy if it takes 1 MB or more, where
 [shared memory allows](docs/reference.md#memory-of-the-centroid-directory).
 
 ### Build
@@ -323,6 +323,11 @@ subset of a larger dataset.
   gradually make the directory unbalanced. The default number of lists to probe grows with the square root of the
   number of lists.
 
+- **Reclaiming space.** Insertions only append, so the pages that `VACUUM` empties in the middle of a list are not
+  filled again. Once a list occupies more than twice the pages its entries need, `VACUUM` copies it onto full
+  pages and switches the list over, as a split does; a later `VACUUM` frees the old pages for reuse. The entries
+  and the centroid are unchanged.
+
 - **Directory reorganization.** Once groups become sufficiently crowded (approximately twice the expected
   occupancy), or an index with only one group reaches 1,000 lists, `VACUUM` rebuilds the
   [grouping](#the-centroid-directory-and-its-groups) of list centroids. A new directory is written alongside the
@@ -407,9 +412,9 @@ handled.
 ## Origin
 
 `pg_cubelet` is a fork of [pg_pinecone](https://github.com/pinecone-io/pg_pinecone) by Pinecone Systems, Inc. It
-keeps only the native index engine and drops the rest, including the parts that call Pinecone's service. It is not
-affiliated with or endorsed by Pinecone. The [runbook](docs/runbook.md#moving-from-pg_pinecone) describes how to move
-from pg_pinecone.
+keeps only the native index engine and drops the rest, including the parts that call Pinecone's service. Its on-disk
+format, schema and settings are its own, so a pg_pinecone installation cannot be upgraded to it. It is not affiliated
+with or endorsed by Pinecone.
 
 ## License
 

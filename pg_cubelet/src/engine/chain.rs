@@ -382,7 +382,8 @@ fn retired_chain(
             pgrx::PgSqlErrorCode::ERRCODE_T_R_SERIALIZATION_FAILURE,
             format!(
                 "pg_cubelet: index {} changed under this scan: \
-                 a VACUUM that split a list reused block {block}",
+                 a VACUUM that split or rewrote a list reused block \
+                 {block}",
                 index.qualified_name()
             ),
         )

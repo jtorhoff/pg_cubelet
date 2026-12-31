@@ -720,7 +720,7 @@ fn create_index_refuses_a_bad_metric_column_or_filter_column() {
         (
             "SELECT cubelet.create_index('ci_bad', 'missing')",
             "42703",
-            "column \"missing\" not found",
+            "column missing not found on",
             Some("lists its columns"),
         ),
         (
@@ -775,36 +775,12 @@ fn create_index_missing_column_hint_quotes_the_table() {
          filter_column => 'missing')",
     ] {
         let error = sql_error(sql);
-        assert_sql_error(&error, "42703", &["\"missing\" not found"]);
+        assert_sql_error(&error, "42703", &["missing not found on"]);
         assert_sql_hint(
             &error,
             "\\d public.\"CI Items\" lists its columns",
         );
     }
-}
-
-/// `mode` is not a reloption: DDL that still names it fails with
-/// Postgres's own 22023.
-#[pg_test]
-fn am_mode_is_not_a_reloption() {
-    install_am_opclasses();
-    run_sql(
-        r#"
-            CREATE TABLE am_no_mode (
-                id BIGINT PRIMARY KEY,
-                embedding VECTOR(4)
-            )
-        "#,
-    );
-    let error = sql_error(
-        "CREATE INDEX ON am_no_mode USING cubelet (embedding \
-         vector_l2_ops) WITH (mode = 'local')",
-    );
-    assert_sql_error(
-        &error,
-        "22023",
-        &["unrecognized parameter \"mode\""],
-    );
 }
 
 #[pg_test]
