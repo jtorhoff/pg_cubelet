@@ -5,8 +5,8 @@
 
 An open-source PostgreSQL extension that adds a vector index access method, `cubelet`, to the
 Postgres database you already run. Keep your tables and your pgvector queries; the index is built,
-stored and searched inside Postgres, in WAL-logged pages like any other index's, with no account or
-network access.
+stored and searched inside Postgres, in WAL-logged pages like any other index's. Each vector is stored
+as a corner of a small hypercube centered on its cluster's centroid, hence the name.
 
 - **IVF with RaBitQ codes**: a build clusters the rows into lists and stores each vector as a code of
   about one bit per dimension. A search scores the codes in the lists nearest the query, then rescores
