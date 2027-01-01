@@ -171,9 +171,9 @@ fn the_filter_check_reads_the_index_collation() {
     );
 }
 
-/// Filtered or not, a build writes the one metapage layout, tag 8.
+/// Filtered or not, a build writes the one metapage layout, tag 9.
 #[pg_test]
-fn am_metapage_tag_is_8_filtered_or_not() {
+fn am_metapage_tag_is_9_filtered_or_not() {
     install_am_opclasses();
     let table = "am_filtered_meta_ver";
     run_fmt(
@@ -218,8 +218,8 @@ fn am_metapage_tag_is_8_filtered_or_not() {
         .expect("version tag query")
         .expect("not null")
     };
-    assert_eq!(version_of(&format!("{table}_plain")), 8);
-    assert_eq!(version_of(&format!("{table}_filt")), 8);
+    assert_eq!(version_of(&format!("{table}_plain")), 9);
+    assert_eq!(version_of(&format!("{table}_filt")), 9);
 }
 
 /// Mode L end-to-end (recall 1.0 by construction at ~1%

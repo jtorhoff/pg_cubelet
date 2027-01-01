@@ -103,7 +103,7 @@ impl ListBody {
     }
 
     /// [`finish`](Self::finish) for a page that replaces `old` where
-    /// it is: `old`'s links, chain id, flags and `tried`.
+    /// it is: `old`'s links, chain id, flags, `tried` and `retired`.
     pub(crate) fn finish_rewrite(
         self,
         old: &ListPage<'_>,
@@ -111,6 +111,7 @@ impl ListBody {
         let mut body = self.finish(old.next_block, old.chain_id);
         set_flags_in_place(&mut body, old.flags);
         set_tried_in_place(&mut body, old.tried);
+        retire_in_place(&mut body, old.retired);
 
         body
     }
@@ -252,6 +253,28 @@ pub(crate) fn set_tried_in_place(
         .copy_from_slice(&rows.to_le_bytes());
 }
 
+/// Sets a sealed tail's `retired` (`pages` module docs) in place.
+pub(crate) fn retire_in_place(
+    buf: &mut [u8],
+    stamp: u64,
+) {
+    buf[RETIRED_OFFSET..RETIRED_OFFSET + 8]
+        .copy_from_slice(&stamp.to_le_bytes());
+}
+
+/// The `retired` of the page whose contents are `buf`, a list's or a
+/// directory's, if it is sealed.
+pub(crate) fn retired_of(buf: &[u8]) -> Option<u64> {
+    let header = buf.get(..LIST_HEADER_SIZE)?;
+    if read_u32(header, FLAGS_OFFSET) & PageFlags::SEALED == 0 {
+        return None;
+    }
+
+    header[RETIRED_OFFSET..]
+        .first_chunk()
+        .map(|stamp| u64::from_le_bytes(*stamp))
+}
+
 /// The chain id in the header of the list or directory page whose
 /// contents are `buf`, at one offset in both: a reader checks it
 /// before it parses the page, so a reused one is not taken for its
@@ -315,6 +338,8 @@ pub(crate) struct ListPage<'a> {
     flags: PageFlags,
     /// On a head: the rows when a split last came to nothing.
     pub(crate) tried: u32,
+    /// On a sealed tail: the stamp of the chain's retirement.
+    retired: u64,
     geo: Geometry,
     codes: &'a [u8],
     rnorm: &'a [u8],
@@ -372,6 +397,7 @@ impl<'a> ListPage<'a> {
         let chain_id = read_u32(buf, CHAIN_ID_OFFSET);
         let flags = PageFlags(read_u32(buf, FLAGS_OFFSET));
         let tried = read_u32(buf, TRIED_OFFSET);
+        let retired = retired_of(buf).unwrap_or(0);
         if n > geo.capacity {
             return Err(format!(
                 "n_in_page {n} exceeds this page's capacity {}",
@@ -385,6 +411,7 @@ impl<'a> ListPage<'a> {
                 chain_id,
                 flags,
                 tried,
+                retired,
                 geo,
                 codes: &[],
                 rnorm: &[],
@@ -415,6 +442,7 @@ impl<'a> ListPage<'a> {
             chain_id,
             flags,
             tried,
+            retired,
             geo,
             codes: region(
                 buf,

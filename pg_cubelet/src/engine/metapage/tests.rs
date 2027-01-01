@@ -24,7 +24,7 @@ fn the_format_word_is_the_low_byte() {
 /// Any tag but this build's is unknown.
 #[test]
 fn an_unknown_tag_has_no_format() {
-    for tag in [0, 2, 3, 4, 5, 6, 7, 9, u32::MAX] {
+    for tag in [0, 2, 3, 4, 5, 6, 7, 8, 10, u32::MAX] {
         let page = payload(tag, 2);
         assert_eq!(format_of(&page), None);
     }
@@ -40,8 +40,8 @@ fn decode_reads_fields_only_of_this_format_and_layout() {
         panic!("this build's page does not decode as format 3");
     };
     assert_eq!(raw, MetaPageRaw::decode(&written));
-    assert_eq!(decode(&written).stored(), Some(at(3, 4)));
-    for stored in [at(2, 0), at(3, 0), at(3, 3), at(3, 5), at(4, 0)] {
+    assert_eq!(decode(&written).stored(), Some(at(3, 5)));
+    for stored in [at(2, 0), at(3, 0), at(3, 4), at(3, 6), at(4, 0)] {
         let mut page = written;
         page[FORMAT_OFFSET..]
             .copy_from_slice(&stored.word().to_ne_bytes());
@@ -53,7 +53,7 @@ fn decode_reads_fields_only_of_this_format_and_layout() {
             "{stored:?}"
         );
     }
-    for tag in [0, 2, 3, 4, 5, 6, 7, 9, u32::MAX] {
+    for tag in [0, 2, 3, 4, 5, 6, 7, 8, 10, u32::MAX] {
         let mut page = written;
         page[..4].copy_from_slice(&tag.to_ne_bytes());
         assert!(
@@ -134,7 +134,7 @@ fn at(
 fn the_layout_rides_in_the_second_byte_of_the_format_word() {
     assert_eq!(
         Stored::from_word(META_TAG, Format::V3.word()),
-        at(3, 4)
+        at(3, 5)
     );
     for (word, format, layout) in [
         (0, 0, 0),
@@ -154,7 +154,7 @@ fn the_layout_rides_in_the_second_byte_of_the_format_word() {
         );
     }
 
-    for stored in [at(3, 3), at(3, 0), at(3, 2), at(2, 0), at(3, 4)] {
+    for stored in [at(3, 3), at(3, 0), at(3, 2), at(2, 0), at(3, 5)] {
         assert_eq!(
             Stored::from_word(META_TAG, stored.word()),
             stored
@@ -174,8 +174,8 @@ fn peek_reads_only_an_index_of_this_format_and_layout() {
         (u32::MAX, (Some(i32::MAX), false)),
         (at(3, 1).word(), (Some(3), false)),
         (at(3, 2).word(), (Some(3), false)),
-        (at(3, 3).word(), (Some(3), false)),
-        (at(3, 5).word(), (Some(3), false)),
+        (at(3, 4).word(), (Some(3), false)),
+        (at(3, 6).word(), (Some(3), false)),
     ] {
         let mut page = written;
         page[FORMAT_OFFSET..].copy_from_slice(&word.to_ne_bytes());
@@ -452,12 +452,12 @@ fn the_refusal_text_names_the_index_the_format_and_reindex() {
     assert_eq!(
         format_message("docs_idx", at(3, 0)),
         "pg_cubelet index docs_idx has format version 3 with \
-         page layout 0 (this build reads layout 4): REINDEX it"
+         page layout 0 (this build reads layout 5): REINDEX it"
     );
     assert_eq!(
         format_message("docs_idx", at(3, 1)),
         "pg_cubelet index docs_idx has format version 3 with \
-         page layout 1 (this build reads layout 4): REINDEX it"
+         page layout 1 (this build reads layout 5): REINDEX it"
     );
     assert_eq!(
         format_message("docs_idx", at(4, 0)),
@@ -886,10 +886,10 @@ fn a_rewrite_keeps_the_split_fields() {
     assert_eq!(new, old);
 }
 
-/// A publish and a stopped split each move the stamp forward: pages
-/// that begin to wait later need the later one.
+/// The first pages to wait set the stamp, and no later ones move it:
+/// a VACUUM past it leaves the oldest there still is.
 #[test]
-fn the_stamp_only_moves_forward_until_it_is_cleared() {
+fn the_oldest_stamp_stays_until_the_pages_are_looked_at() {
     let mut raw = MetaPageRaw::decode(&payload_of(&meta(128)));
     let stamp = |raw: &MetaPageRaw| {
         split_state_of(raw).recycle.map(|x| x.get())
@@ -907,10 +907,20 @@ fn the_stamp_only_moves_forward_until_it_is_cleared() {
     let state = split_state_of(&raw);
     assert!(state.interrupted && !state.keeps_groups);
     assert_eq!(stamp(&raw), Some(90));
-    SplitFields(&mut raw).stamp(95);
+    SplitFields(&mut raw).wait_from(95);
+    let next = SplitFields(&mut raw).reserve_chain_ids(2).unwrap();
+    SplitFields(&mut raw).republish(next, 96).unwrap();
+    assert_eq!(stamp(&raw), Some(90));
+    SplitFields(&mut raw).wait_for(NonZeroU64::new(95));
     assert_eq!(stamp(&raw), Some(95));
-    SplitFields(&mut raw).clear_recycle();
+    SplitFields(&mut raw).wait_for(None);
     assert_eq!(stamp(&raw), None);
+    SplitFields(&mut raw).wait_from(97);
+    assert_eq!(stamp(&raw), Some(97));
+    // One of the future is replaced: it would never be past.
+    raw.recycle_xid = u64::MAX;
+    SplitFields(&mut raw).wait_from(98);
+    assert_eq!(stamp(&raw), Some(98));
 }
 
 /// A publish refuses a directory of another length and a chain id
@@ -927,8 +937,9 @@ fn a_publish_that_does_not_match_changes_nothing() {
     assert_eq!(raw.next_chain_id, u32::MAX);
 }
 
-/// A rewrite's publish moves the generation and the stamp, and no
-/// count; it refuses a chain id never reserved and changes nothing.
+/// A rewrite's publish moves the generation, sets the stamp, and
+/// changes no count; it refuses a chain id never reserved and changes
+/// nothing.
 #[test]
 fn a_rewrites_publish_keeps_the_lists() {
     let mut raw = MetaPageRaw::decode(&payload_of(&meta(128)));

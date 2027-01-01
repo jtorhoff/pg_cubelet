@@ -423,15 +423,26 @@ pub(crate) fn report_maintenance(
 
 /// TEST-ONLY: `amvacuumcleanup`'s body on index `oid`, in the
 /// test's transaction. `removable` stands in for the horizon test of
-/// the recycle stamp, which the test's own snapshot holds back.
+/// the retired chains' stamps, which the test's own snapshot holds
+/// back.
 #[cfg(feature = "pg_test")]
 pub(crate) fn test_vacuum_cleanup(
     oid: pg_sys::Oid,
     removable: bool,
 ) -> Outcome {
+    test_vacuum_cleanup_past(oid, |_| removable)
+}
+
+/// TEST-ONLY: [`test_vacuum_cleanup`] with a horizon test of each
+/// stamp.
+#[cfg(feature = "pg_test")]
+pub(crate) fn test_vacuum_cleanup_past(
+    oid: pg_sys::Oid,
+    removable: impl Fn(u64) -> bool,
+) -> Outcome {
     let mut done = Outcome::default();
     test_with_heap(oid, |index, heap| {
-        split::maintain_with(index, heap, |_| removable, &mut done)
+        split::maintain_with(index, heap, removable, &mut done)
     });
 
     done

@@ -455,6 +455,22 @@ fn unnamed_pages(oid: pg_sys::Oid) -> usize {
         .count()
 }
 
+/// Those of [`unnamed_pages`] that are not free.
+fn dead_pages(oid: pg_sys::Oid) -> usize {
+    let free = split_with(oid, |index, _| {
+        (1..index.n_blocks())
+            .filter(|&block| {
+                let page = index
+                    .read(block, crate::engine::buffer::Lock::Share);
+
+                crate::engine::pages::is_free(page.used_contents())
+            })
+            .count()
+    });
+
+    unnamed_pages(oid) - free
+}
+
 /// An error once some of the new pages are written: a WARNING, the
 /// lists keep their groups, the next VACUUM groups them and a later
 /// one frees every page left. A cancel ends the VACUUM, and the next
@@ -485,7 +501,6 @@ fn a_stopped_grouping_is_left_to_the_next_vacuum() {
         crate::am::test_vacuum_cleanup(oid, true);
         let old = index_meta(&case.index());
         let groups = directory_groups(oid);
-        let free = unnamed_pages(oid);
         crate::engine::regroup::TEST_AFTER_GROUP.set(Some(Box::new(
             move || {
                 crate::errors::error_with_code(
@@ -525,12 +540,9 @@ fn a_stopped_grouping_is_left_to_the_next_vacuum() {
         assert!(next.regrouped.is_some(), "{next:?}");
         assert_eq!(next.repaired, cancelled);
         assert!(!split_state(oid).interrupted);
-        let past = crate::am::test_vacuum_cleanup(oid, true);
-        assert_eq!(
-            past.freed as usize + free,
-            unnamed_pages(oid),
-            "{table}: every page left is free"
-        );
+        assert_eq!(next.freed > 0, cancelled, "{next:?}");
+        crate::am::test_vacuum_cleanup(oid, true);
+        assert_eq!(dead_pages(oid), 0, "{table}: all left are free");
         assert_eq!(split_rows(oid), vectors.len());
     }
 }

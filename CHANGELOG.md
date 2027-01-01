@@ -13,9 +13,8 @@ pg_pinecone's history.
   switch. With 3,950 lists of 768 dimensions rewritten in one `VACUUM` at autovacuum's pace, four clients' searches
   waited 0.18 s at most, and 0.23 s with 1,000 rows inserted a second (one run each, M1, Docker).
   With half of the rows replaced before each `VACUUM`, an index levelled off at 3.7 times its built size, where
-  it had grown by 0.4 times a round. No list is rewritten while pages of an earlier split or rewrite still wait
-  for an open snapshot, so a transaction left open holds this up as it holds up `VACUUM`. The server log's VACUUM
-  line counts the lists rewritten and those left for the next one.
+  it had grown by 0.4 times a round. The server log's VACUUM line counts the lists rewritten and those left for
+  the next one.
 - **Fixed: a database's own `role`, `session_authorization`, `default_transaction_read_only` or `exit_on_error`
   stopped its maintenance.** Set by `ALTER DATABASE .. SET`, each of the first three ended every round of the worker
   in that database in an ERROR: it read the extension's tables as that role, or could not record what it found.
@@ -76,7 +75,7 @@ pg_pinecone's history.
   stores a list's centroid at two bytes a dimension, two E3M4s (8-bit floats), not four, typically within a
   6,000th of its length, and encodes the list's rows about the centroid as stored. The centroids take about half
   the pages: 16 MB, not 40 MB, for 10,000 lists of 768-d. In memory the centroids searches compare stay `f32`s and
-  their rotated copies take two bytes a dimension: 47 MB, not 62 MB. The metapage changed (tag 8): an index a
+  their rotated copies take two bytes a dimension: 47 MB, not 62 MB. The metapage changed (tag 9): an index a
   development build wrote needs a `REINDEX`.
   - Rows more than about a thousand times farther from the origin than from their centroid lose recall, which they did
     not before: the rounded centroids of near lists run into each other, and far enough out all rows end up in one list.
@@ -231,16 +230,16 @@ pg_pinecone's history.
   the square root of the list count.
   - Inserts go on: a list being split keeps taking rows, which VACUUM copies in further rounds; it locks the
     list's last page only to publish the halves. A list that inserts keep ahead of stays whole.
-  - The old list's pages are reused by a later VACUUM, once no snapshot is older than the last split. A
-    standby query that reads a page a replayed VACUUM reused is cancelled (40001) unless
-    `hot_standby_feedback` is on.
+  - The old list's pages are reused by a later VACUUM, once no snapshot is older than the list's split, whatever
+    was split since. What a cancelled VACUUM wrote but did not switch to is reused by the next one. A standby
+    query that reads a page a replayed VACUUM reused is cancelled (40001) unless `hot_standby_feedback` is on.
   - An error in one list's split is a WARNING; the other lists split and the VACUUM goes on. A list whose
     split came to nothing is tried again once it has grown a quarter, or at the next VACUUM after an error that
     is not the list's (a full disk).
   - A VACUUM that split a list, left one past the bound or grouped the lists anew says so in a line of the
     server log, with `VERBOSE` or without. A split's sample stays within half of the memory a VACUUM may use
     (`maintenance_work_mem`, or `autovacuum_work_mem`); where that holds fewer than 256 rows, the limit is 256.
-  - The metapage and list pages (layout 4) changed: an index a development build wrote needs a
+  - The metapage (tag 9), directory and list pages (layout 5) changed: an index a development build wrote needs a
     REINDEX.
 - **A damaged metapage field is an error, not a crash.** Scans and inserts trusted the column numbers
   and the filter's type stored in the index; they must now match the index's own columns, else XX002 with a
@@ -484,7 +483,7 @@ pg_pinecone's history.
 - **Renamed: pg_cubelet, a fork of pg_pinecone (native engine only).** Extension, library and crate
   `pg_cubelet`; access method `USING cubelet`; schema `cubelet`; settings `cubelet.*`; message prefix
   `pg_cubelet:`; default index name `<table>_<column>_cubelet_idx`. Operator class names are unchanged; the
-  on-disk format is not: one metapage layout (tag 8, no `mode` byte) for filtered and unfiltered indexes,
+  on-disk format is not: one metapage layout (tag 9, no `mode` byte) for filtered and unfiltered indexes,
   and the list page layout below. A pg_pinecone index's metapage is an unknown version: every scan and
   insert refuses it until a `REINDEX`. There is no `ALTER EXTENSION UPDATE` from pg_pinecone. In-place upgrades
   start at 0.1.0; the next release brings `pg_cubelet--0.1.0--<new>.sql`. Not affiliated with Pinecone Systems;
