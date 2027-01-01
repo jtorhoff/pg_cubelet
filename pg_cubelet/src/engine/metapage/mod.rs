@@ -686,8 +686,8 @@ fn generation_in(payload: &Payload) -> Option<u32> {
     (tag_of(payload) == META_TAG).then(|| word_at(payload, at))
 }
 
-/// The generation in block 0 now, past the cache: what a directory
-/// reader compares before and after its walk (`scan::directory`).
+/// The generation in block 0 now, past the cache: whether a directory
+/// read, or one being read, is outdated.
 pub(crate) fn read_generation_fresh(index: Index) -> Option<u32> {
     generation_in(&read_payload(index))
 }

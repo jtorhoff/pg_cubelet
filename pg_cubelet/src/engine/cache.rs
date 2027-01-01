@@ -330,6 +330,10 @@ impl Directory {
         shape: Shape,
         generation: u32,
     ) -> Option<Self> {
+        #[cfg(feature = "pg_test")]
+        if TEST_NO_MEMORY.take() {
+            return None;
+        }
         let words = Private::new(&shape)?;
 
         Directory::empty(shape, Box::new(words), generation)
@@ -854,6 +858,14 @@ struct Entry {
     /// ([`take_previous`]).
     previous: Option<Rc<Directory>>,
     rotation: Option<Rc<Rotation>>,
+}
+
+#[cfg(feature = "pg_test")]
+thread_local! {
+    /// TEST-ONLY: the allocator refuses the next
+    /// [`Directory::private`].
+    pub(crate) static TEST_NO_MEMORY: Cell<bool> =
+        const { Cell::new(false) };
 }
 
 thread_local! {

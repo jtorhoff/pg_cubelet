@@ -64,8 +64,8 @@ const WATCHED_EVERY: u64 = 16;
 pub(crate) struct Walker<'rel> {
     index: Index<'rel>,
     max_hops: u64,
-    /// The generation a directory walk ends without
-    /// ([`watching`](Self::watching)).
+    /// A directory walk ends once the generation is no longer this
+    /// one ([`watching`](Self::watching)).
     watched: Option<u32>,
 }
 

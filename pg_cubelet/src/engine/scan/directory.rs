@@ -344,14 +344,15 @@ fn out_of_memory(
 }
 
 /// One walk of the directory `meta` names, which a split may move
-/// under it: `Err` where the pages are not that directory.
+/// under it: `Err` where the pages are not that directory, or its
+/// generation moved.
 ///
 /// An entry of `previous`, an older generation's, is copied if its
-/// list's chain id and head are the same: an id keeps both, and its
-/// centroid (`engine::split` takes new ones). The head tells an id
-/// that a damaged page took from another list. Of 4,000 lists a
-/// split changes two, and to unpack and rotate each centroid takes
-/// most of a walk.
+/// list's chain id and head are the same: a list keeps its head and
+/// centroid as long as its chain id (`engine::split` takes new ids).
+/// The head tells an id that a damaged page took from another list.
+/// Of 4,000 lists a split changes two, and to unpack and rotate each
+/// centroid takes most of a walk.
 fn read_into(
     directory: &mut Directory,
     index: Index,
@@ -364,7 +365,7 @@ fn read_into(
         && known.try_reserve(old.n_entries()).is_ok()
     {
         known.extend(
-            (0..old.n_entries()).map(|i| (old.chain_id(i), (old, i))),
+            (0..old.n_entries()).map(|i| (old.chain_id(i), i)),
         );
     }
     // `P^T c` for every entry, once per directory read.
@@ -383,7 +384,8 @@ fn read_into(
         for i in 0..dir_page.n_entries {
             let (head, id) =
                 (dir_page.list_head(i), dir_page.chain_id(i));
-            if let Some(&(old, j)) = known.get(&id)
+            if let Some(old) = previous
+                && let Some(&j) = known.get(&id)
                 && old.list_head(j) == head
             {
                 debug_assert!(

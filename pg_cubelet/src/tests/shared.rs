@@ -209,12 +209,13 @@ fn a_shared_directory_ranks_by_its_groups() {
 }
 
 /// A directory that changes while it is read is read again: others
-/// find the new one only, and the segment begun is given back.
+/// find the new one only, and the segment begun is given back before
+/// the wait for the changes to end.
 #[pg_test]
 fn a_directory_that_changes_while_it_is_read_is_not_shared() {
     use crate::engine::{
         metapage,
-        scan::{TEST_DIRECTORY_READ, cached_directory},
+        scan::{TEST_DIRECTORY_READ, TEST_NAP, cached_directory},
         shared::test_slots,
     };
 
@@ -230,9 +231,17 @@ fn a_directory_that_changes_while_it_is_read_is_not_shared() {
         assert_eq!(filling, [(meta.generation, 1, false)]);
         metapage::test_bump_generation(index);
     })));
+    let napped = std::rc::Rc::new(std::cell::Cell::new(false));
+    let naps = napped.clone();
+    TEST_NAP.set(Some(Box::new(move || {
+        let open = open_index_oid(oid);
+        assert_eq!(test_slots(open.index()), []);
+        naps.set(true);
+    })));
 
     let directory = cached_directory(index, &meta);
 
+    assert!(napped.get());
     assert_eq!(test_slots(index), [(meta.generation + 1, 1, true)]);
     assert_eq!(directory.n_entries(), 200);
 }
@@ -438,10 +447,10 @@ fn directory_says(
     )
 }
 
-/// A session that waits while a VACUUM splits lists takes the
-/// directory shared meanwhile, though outdated since: whole, of its
-/// own shape and generation. It gave its old one's memory up for
-/// that, and copies from what it got the next time.
+/// A session that waits while a VACUUM splits lists and groups them
+/// anew takes the directory shared meanwhile, though outdated since:
+/// whole, of its own shape and generation. It gave its old one's
+/// memory up for that, and copies from what it got the next time.
 #[pg_test]
 fn a_waiting_session_takes_a_directory_outdated_since() {
     use crate::engine::{
@@ -472,8 +481,9 @@ fn a_waiting_session_takes_a_directory_outdated_since() {
         metapage::test_bump_generation(index);
         let now = metapage::read(index);
         hold.replace(Some(cached_directory(index, &now)));
-        let done = crate::am::test_vacuum_cleanup(oid, false);
+        let done = regroup_from(200, oid, false);
         assert!(done.splits > 0, "{done:?}");
+        assert!(done.regrouped.is_some(), "{done:?}");
         // Only the one held is left, as another session's would be.
         index.invalidate_relcache();
         crate::pg::command_counter_increment();
@@ -492,6 +502,8 @@ fn a_waiting_session_takes_a_directory_outdated_since() {
     assert!(now.generation > generation, "outdated");
     assert_eq!(got.n_entries(), asked.n_lists as usize);
     assert!(now.n_lists > asked.n_lists, "premise");
+    assert_eq!(got.group_sizes().len(), asked.n_groups as usize);
+    assert_ne!(now.n_groups, asked.n_groups, "premise");
     assert_eq!(got.centroid(0).as_ptr(), held.centroid(0).as_ptr());
     assert!(directory_says(&got) == directory_says(&held));
 
@@ -658,21 +670,28 @@ fn an_outdated_read_stops_and_waits_for_the_last_publish() {
         metapage::test_bump_generation(open.index());
     };
     TEST_DIRECTORY_READ.set(Some(Box::new(bump)));
-    TEST_NAP.set(Some(Box::new(bump)));
+    TEST_NAP.set(Some(Box::new(move || {
+        bump();
+        TEST_NAP.set(Some(Box::new(bump)));
+    })));
 
     let directory = cached_directory(index, &metapage::read(index));
 
-    assert_eq!(directory.chain(0).generation, generation + 2);
+    assert_eq!(directory.chain(0).generation, generation + 3);
     assert_eq!(TEST_ROTATED.get(), 400, "two reads, not three");
 }
 
 /// A session with a copy of its own, as there is no shared memory,
-/// has its next one copied from that.
+/// has its next one copied from that, also once it waited for another
+/// session. Without the memory for both it gives the old one up.
 #[pg_test]
 fn a_private_directory_is_copied_from_the_last_one() {
     use crate::engine::{
+        cache::TEST_NO_MEMORY,
         metapage,
-        scan::{TEST_ROTATED, cached_directory},
+        scan::{
+            TEST_LOAD_BUSY, TEST_NAP, TEST_ROTATED, cached_directory,
+        },
         shared::{TEST_BYTES, test_slots},
     };
 
@@ -684,16 +703,26 @@ fn a_private_directory_is_copied_from_the_last_one() {
         index,
         &metapage::read(index),
     ));
-    metapage::test_bump_generation(index);
-    TEST_ROTATED.set(0);
+    for (busy, no_memory, want) in
+        [(false, false, 0), (true, false, 0), (false, true, 200)]
+    {
+        let case = format!("busy {busy}, no memory {no_memory}");
+        metapage::test_bump_generation(index);
+        TEST_ROTATED.set(0);
+        TEST_LOAD_BUSY.set(busy);
+        TEST_NAP.set(Some(Box::new(|| TEST_LOAD_BUSY.set(false))));
+        TEST_NO_MEMORY.set(no_memory);
 
-    let new = cached_directory(index, &metapage::read(index));
+        let new = cached_directory(index, &metapage::read(index));
 
+        assert_eq!(TEST_NAP.take().is_none(), busy, "{case}");
+        assert!(!TEST_NO_MEMORY.get(), "{case}");
+        assert_eq!(TEST_ROTATED.get(), want, "{case}");
+        assert!(directory_contents(&new) == old, "{case}");
+        assert!(!new.is_shared(), "{case}");
+        assert_eq!(test_slots(index), [], "{case}");
+    }
     TEST_BYTES.set(None);
-    assert_eq!(TEST_ROTATED.get(), 0);
-    assert!(directory_contents(&new) == old);
-    assert!(!new.is_shared());
-    assert_eq!(test_slots(index), []);
 }
 
 /// VACUUM's own reads after each split rotate the new halves'
