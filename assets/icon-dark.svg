@@ -7,7 +7,7 @@
     <path fill="#7ce0dc" d="M0.00 -62.00L53.69 -31.00L0.00 0.00L-53.69 -31.00Z" />
     <path fill="#35a9b3" d="M-53.69 -31.00L0.00 0.00L-0.00 62.00L-53.69 31.00Z" />
     <path fill="#1c7389" d="M53.69 -31.00L53.69 31.00L-0.00 62.00L0.00 0.00Z" />
-    <path stroke="#ff5a3c" stroke-width="15" stroke-linecap="round" d="M0 0L73.61 -42.50" />
-    <path fill="#ff5a3c" stroke="#ff5a3c" stroke-width="5" stroke-linejoin="round"
-        d="M104.79 -60.50L82.51 -21.08L59.51 -60.92Z" />
+    <path stroke="#ff5a3c" stroke-width="15" stroke-linecap="round" d="M0 0L86.60 -50.00" />
+    <path fill="#ff5a3c" stroke="#ff5a3c" stroke-width="11" stroke-linejoin="round"
+        d="M107.39 -62.00L86.60 -26.00L86.60 -50.00L65.82 -62.00Z" />
 </svg>
