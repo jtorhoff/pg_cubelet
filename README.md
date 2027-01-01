@@ -130,34 +130,38 @@ the search to identify promising groups before examining their individual centro
 3. **Inverted lists:** Contain the compressed records assigned to each centroid.
 
 ```
-Metapage
-   |
-   v
-Center-page chain
-   |
-   +----------------------+----------------------+
-   |                      |                      |
-   v                      v                      v
-Group center 1        Group center 2        ... more group centers
-   |                      |
-   v                      v
-Directory-page chain  Directory-page chain
-for group 1           for group 2
-   |                      |
-   +----------+           |
-   |          |           |
-   v          v           v
-Centroid    Centroid    Centroid
-(list 1)    (list 2)    (list 3)
-   |          |           |
-   v          v           v
-List-page   List-page   List-page
-chain       chain       chain
-for list 1  for list 2  for list 3
-   |          |           |
-   v          v           v
-RaBitQ      RaBitQ      RaBitQ
-records     records     records
+   Metapage
+      |
+      +-------------------------+
+      |                         |
+      v                         v
+Center-page chain         Stats page
+      |              (filtered indexes only)
+      |
+      +-------------------------+-------------------------+
+      |                         |                         |
+      v                         v                         v
+ Center entry              Center entry        ... more center entries
+   (group 1)                 (group 2)
+      |                         |
+      v                         v
+Directory-page chain      Directory-page chain
+   (group 1)                 (group 2)
+      |                         |
+      +------------+            +------------+
+      |            |            |            |
+      v            v            v            v
+   Centroid     Centroid     Centroid     Centroid
+    entry        entry        entry        entry
+   (list 1)     (list 2)     (list 3)     (list 4)
+      |            |            |
+      v            v            v
+  List-page    List-page    List-page     No list pages
+    chain        chain        chain       (empty list)
+   (list 1)     (list 2)     (list 3)
+      |            |            |
+      v            v            v
+   Records      Records      Records
 ```
 
 For an index with at least 1,000 lists, the number of groups is approximately twice the square root of the number
