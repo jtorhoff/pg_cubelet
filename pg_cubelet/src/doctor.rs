@@ -16,6 +16,7 @@ use crate::{
     },
     opclass::{VectorType, opclass_names},
     maintain::{FlatGrowth, Grown, flat_growth},
+    spi::read_one,
     worker::{self, LeftOut},
 };
 
@@ -94,13 +95,14 @@ fn checks() -> Vec<DoctorRow> {
 
     // `pg_settings` shows NULL where `current_setting` would raise
     // for a role without the grant.
-    let preload = Spi::get_one::<String>(
+    let preload = read_one::<String>(
         r#"
             SELECT setting
             FROM pg_catalog.pg_settings
             WHERE
                 name = 'shared_preload_libraries'
         "#,
+        &[],
     )
     .ok()
     .flatten();
@@ -1137,9 +1139,10 @@ struct Schedules {
 
 impl Schedules {
     fn read() -> Self {
-        let readable = Spi::get_one::<bool>(
+        let readable = read_one::<bool>(
             "SELECT pg_catalog.has_table_privilege('cubelet.\
              index_maintenance', 'SELECT')",
+            &[],
         )
         .ok()
         .flatten()
@@ -1147,11 +1150,12 @@ impl Schedules {
         if !readable {
             return Schedules::default();
         }
-        let count = Spi::get_one::<i64>(
+        let count = read_one::<i64>(
             r#"
                 SELECT COUNT(*)
                 FROM cubelet.index_maintenance
             "#,
+            &[],
         )
         .ok()
         .flatten();
@@ -1214,7 +1218,7 @@ impl Schedules {
         });
 
         // A setting is stored as it was typed: `off`, `0`, `no`.
-        let uncounted = Spi::get_one::<bool>(
+        let uncounted = read_one::<bool>(
             r#"
                 SELECT
                     NOT pg_catalog.current_setting('track_counts')
@@ -1252,6 +1256,7 @@ impl Schedules {
                             END
                     )
             "#,
+            &[],
         )
         .ok()
         .flatten()

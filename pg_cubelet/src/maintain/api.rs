@@ -9,7 +9,7 @@ use super::{ACCESS_SHARE, Drift, compute_drift, open_native};
 use crate::{
     engine::{buffer::OpenIndex, metapage},
     errors, pg,
-    spi::format_sql,
+    spi::{format_sql, read_one},
 };
 
 /// Requires the caller to own `idx`'s table (or be a member of the
@@ -79,7 +79,7 @@ pub(crate) fn schedule_maintenance(
             INSERT INTO cubelet.index_maintenance (index_relid,
                 debt_threshold, scheduled_by)
             VALUES
-                ($1::OID::REGCLASS, $2, CURRENT_USER::REGROLE)
+                ($1::OID::REGCLASS, $2, $3::OID::REGROLE)
             ON CONFLICT (index_relid) DO UPDATE SET debt_threshold
                 = EXCLUDED.debt_threshold,
                 warned_file = NULL,
@@ -88,7 +88,13 @@ pub(crate) fn schedule_maintenance(
                 attempts = 0, last_error = NULL,
                 retry_after = NULL
         "#,
-        &[idx.oid().into(), debt_threshold.into()],
+        // By oid: cast to REGROLE, a name is read as SQL reads
+        // one.
+        &[
+            idx.oid().into(),
+            debt_threshold.into(),
+            pg::current_user().into(),
+        ],
     )
     .expect("pg_cubelet: schedule_maintenance upsert failed");
 }
@@ -205,7 +211,7 @@ pub(crate) fn maintenance_status() -> Vec<MaintenanceStatusRow> {
 /// session can, so one such index leaves the other rows and its own
 /// `last_error` readable.
 fn live_drift(index_relid: pg_sys::Oid) -> (String, Option<Drift>) {
-    let exists = Spi::get_one_with_args::<bool>(
+    let exists = read_one::<bool>(
         r#"
             SELECT EXISTS (
                 SELECT 1

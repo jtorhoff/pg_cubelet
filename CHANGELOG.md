@@ -5,6 +5,13 @@
 pg_cubelet's first release. Entries are relative to pg_pinecone 0.13.0; the ones below this section are
 pg_pinecone's history.
 
+- **Fixed: `cubelet.doctor()`, `cubelet.worker_version()` and `cubelet.maintenance_status()` failed on a hot
+  standby** with `cannot assign TransactionIds during recovery` (`maintenance_status()` once an index was
+  scheduled). Their lookups asked for a transaction id, which a standby cannot give; they now only read.
+- **Fixed: `cubelet.schedule_maintenance` failed for a role whose name needs quotes.** It recorded the calling role
+  by its name, read as SQL reads one: `Admin` was looked up as `admin` (an error, or that other role recorded where
+  there is one), a name with a dot or a space was a syntax error, and one of digits alone was taken for an oid.
+  The role is now recorded by its oid.
 - **Fixed: an index whose rows are updated or deleted grew without end.** Inserts only append to a list and
   `VACUUM` emptied pages where they were, so every round of updates added pages that nothing filled again, and
   searches read them. `VACUUM` now rewrites a list that takes more than twice the pages its rows fill onto full

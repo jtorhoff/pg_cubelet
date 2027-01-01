@@ -720,6 +720,43 @@ fn due_statements() -> Vec<String> {
         .collect()
 }
 
+/// A role whose name needs quotes schedules in its own name. Cast
+/// to `REGROLE`, a name is read as SQL reads one: folded to lower
+/// case, split at a dot, or taken for an oid.
+#[pg_test]
+fn schedule_maintenance_records_a_role_whose_name_needs_quotes() {
+    install_am_opclasses();
+    let table = "maint_quoted_role";
+    let index = format!("{table}_idx");
+    build_index_with_drift(table, 37, 200, 0);
+    for role in ["MaintFolded", "Maint Quoted.Role", "20270101"] {
+        Spi::run(&format_sql(
+            r#"
+                CREATE ROLE %I SUPERUSER;
+
+                SET ROLE %I
+            "#,
+            &[&role, &role],
+        ))
+        .expect("the role");
+        Spi::run_with_args(
+            "SELECT cubelet.schedule_maintenance($1::REGCLASS)",
+            &[index.as_str().into()],
+        )
+        .expect("schedule_maintenance");
+        Spi::run("RESET ROLE").expect("RESET ROLE");
+        assert_eq!(
+            schedules_where(&format_sql(
+                "index_relid = %L::REGCLASS AND \
+                 pg_catalog.pg_get_userbyid(scheduled_by) = %L",
+                &[&index, &role],
+            )),
+            1,
+            "scheduled by {role}"
+        );
+    }
+}
+
 /// A round schedules a flat index that inserts grew to twice its
 /// `small_n_threshold`, in its own role's name, and the rebuild
 /// makes it lists. Not a row short of that, nor with
