@@ -615,7 +615,7 @@ fn a_seal_with_no_split_published_takes_inserts() {
     assert!(done.repaired, "{done:?}");
     let state = split_state(oid);
     assert!(!state.interrupted);
-    assert!(state.recycle.is_some(), "unnamed pages may wait");
+    assert_eq!(state.recycle.is_some(), done.splits > 0, "{done:?}");
     assert_eq!(split_rows(oid), 1_001);
 }
 
@@ -1192,6 +1192,7 @@ fn the_vacuum_after_a_cancelled_one_repairs_and_splits() {
 
     let done = crate::am::test_vacuum_cleanup(oid, false);
     assert!(done.repaired && done.splits > 0, "{done:?}");
+    assert!(done.freed > 0, "no snapshot saw them: {done:?}");
     assert_eq!(done.unsplit, Default::default(), "{done:?}");
     assert!(!split_state(oid).interrupted);
     assert_eq!(split_rows(oid), vectors.len());
@@ -1201,7 +1202,7 @@ fn the_vacuum_after_a_cancelled_one_repairs_and_splits() {
 }
 
 /// An error cleaning up after a failed split: the split flag stays
-/// set, and the next VACUUM stamps the pages and splits the list.
+/// set, and the next VACUUM frees the pages and splits the list.
 #[pg_test]
 fn a_failed_repair_is_left_to_the_next_vacuum() {
     install_am_opclasses();
@@ -1238,6 +1239,7 @@ fn a_failed_repair_is_left_to_the_next_vacuum() {
     assert!(split_state(oid).interrupted);
     let next = crate::am::test_vacuum_cleanup(oid, false);
     assert!(next.repaired && next.splits > 0, "{next:?}");
+    assert!(next.freed > 0, "{next:?}");
     assert!(!split_state(oid).interrupted);
     assert_eq!(split_rows(oid), vectors.len());
 }
@@ -3619,9 +3621,9 @@ fn an_error_in_one_rewrite_leaves_the_others() {
     let warning = split_said(&said, &rewrite);
     assert!(
         warning.detail.starts_with(
-            "SQLSTATE XX001; the VACUUM went on; a later VACUUM, \
-             once no snapshot is older, frees the pages this one \
-             wrote and tries again."
+            "SQLSTATE XX001; the VACUUM went on; the next VACUUM \
+             tries again; it or a later one frees the pages this \
+             one wrote."
         ),
         "{warning:?}"
     );
@@ -3709,9 +3711,9 @@ fn an_index_whose_rows_are_replaced_stops_growing() {
     split_drop_db("cubelet_split_churn");
 }
 
-/// A rewrite that failed, the only one of its VACUUM: the pages its
-/// copy took are stamped, the next VACUUM waits for them before it
-/// writes more, and the one past the stamp frees them and rewrites.
+/// A rewrite that failed, the only one of its VACUUM: the next one
+/// rewrites the list, whether or not it may free pages yet, and one
+/// past the stamp frees the failed copy's and the old chain's.
 #[pg_test]
 fn a_failed_rewrite_alone_has_its_pages_freed() {
     install_am_opclasses();
@@ -3737,25 +3739,26 @@ fn a_failed_rewrite_alone_has_its_pages_freed() {
     let stamp = state.recycle;
     assert!(stamp.is_some(), "the copy's pages wait");
 
-    let waiting = crate::am::test_vacuum_cleanup(oid, false);
+    let next = crate::am::test_vacuum_cleanup(oid, false);
 
-    assert!(waiting.failed.is_empty(), "{waiting:?}");
+    assert!(next.failed.is_empty(), "{next:?}");
     assert_eq!(
-        (waiting.compacted, waiting.sparse_left, waiting.freed),
-        (0, 1, 0),
-        "{waiting:?}"
+        (next.compacted, next.sparse_left, next.freed),
+        (1, 0, 0),
+        "{next:?}"
     );
     assert_eq!(split_state(oid).recycle, stamp, "not moved");
 
     let past = crate::am::test_vacuum_cleanup(oid, true);
 
-    assert!(past.freed > 0, "{past:?}");
-    assert_eq!((past.compacted, past.sparse_left), (1, 0));
+    assert!(past.freed > 0 && past.compacted == 0, "{past:?}");
+    assert_eq!(split_state(oid).recycle, None);
     assert_eq!(split_rows(oid), vectors.len() - gone);
 }
 
 /// A cancel in a rewrite ends the VACUUM with the flag set; the next
-/// ones stamp the pages of the copy, free them and rewrite the list.
+/// one frees the pages of the copy, which no snapshot saw, and
+/// rewrites the list.
 #[pg_test]
 fn the_vacuum_after_a_cancelled_rewrite_repairs_and_rewrites() {
     install_am_opclasses();
@@ -3781,12 +3784,12 @@ fn the_vacuum_after_a_cancelled_rewrite_repairs_and_rewrites() {
 
     let done = crate::am::test_vacuum_cleanup(oid, false);
 
-    assert!(done.repaired, "{done:?}");
-    assert_eq!((done.compacted, done.sparse_left), (0, 1));
+    assert!(done.repaired && done.freed > 0, "{done:?}");
+    assert_eq!((done.compacted, done.sparse_left), (1, 0));
     let state = split_state(oid);
     assert!(!state.interrupted && state.recycle.is_some());
     let past = crate::am::test_vacuum_cleanup(oid, true);
-    assert!(past.freed > 0 && past.compacted == 1, "{past:?}");
+    assert!(past.freed > 0 && past.compacted == 0, "{past:?}");
     assert_eq!(split_rows(oid), vectors.len() - gone);
 }
 
@@ -3855,49 +3858,36 @@ fn an_insert_a_rewrite_overtakes_goes_to_the_new_chain() {
 }
 
 /// A list past its bound is split, sparse or not: the split fills
-/// its halves' pages, and nothing is left to rewrite, nor counted as
-/// left where rewrites wait for an earlier VACUUM's pages.
+/// its halves' pages, and nothing is left to rewrite.
 #[pg_test]
 fn a_sparse_list_past_its_bound_is_split_not_rewritten() {
     install_am_opclasses();
     let vectors = gaussian_mixture(269, 8_000, 8, 40, 2.0);
-    for (table, waits) in
-        [("split_sparse_grown", false), ("split_sparse_waits", true)]
-    {
-        let case = SplitCase::new(table);
-        let oid = case.build(&vectors);
-        let gone = split_delete(&case, oid, |_, i| i % 4 != 0);
-        let full = split_capacity(oid);
-        let sparse = |oid| {
-            split_sizes(oid)
-                .into_iter()
-                .filter(|&(pages, rows)| {
-                    pages > 2 * rows.div_ceil(full).max(1)
-                })
-                .count()
-        };
-        let before = sparse(oid);
-        assert!(before > 0, "{:?}", split_sizes(oid));
+    let case = SplitCase::new("split_sparse_grown");
+    let oid = case.build(&vectors);
+    let gone = split_delete(&case, oid, |_, i| i % 4 != 0);
+    let full = split_capacity(oid);
+    let sparse = |oid| {
+        split_sizes(oid)
+            .into_iter()
+            .filter(|&(pages, rows)| {
+                pages > 2 * rows.div_ceil(full).max(1)
+            })
+            .count()
+    };
+    let before = sparse(oid);
+    assert!(before > 0, "{:?}", split_sizes(oid));
 
-        if waits {
-            split_with(oid, |index, _| {
-                crate::engine::split::test_mark_interrupted(index)
-            });
-        }
-        let done = crate::am::test_vacuum_cleanup(oid, false);
+    let done = crate::am::test_vacuum_cleanup(oid, false);
 
-        assert!(
-            done.splits > 0 && done.failed.is_empty(),
-            "{done:?}"
-        );
-        assert_eq!(
-            (done.compacted, done.sparse_left),
-            (0, 0),
-            "{done:?}"
-        );
-        assert_eq!(sparse(oid), 0, "{:?}", split_sizes(oid));
-        assert_eq!(split_rows(oid), vectors.len() - gone);
-    }
+    assert!(done.splits > 0 && done.failed.is_empty(), "{done:?}");
+    assert_eq!(
+        (done.compacted, done.sparse_left),
+        (0, 0),
+        "{done:?}"
+    );
+    assert_eq!(sparse(oid), 0, "{:?}", split_sizes(oid));
+    assert_eq!(split_rows(oid), vectors.len() - gone);
 }
 
 /// A directory page that is damaged takes no rewrite's entry: the
@@ -4039,8 +4029,9 @@ fn sparse_lists_are_rewritten_in_runs() {
 }
 
 /// A cancel between two publishes of a run: the list published stays
-/// so, the other as it was, and the next VACUUMs free the pages of
-/// its copy and rewrite it.
+/// so, the other as it was. The next VACUUM frees the pages of its
+/// copy, not those of the published one's old chain, and rewrites
+/// it.
 #[pg_test]
 fn a_cancel_between_publishes_loses_no_list() {
     install_am_opclasses();
@@ -4073,6 +4064,7 @@ fn a_cancel_between_publishes_loses_no_list() {
     assert!(state.interrupted && state.recycle.is_some());
     assert_ne!(split_chain(oid, 0), chains[0], "published");
     assert_eq!(split_chain(oid, 1), chains[1], "as it was");
+    let stamp = state.recycle;
     let sizes = split_sizes(oid);
     assert!(sizes[0].0 < pages[0].0, "{sizes:?} from {pages:?}");
     assert_eq!(sizes[1], pages[1]);
@@ -4081,9 +4073,16 @@ fn a_cancel_between_publishes_loses_no_list() {
     let done = crate::am::test_vacuum_cleanup(oid, false);
 
     assert!(done.repaired && done.failed.is_empty(), "{done:?}");
-    assert_eq!((done.compacted, done.sparse_left), (0, 1));
+    assert_eq!((done.compacted, done.sparse_left), (1, 0));
+    let full = split_capacity(oid);
+    let copy = pages[1].1.div_ceil(full);
+    assert_eq!(done.freed as usize, copy, "the copy's alone");
+    // Its stamp made now: the cancel came before. Another test may
+    // have taken a transaction id since.
+    assert!(split_state(oid).recycle >= stamp, "still waits");
     let past = crate::am::test_vacuum_cleanup(oid, true);
-    assert!(past.freed > 0 && past.compacted == 1, "{past:?}");
+    assert_eq!(past.freed as usize, pages[0].0 + pages[1].0);
+    assert_eq!(past.compacted, 0, "{past:?}");
     assert_eq!(split_rows(oid), vectors.len() - gone);
 }
 
@@ -4266,5 +4265,358 @@ fn a_full_disk_leaves_whole_copies_to_publish() {
         assert!(past.freed > 0, "{table}: {past:?}");
         assert_eq!(past.sparse_left, 0, "{table}: {past:?}");
         assert_eq!(split_rows(oid), rows);
+    }
+}
+
+/// Makes list `entry` sparse again: rows from id `from` on, then most
+/// of all it has deleted.
+fn split_make_sparse(
+    case: &SplitCase<'_>,
+    oid: pg_sys::Oid,
+    entry: usize,
+    from: i64,
+) {
+    let rows = 6 * split_capacity(oid) as i64;
+    split_insert_into(case.table, oid, entry, from, rows);
+    split_delete(case, oid, |list, i| list == entry && i % 8 != 0);
+}
+
+/// Takes a transaction id, so that a stamp made next is a later one,
+/// and returns the id after it.
+fn split_next_xid() -> u64 {
+    let before = crate::pg::next_full_xid();
+    let _: Result<(), _> = crate::guard::rolled_back_caught(|| {
+        run_sql("CREATE TABLE split_takes_an_xid ()");
+    });
+    let after = crate::pg::next_full_xid();
+    assert!(after > before, "premise: {before}, then {after}");
+
+    after
+}
+
+/// A VACUUM past the stamps older than `next`, and no later one.
+fn split_vacuum_before(
+    oid: pg_sys::Oid,
+    next: u64,
+) -> crate::engine::split::Outcome {
+    crate::am::test_vacuum_cleanup_past(oid, |xid| xid < next)
+}
+
+/// A list is rewritten in each VACUUM, though a snapshot is always
+/// older than the last one's stamp, and each old chain is freed once
+/// its own stamp is past, whatever was retired since.
+#[pg_test]
+fn each_retired_chain_waits_for_its_own_snapshots() {
+    install_am_opclasses();
+    let vectors = gaussian_mixture(317, 2_000, 8, 2, 2.0);
+    let case = split_sparse_case("split_own_stamp");
+    let oid = case.build(&vectors);
+    let mut retired = Vec::new();
+    let mut first = None;
+    for round in 0..3 {
+        split_make_sparse(&case, oid, 0, 10_000 * (round + 1));
+        let pages = split_sizes(oid)[0].0;
+
+        let done = crate::am::test_vacuum_cleanup(oid, false);
+
+        assert_eq!(
+            (done.compacted, done.sparse_left, done.freed),
+            (1, 0, 0),
+            "{round}: {done:?}"
+        );
+        retired.push((pages, split_next_xid()));
+        let oldest = split_state(oid).recycle;
+        assert_eq!(oldest, *first.get_or_insert(oldest), "{round}");
+    }
+    let rows = split_rows(oid);
+
+    for (round, &(pages, next)) in retired.iter().enumerate() {
+        let done = split_vacuum_before(oid, next);
+
+        assert_eq!(done.freed as usize, pages, "{round}: {done:?}");
+        let oldest = split_state(oid).recycle.map(|xid| xid.get());
+        let last = round + 1 == retired.len();
+        assert_eq!(oldest.is_none(), last, "{round}");
+        assert!(oldest.is_none_or(|xid| xid >= next), "{round}");
+        assert_eq!(split_rows(oid), rows);
+    }
+}
+
+/// The blocks and chain ids of the pages that nothing names and that
+/// are not free.
+fn split_dead(oid: pg_sys::Oid) -> Vec<(pg_sys::BlockNumber, u32)> {
+    use crate::engine::{buffer::Lock, pages};
+
+    split_with(oid, |index, meta| {
+        let directory =
+            crate::engine::scan::cached_directory(index, meta);
+        let mut live: std::collections::HashSet<u32> =
+            crate::engine::chain::Walker::new(index)
+                .dir_blocks(meta)
+                .iter()
+                .map(|dir| dir.chain)
+                .chain([meta.centers_chain])
+                .collect();
+        live.extend(
+            (0..directory.n_entries()).map(|i| directory.chain_id(i)),
+        );
+
+        (1..index.n_blocks())
+            .filter(|&block| block != meta.stats_start)
+            .filter_map(|block| {
+                let page = index.read(block, Lock::Share);
+                let id = pages::chain_id_of(page.contents())?;
+                let free = pages::is_free(page.used_contents());
+
+                (!free && !live.contains(&id)).then_some((block, id))
+            })
+            .collect()
+    })
+}
+
+/// An error at the stamp of a list just split or rewritten: that is
+/// done, and the WARNING says so. A scan may read the old chain, so
+/// the VACUUM that finds it stamps it, and only one past that frees
+/// it. Of the later splits each has its stamp.
+#[pg_test]
+fn a_retired_chain_without_a_stamp_gets_one() {
+    install_am_opclasses();
+    let vectors = gaussian_mixture(331, 2_000, 8, 10, 2.0);
+    let split = SplitCase {
+        built: 200,
+        options: "n_lists = 1, small_n_threshold = 100, seed = 7",
+        ..SplitCase::new("split_no_stamp_s")
+    };
+    for (case, splits) in [
+        (split_sparse_case("split_no_stamp_r"), false),
+        (split, true),
+    ] {
+        let oid = case.build(&vectors);
+        if !splits {
+            split_make_sparse(&case, oid, 0, 10_000);
+        }
+        let chain = split_chain(oid, 0);
+        let pages = split_sizes(oid)[0].0;
+        let rows = split_rows(oid);
+        crate::engine::split::TEST_FAIL_RETIRE.set(true);
+
+        let (done, said) = capture_reports(|| {
+            crate::am::test_vacuum_cleanup(oid, false)
+        });
+
+        assert_eq!(
+            split_steps(&done),
+            [(chain, crate::engine::split::Step::Retire)]
+        );
+        let warned = split_said(&said, "stamping the old pages");
+        assert!(
+            warned.detail.contains("was split or rewritten"),
+            "{warned:?}"
+        );
+        if splits {
+            assert!(done.splits > 1, "{done:?}");
+        } else {
+            assert_eq!((done.compacted, done.sparse_left), (1, 0));
+        }
+        let next = split_next_xid();
+
+        let done = split_vacuum_before(oid, next);
+
+        assert_eq!(done.freed > 0, splits, "the others: {done:?}");
+        let dead = split_dead(oid);
+        assert!(dead.iter().all(|&(_, id)| id == chain), "{dead:?}");
+        assert_eq!(dead.len(), pages);
+        let oldest = split_state(oid).recycle.map(|xid| xid.get());
+        assert!(oldest.is_some_and(|xid| xid >= next), "{oldest:?}");
+
+        let past = crate::am::test_vacuum_cleanup(oid, true);
+
+        assert_eq!(past.freed as usize, pages, "{past:?}");
+        assert_eq!(split_state(oid).recycle, None);
+        assert_eq!(split_rows(oid), rows);
+    }
+}
+
+/// A damaged retired tail holds nothing up: a stamp of the future is
+/// made anew, and a page that ends before its stamp goes as one
+/// without.
+#[pg_test]
+fn a_damaged_stamp_does_not_wait_for_ever() {
+    use crate::engine::{
+        buffer::{self, Image, Lock},
+        pages,
+    };
+
+    install_am_opclasses();
+    let vectors = gaussian_mixture(347, 2_000, 8, 2, 2.0);
+    for (table, short) in
+        [("split_future", false), ("split_short_tail", true)]
+    {
+        let case = split_sparse_case(table);
+        let oid = case.build(&vectors);
+        split_make_sparse(&case, oid, 0, 10_000);
+        let pages = split_sizes(oid)[0].0;
+        crate::am::test_vacuum_cleanup(oid, false);
+        let dead = split_dead(oid);
+        assert_eq!(dead.len(), pages);
+        split_with(oid, |index, _| {
+            for &(block, _) in &dead {
+                let mut page = index.read(block, Lock::Exclusive);
+                if pages::retired_of(page.contents()).is_none() {
+                    continue;
+                }
+                buffer::write(
+                    index,
+                    [(&mut page, Image::Delta)],
+                    |[image]| {
+                        let stamp = if short {
+                            0
+                        } else {
+                            u64::MAX
+                        };
+                        pages::retire_in_place(
+                            image.contents_mut(),
+                            stamp,
+                        );
+                        if short {
+                            image.set_lower(
+                                pages::CONTENTS_OFFSET
+                                    + pages::RETIRED_OFFSET,
+                            );
+                        }
+                    },
+                );
+            }
+        });
+        let next = split_next_xid();
+
+        let done = split_vacuum_before(oid, next);
+
+        assert!(done.failed.is_empty(), "{done:?}");
+        let freed = if short {
+            pages
+        } else {
+            0
+        };
+        assert_eq!(done.freed as usize, freed, "{table}");
+        let next = split_next_xid();
+        let past = split_vacuum_before(oid, next);
+        assert_eq!(past.freed as usize, pages - freed, "{table}");
+        assert_eq!(split_state(oid).recycle, None);
+    }
+}
+
+/// Free pages the free space map lost, as a crash has it, and one
+/// that was only added to the file are found again, and taken before
+/// the index grows.
+#[pg_test]
+fn free_pages_the_map_lost_are_found_again() {
+    install_am_opclasses();
+    let vectors = gaussian_mixture(349, 2_000, 8, 2, 2.0);
+    let case = split_sparse_case("split_lost_map");
+    let oid = case.build(&vectors);
+    split_make_sparse(&case, oid, 0, 10_000);
+    crate::am::test_vacuum_cleanup(oid, false);
+    let free = crate::am::test_vacuum_cleanup(oid, true).freed;
+    assert!(free > 2, "premise: {free}");
+    split_with(oid, |index, _| {
+        let blocks = index.n_blocks();
+        // Each taken from the map and let go unwritten; the last, for
+        // want of more, new.
+        for _ in 0..free {
+            assert!(index.allocate().block() < blocks);
+        }
+        assert_eq!(index.allocate().block(), blocks);
+        crate::engine::split::test_mark_interrupted(index);
+    });
+
+    let done = crate::am::test_vacuum_cleanup(oid, false);
+
+    assert_eq!(done.freed, 1, "the new one: {done:?}");
+    let blocks = || open_index_oid(oid).index().n_blocks();
+    let before = blocks();
+    let rows = free as i64 * split_capacity(oid) as i64;
+    split_insert_into(case.table, oid, 0, 50_000, rows);
+    assert_eq!(blocks(), before);
+}
+
+/// A free page that an insert takes as VACUUM looks at it stays the
+/// insert's.
+#[pg_test]
+fn a_free_page_taken_meanwhile_is_not_freed() {
+    install_am_opclasses();
+    let vectors = gaussian_mixture(353, 2_000, 8, 2, 2.0);
+    let case = split_sparse_case("split_taken");
+    let oid = case.build(&vectors);
+    split_make_sparse(&case, oid, 0, 10_000);
+    crate::am::test_vacuum_cleanup(oid, false);
+    let free = crate::am::test_vacuum_cleanup(oid, true).freed;
+    assert!(free > 2, "premise: {free}");
+    let taken = (i64::from(free) + 1) * split_capacity(oid) as i64;
+    let rows = split_rows(oid) + taken as usize;
+    split_with(oid, |index, _| {
+        crate::engine::split::test_mark_interrupted(index)
+    });
+    // Every free page, so the one it looks at too.
+    crate::engine::split::TEST_BEFORE_RECHECK.set(Some(Box::new(
+        move || {
+            split_insert_into("split_taken", oid, 0, 50_000, taken);
+        },
+    )));
+
+    let done = crate::am::test_vacuum_cleanup(oid, false);
+
+    assert!(done.repaired && done.failed.is_empty(), "{done:?}");
+    assert_eq!(split_rows(oid), rows);
+}
+
+/// A seal that a failed publish left, on a page inserts went on from,
+/// is not taken for the retired chain's stamp, whichever of the two
+/// pages comes first in the index.
+#[pg_test]
+fn a_seal_inside_a_retired_chain_is_not_its_stamp() {
+    install_am_opclasses();
+    let vectors = gaussian_mixture(337, 2_000, 8, 2, 2.0);
+    for (table, reused) in
+        [("split_seal_before", false), ("split_seal_after", true)]
+    {
+        let case = split_sparse_case(table);
+        let oid = case.build(&vectors);
+        split_make_sparse(&case, oid, 0, 10_000);
+        let mut pages = split_sizes(oid)[0].0;
+        crate::am::test_vacuum_cleanup(oid, false);
+        if reused {
+            // The inserts take these, which come before the copy.
+            crate::am::test_vacuum_cleanup(oid, true);
+            pages = 0;
+        }
+        split_with(oid, |index, meta| {
+            crate::engine::split::test_seal(index, meta, 0);
+        });
+        split_make_sparse(&case, oid, 0, 20_000);
+        pages += split_sizes(oid)[0].0;
+        let blocks: Vec<i64> = split_with(oid, |index, meta| {
+            crate::engine::vacuum::debug_list_pages(index, meta)
+                .into_iter()
+                .filter(|page| page.0 == 0)
+                .map(|page| page.1)
+                .collect()
+        });
+        let (sealed, tail) = (blocks[0], blocks[blocks.len() - 1]);
+        assert_eq!(sealed > tail, reused, "premise: {blocks:?}");
+        let done = crate::am::test_vacuum_cleanup(oid, false);
+        assert_eq!(done.compacted, 1, "{done:?}");
+        let next = split_next_xid();
+        // Has the next one look at the pages.
+        split_with(oid, |index, _| {
+            crate::engine::split::test_mark_interrupted(index)
+        });
+
+        let done = crate::am::test_vacuum_cleanup(oid, false);
+
+        assert!(done.repaired && done.freed == 0, "{done:?}");
+        let past = split_vacuum_before(oid, next);
+        assert_eq!(past.freed as usize, pages, "no new stamp");
+        assert_eq!(split_state(oid).recycle, None);
     }
 }

@@ -1,8 +1,9 @@
 //! The metapage's bytes: the payload struct and its codec. What the
 //! fields mean is in the parent module.
 
-/// The payload's layout tag, its first word.
-pub(super) const META_TAG: u32 = 8;
+/// The payload's layout tag, its first word. 9: directory pages have
+/// a flags word.
+pub(super) const META_TAG: u32 = 9;
 /// Offset of the `format_version` word in the metapage payload: the
 /// last of its 120 bytes.
 pub(crate) const FORMAT_OFFSET: usize = 116;
@@ -78,10 +79,11 @@ pub(super) struct MetaPageRaw {
     /// count and of the splits; 0 if it had too few rows to cluster
     /// and made one untrained list (`MetaPage::built_flat`).
     pub(super) built_lists: u32,
-    /// The next full transaction id when pages last began to wait for
-    /// reuse (a split's or a rewrite's retired chain, an old
-    /// directory, or chains never published), 0 when none wait: they
-    /// are reused once no snapshot is older (`engine::split`).
+    /// The next full transaction id when the oldest of the pages that
+    /// wait for reuse began to (a split's or a rewrite's retired
+    /// chain, an old directory, or chains never published), 0 when
+    /// none wait: once no snapshot is older, a VACUUM looks at them
+    /// all (`engine::split`, "Page reuse").
     pub(super) recycle_xid: u64,
     /// Bit 0: a VACUUM began to split or rewrite lists or to group
     /// them anew and has not finished. Bit 1: groups made anew came

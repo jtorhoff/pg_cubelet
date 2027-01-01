@@ -5,10 +5,10 @@
 //! sized from `metapage::usable_page_bytes()`.
 //!
 //! **Centroid directory page**: a header (`next_block: u32`,
-//! `n_entries: u32`, `chain_id: u32`), then `n_entries` entries of
-//! `[E3M4; 2 * dim]` + `scale: f32` (the centroid, [`Packed`]) +
-//! `list_head: u32` (the list's first page, or
-//! [`crate::engine::metapage::INVALID_BLOCK`] when empty) +
+//! `n_entries: u32`, `chain_id: u32`, `flags: u32`, always 0), then
+//! `n_entries` entries of `[E3M4; 2 * dim]` + `scale: f32` (the
+//! centroid, [`Packed`]) + `list_head: u32` (the list's first page,
+//! or [`crate::engine::metapage::INVALID_BLOCK`] when empty) +
 //! `chain_id: u32` (the id every page of that chain carries).
 //!
 //! The directory has two levels of these pages. Its lists are in
@@ -21,9 +21,9 @@
 //!
 //! **List page** (one list's records, chained): `ListPageHeader`
 //! (`next_block: u32`, `n_in_page: u32`, `chain_id: u32`, `flags:
-//! u32`, `tried: u32`), padding up to [`CODES_OFFSET`], then arrays
-//! of `cap` (the page's capacity) elements, the first `n_in_page`
-//! live:
+//! u32`, `tried: u32`, `retired: u64`), padding up to
+//! [`CODES_OFFSET`], then arrays of `cap` (the page's capacity)
+//! elements, the first `n_in_page` live:
 //! ```text
 //! codes   blocks(cap) * lanes * D/8 bytes   RaBitQ codes in blocks of `lanes` records (below)
 //! rnorm   cap * f32                         |x - c|, the residual norm
@@ -47,14 +47,16 @@
 //! for: a split or a rewrite (`engine::split`) retires whole chains
 //! and VACUUM reuses their pages, so a reader holding an older
 //! directory checks it to tell its list's page from a reused one;
-//! [`NO_CHAIN`], 0, is no chain's. Directory pages keep theirs at
-//! the same offset, from the same sequence. `flags` ([`PageFlags`])
-//! holds `SEALED` (a split or a rewrite retired the chain, or was
-//! about to: inserts look at the metapage's generation) and `FREE`
-//! (a reusable page, in the free space map). A
-//! head's `tried` is the rows of the list when a split of it last
-//! came to nothing; a rewrite in place keeps both
-//! ([`ListBody::finish_rewrite`]).
+//! [`NO_CHAIN`], 0, is no chain's. Directory pages keep theirs and
+//! their flags at the same offsets, the ids from the same sequence.
+//! `flags` ([`PageFlags`]) holds `SEALED` (a split or a rewrite
+//! retired the chain, or was about to: inserts look at the
+//! metapage's generation) and `FREE` (a reusable page, in the free
+//! space map). `retired`, on a sealed tail, is the next full
+//! transaction id when the chain was retired, 0 before: its pages
+//! wait for every older snapshot. A head's `tried` is the rows of
+//! the list when a split of it last came to nothing. A rewrite in
+//! place keeps the three ([`ListBody::finish_rewrite`]).
 //!
 //! The filter value sits beside the code, not in a sidecar, so mode H
 //! can skip records before scoring and mode L can collect TIDs
@@ -80,23 +82,27 @@ pub(crate) use dir::{
 };
 pub(crate) use list::{
     BlockScalars, ListBody, ListPage, ListRecord, append_in_place,
-    chain_id_of, free_page_body, is_free, seal_in_place,
-    set_tried_in_place,
+    chain_id_of, free_page_body, is_free, retire_in_place,
+    retired_of, seal_in_place, set_tried_in_place,
 };
 
-// next_block: u32, n_entries: u32, chain_id: u32
-pub(crate) const DIR_HEADER_SIZE: usize = 12;
+// next_block: u32, n_entries: u32, chain_id: u32, flags: u32
+pub(crate) const DIR_HEADER_SIZE: usize = 16;
 // next_block: u32, n_in_page: u32, chain_id: u32, flags: u32,
-// tried: u32
-pub(crate) const LIST_HEADER_SIZE: usize = 20;
+// tried: u32, retired: u64
+pub(crate) const LIST_HEADER_SIZE: usize = 28;
 /// Where a list or directory page's chain id sits in its header.
 pub(crate) const CHAIN_ID_OFFSET: usize = 8;
-const _: () = assert!(CHAIN_ID_OFFSET + 4 <= DIR_HEADER_SIZE);
-/// Where a list page's flags sit in its header.
+/// Where a list or directory page's flags sit in its header.
 pub(crate) const FLAGS_OFFSET: usize = 12;
+const _: () = assert!(FLAGS_OFFSET + 4 <= DIR_HEADER_SIZE);
 /// Where a chain's head keeps the rows its list had when a split of
 /// it last came to nothing (`engine::split`), 0 for none.
 pub(crate) const TRIED_OFFSET: usize = 16;
+/// Where a sealed tail keeps the stamp of its chain's retirement
+/// (`engine::split`, "Page reuse"), 0 for none.
+pub(crate) const RETIRED_OFFSET: usize = 20;
+const _: () = assert!(RETIRED_OFFSET + 8 <= LIST_HEADER_SIZE);
 /// The chain id of no chain: a free page's. A build numbers its
 /// chains from 1.
 pub(crate) const NO_CHAIN: u32 = 0;

@@ -386,7 +386,7 @@ the same and takes the reloptions too.
 ### Index format version
 
 An access-method index records its on-disk format in its metapage. pg_cubelet writes format 3 (RaBitQ codes)
-with page layout 4, and `cubelet.index_format(idx)` returns `(format_version, readable)`. `ALTER EXTENSION
+with page layout 5, and `cubelet.index_format(idx)` returns `(format_version, readable)`. `ALTER EXTENSION
 pg_cubelet UPDATE` rewrites no index. pg_cubelet has written no other format.
 
 - **A released older format stays readable and writable**, as Postgres's btree and GIN keep theirs: a
@@ -399,13 +399,13 @@ pg_cubelet UPDATE` rewrites no index. pg_cubelet has written no other format.
   table too), `index_drift`, `index_overread`, `index_calibration`, `recalibrate`, `schedule_maintenance` and
   `_debug_list_pages` fail with
   SQLSTATE 55000, `pg_cubelet index ... has format version N (this build reads 3): REINDEX it` (`... has
-  format version 3 with page layout N (this build reads layout 4): REINDEX it` for another layout) and a
+  format version 3 with page layout N (this build reads layout 5): REINDEX it` for another layout) and a
   HINT naming the `REINDEX INDEX`. A scheduled one fails its maintenance attempt each round until it parks
   (the worker does not rebuild it); `maintenance_status()` lists it with NULL drift. `index_format` still
   answers (`readable = false`), and `REINDEX` repairs it. The layout is the second byte of the format word,
   so the layout changes of a format that has not shipped need no new format number; once a format ships, a
   layout change takes a new format, which keeps the old one readable.
-- **A block 0 of no known layout tag** (pg_cubelet writes tag 8; a development build's 4 to 7,
+- **A block 0 of no known layout tag** (pg_cubelet writes tag 9; a development build's 4 to 8,
   or a corrupt page) fails every entry point above with SQLSTATE 55000,
   `pg_cubelet: index metapage has unknown version N`; `index_format` answers `(NULL, false)` and `REINDEX`
   repairs it.
@@ -436,10 +436,10 @@ Every error carries a SQLSTATE and, where there is a next step, a HINT line with
 
 | SQLSTATE | Message starts with | Cause | HINT |
 |---|---|---|---|
-| 55000 | `pg_cubelet index ... has format version N (this build reads M): REINDEX it` (`... has format version 3 with page layout N (this build reads layout 4): REINDEX it` for another page layout; `pg_cubelet: index metapage has unknown version N` for another metapage layout, as older development builds wrote) | An index of a format this build does not read: a newer release built it (a downgrade), or a development build. | `REINDEX INDEX ...`; see [Index format version](#index-format-version). |
+| 55000 | `pg_cubelet index ... has format version N (this build reads M): REINDEX it` (`... has format version 3 with page layout N (this build reads layout 5): REINDEX it` for another page layout; `pg_cubelet: index metapage has unknown version N` for another metapage layout, as older development builds wrote) | An index of a format this build does not read: a newer release built it (a downgrade), or a development build. | `REINDEX INDEX ...`; see [Index format version](#index-format-version). |
 | - | `pg_cubelet: N% of the rows are in lists over 1000 times as far from the origin as from their own rows: ...` (WARNING) | A build's lists are far from the origin for their width, and the rounding of their centroids can cost recall; see [Limits](#limits). | Leave components far larger than the rest out of the vectors; for L2 distance, subtracting the column's average from every row and query also helps. If that many rows are copies of a few vectors, nothing is wrong. |
 | 40001 | `pg_cubelet: index ... changed under this scan: a VACUUM that split or rewrote a list reused block N` | A standby query read a page a replayed VACUUM had reused. | `retry the query; on a standby, hot_standby_feedback = on keeps the primary from reusing pages a query still reads` |
-| - | `pg_cubelet: index ...: the split of the list of chain N stopped: ...` / `the rewrite of the sparse list of chain N stopped: ...` (WARNING) | An error, most often a heap row that cannot be read, stopped one list's split, or one stopped the copy of a list that had come to take more than twice the pages its rows fill. The list is whole, the others were split or rewritten (after an error that is not the list's, a full disk say, the sparse lists still to come wait too), and the VACUUM went on. The DETAIL has the SQLSTATE and when the list is tried again: a rewrite at the first VACUUM that finds no retired pages waiting; a split at the next VACUUM after an error that is not the list's (a full disk, an I/O error), else once it has grown a quarter. | The error's own, or `if it comes back: SELECT * FROM cubelet.doctor(), or REINDEX INDEX ...` |
+| - | `pg_cubelet: index ...: the split of the list of chain N stopped: ...` / `the rewrite of the sparse list of chain N stopped: ...` (WARNING) | An error, most often a heap row that cannot be read, stopped one list's split, or one stopped the copy of a list that had come to take more than twice the pages its rows fill. The list is whole, the others were split or rewritten (after an error that is not the list's, a full disk say, the sparse lists still to come wait too), and the VACUUM went on. The DETAIL has the SQLSTATE and when the list is tried again: a rewrite at the next VACUUM; a split at the next VACUUM after an error that is not the list's (a full disk, an I/O error), else once it has grown a quarter. | The error's own, or `if it comes back: SELECT * FROM cubelet.doctor(), or REINDEX INDEX ...` |
 | - | `pg_cubelet: index ...: counting the filter values stopped: ...` (WARNING) | Before `VACUUM` splits an index built flat with a filter column, it counts the filter values, in a sort. An error stopped that, most often a full disk or `temp_file_limit`. A flat index keeps its one list, searched exactly; one split before is split on, and filtered searches go by the last count. | See the HINT; the next `VACUUM` with a list to split counts again. |
 | - | `pg_cubelet: index ...: grouping the lists anew stopped: ...` (WARNING) | An error, most often a full disk, stopped `VACUUM` as it made [new groups](#ranking-by-groups) of an index's lists. The lists keep their groups: searches find the same rows, only comparing more lists. The DETAIL has the SQLSTATE. | The error's own, or `if it comes back: SELECT * FROM cubelet.doctor(), or REINDEX INDEX ...`; the next `VACUUM` tries again. |
 | 22000 | `pg_cubelet: the vector at heap tuple (b,o) has a non-finite value` / `cannot index a vector with a non-finite value` | A native build or insert met a vector with a NaN or infinite component (pgvector stores none; a scan errors the same way for such a query). | Fix or delete the row. |

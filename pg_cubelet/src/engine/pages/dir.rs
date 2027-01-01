@@ -220,6 +220,8 @@ pub(crate) fn dir_page_body(
     body.extend_from_slice(&next_block.to_le_bytes());
     body.extend_from_slice(&(entries.len() as u32).to_le_bytes());
     body.extend_from_slice(&chain_id.to_le_bytes());
+    // No flags.
+    body.extend_from_slice(&0u32.to_le_bytes());
     for entry in entries {
         body.extend_from_slice(entry);
     }

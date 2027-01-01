@@ -15,16 +15,16 @@
 //!    then write their pages: the entries as they are, each group's
 //!    together, on pages nothing names.
 //! 3. Publish, in one record of the metapage alone: it names the new
-//!    center pages, moves its generation and stamps the retirement
-//!    of the old directory's pages.
+//!    center pages and moves its generation.
 //!
 //! No list page is read or written, so inserts go on meanwhile, and
 //! one that chose its list in the old directory appends to the same
 //! chain. Only VACUUM changes the directory, and two of one table
 //! exclude each other. A reader that meets a page of the old
 //! directory reused finds the generation moved and reads the new one
-//! (`scan::cached_directory`); the pages wait for the stamp as a
-//! split list's do (`engine::split`, "Page reuse").
+//! (`scan::cached_directory`), so the pages have no stamp: the next
+//! VACUUM that looks for dead pages frees them (`engine::split`,
+//! "Page reuse").
 //!
 //! Before 3 nothing names the new pages. The metapage's split flag
 //! is set while they are written: a crash or a cancel leaves them to
@@ -48,7 +48,7 @@ use super::{
 /// Groups the lists of `index` anew if they have outgrown their
 /// groups (module docs), and returns how many groups there are now.
 /// `None` where they keep the old. The caller clears the split flag,
-/// and stamps the pages an error left.
+/// and has the pages an error left looked for.
 pub(super) fn regroup(index: Index) -> Option<u32> {
     let meta = metapage::read(index);
     let directory = cached_directory(index, &meta);

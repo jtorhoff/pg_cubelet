@@ -3,7 +3,7 @@
 //! two-mode filtered scan needs.
 //!
 //! **The layout tag is checked first**: a metapage's first 4 bytes
-//! are a `u32` tag, and only [`MetaPageRaw`] (`layout`, tag 8) is
+//! are a `u32` tag, and only [`MetaPageRaw`] (`layout`, tag 9) is
 //! decoded. Any other tag (a development build's, a corrupt page) is
 //! a clear `ERROR` naming REINDEX rather than a guess.
 //!
@@ -36,6 +36,8 @@
 //! came from ([`QueriesSource`]), the sample recall and the target.
 //! Zero when nothing was calibrated (a flat index, a table below
 //! `calibrate::MIN_ROWS`).
+
+use std::num::NonZeroU64;
 
 use pgrx::prelude::*;
 
@@ -78,9 +80,9 @@ pub(crate) const STATS_BLOCK: u32 = 1;
 /// docs, "Format version").
 pub(crate) const FORMAT_VERSION: u32 = 3;
 /// The list page layout this build writes and reads within format 3
-/// (module docs): the second byte of the format word. 4: list pages
-/// carry their chain id and flags, directory entries the chain id.
-pub(crate) const LAYOUT_VERSION: u32 = 4;
+/// (module docs): the second byte of the format word. 5: a retired
+/// list's tail carries its stamp.
+pub(crate) const LAYOUT_VERSION: u32 = 5;
 
 // The constants name what `Format::CURRENT` writes.
 const _: () = assert!(
@@ -93,7 +95,7 @@ const _: () = assert!(
 /// build reads, kept once a release wrote it (docs/contributing.md).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Format {
-    /// Format 3, page layout 4: what pg_cubelet 0.1.0 writes.
+    /// Format 3, page layout 5: what pg_cubelet 0.1.0 writes.
     V3,
 }
 
@@ -109,7 +111,7 @@ impl Format {
     /// older format.
     const fn parts(self) -> (u32, u32) {
         match self {
-            Format::V3 => (3, 4),
+            Format::V3 => (3, 5),
         }
     }
 
@@ -303,12 +305,13 @@ pub(crate) struct MetaPage {
 pub(crate) struct SplitState {
     pub(crate) n_lists: u32,
     pub(crate) next_chain_id: u32,
-    /// The stamp every snapshot must pass before the pages no list
-    /// names are reused. `None` when none wait.
-    pub(crate) recycle: Option<std::num::NonZeroU64>,
+    /// The oldest stamp of the pages no list names: once every
+    /// snapshot is past it, a VACUUM looks which it can free. `None`
+    /// when none wait.
+    pub(crate) recycle: Option<NonZeroU64>,
     /// A VACUUM began to split or rewrite lists or to group them
     /// anew and did not finish (a crash, a cancel, pages it could
-    /// not stamp).
+    /// not record as waiting).
     pub(crate) interrupted: bool,
     /// New groups of the lists there are were not worth writing
     /// (`engine::regroup`).
@@ -746,7 +749,7 @@ fn split_state_of(raw: &MetaPageRaw) -> SplitState {
     SplitState {
         n_lists: raw.n_lists,
         next_chain_id: raw.next_chain_id,
-        recycle: std::num::NonZeroU64::new(raw.recycle_xid),
+        recycle: NonZeroU64::new(raw.recycle_xid),
         interrupted: raw.split_state & SPLIT_RUNNING != 0,
         keeps_groups: raw.split_state & KEEPS_GROUPS != 0,
     }
@@ -1401,8 +1404,8 @@ impl SplitFields<'_> {
         Ok(first)
     }
 
-    /// The publish of a split: one more list, a new generation, and
-    /// `recycle_xid` the retirement's stamp. `Err` (nothing changed)
+    /// The publish of a split: one more list, a new generation, and a
+    /// chain that waits from `recycle_xid`. `Err` (nothing changed)
     /// where the directory the caller grew does not match: `entries`
     /// entries before it grew, at the ceiling of lists, or a
     /// chain id (`first_new`) never reserved.
@@ -1428,14 +1431,14 @@ impl SplitFields<'_> {
         // New centroids may part better.
         self.0.split_state &= !KEEPS_GROUPS;
         self.0.generation = self.0.generation.wrapping_add(1);
-        self.stamp(recycle_xid);
+        self.wait_from(recycle_xid);
 
         Ok(())
     }
 
     /// The publish of a list rewritten (`engine::split`, "Sparse
     /// lists"): as many lists, their centroids as they were, a new
-    /// generation, and `recycle_xid` the old chain's stamp. `Err`
+    /// generation, and a chain that waits from `recycle_xid`. `Err`
     /// (nothing changed) where its chain id was never reserved.
     pub(crate) fn republish(
         &mut self,
@@ -1450,16 +1453,16 @@ impl SplitFields<'_> {
             ));
         }
         self.0.generation = self.0.generation.wrapping_add(1);
-        self.stamp(recycle_xid);
+        self.wait_from(recycle_xid);
 
         Ok(())
     }
 
     /// The publish of new groups (`engine::regroup`): the center
     /// pages, `centers`' first block and chain id, a new generation,
-    /// and `recycle_xid` the old directory's stamp. `Err` (nothing
-    /// changed) where they are not groups of this many lists or
-    /// their chain id was never reserved.
+    /// and an old directory that waits from `recycle_xid`. `Err`
+    /// (nothing changed) where they are not groups of this many lists
+    /// or their chain id was never reserved.
     pub(crate) fn publish_groups(
         &mut self,
         n_lists: usize,
@@ -1484,23 +1487,32 @@ impl SplitFields<'_> {
         self.0.centers_chain = chain;
         self.0.n_groups = n_groups;
         self.0.generation = self.0.generation.wrapping_add(1);
-        self.stamp(recycle_xid);
+        self.wait_from(recycle_xid);
 
         Ok(())
     }
 
-    /// Pages no list names wait from now: always the newer stamp, as
-    /// it covers the pages of an older one too.
-    pub(crate) fn stamp(
+    /// Pages no list names wait from `recycle_xid`, the next full
+    /// transaction id, unless some wait already: a VACUUM past the
+    /// oldest looks at each chain's own stamp, and moving this one
+    /// would only put that off. One of the future is damaged, or
+    /// older than a `pg_resetwal`, and would wait for ever.
+    pub(crate) fn wait_from(
         &mut self,
         recycle_xid: u64,
     ) {
-        self.0.recycle_xid = recycle_xid;
+        if !(1..=recycle_xid).contains(&self.0.recycle_xid) {
+            self.0.recycle_xid = recycle_xid;
+        }
     }
 
-    /// No page waits any more.
-    pub(crate) fn clear_recycle(&mut self) {
-        self.0.recycle_xid = 0;
+    /// The pages that wait were looked at: `oldest` is the oldest
+    /// stamp left, `None` for none.
+    pub(crate) fn wait_for(
+        &mut self,
+        oldest: Option<NonZeroU64>,
+    ) {
+        self.0.recycle_xid = oldest.map_or(0, NonZeroU64::get);
     }
 
     /// New groups came to nothing: none are tried before the next

@@ -45,10 +45,10 @@
 //! 4. Publish under that lock: set the `SEALED` flag on the tail,
 //!    then, in one WAL record, entry `l` becomes `(c1, A)`, a new
 //!    last entry of its group (`pages`) `(c2, B)`, and the metapage
-//!    counts the list, moves its generation and stamps the
-//!    retirement. An insert that waited for the lock finds the seal
-//!    and the generation moved, and reads the directory again
-//!    (`engine::insert`).
+//!    counts the list and moves its generation. An insert that
+//!    waited for the lock finds the seal and the generation moved,
+//!    and reads the directory again (`engine::insert`).
+//! 5. Stamp the tail ("Page reuse").
 //!
 //! Before 4 a scan reads `l`'s old chain, after it `A` and `B`: each
 //! row is in one list of any directory. A scan keeps the directory
@@ -63,7 +63,7 @@
 //! times the pages its rows fill is copied into a new chain, its
 //! records as they are (the centroid stays, and no heap row is
 //! read), by 2 and 3; in 4 its entry takes the new chain and the
-//! metapage moves its generation and stamps the retirement. A list
+//! metapage moves its generation, and 5 follows. A list
 //! past its bound is split instead, which fills its pages too.
 //!
 //! A session keeps a directory it read only if no list was published
@@ -74,37 +74,44 @@
 //! after another. VACUUM reads the directory before the next run, so
 //! the others get theirs too.
 //!
-//! A VACUUM that finds retired pages still waiting rewrites no list:
-//! each rewrite moves the stamp, and they might wait for ever. After
-//! an error that is not the list's (a full disk) it copies no more,
-//! and publishes only the copies no row came after.
+//! After an error that is not the list's (a full disk) VACUUM copies
+//! no more, and publishes only the copies no row came after.
 //!
 //! ## Page reuse
-//! After 4 no entry names `l`'s old chain. Its pages are reused once
-//! no snapshot is older than the index's one stamp: the next full
-//! transaction id, read under the metapage's lock in 4 (a scan that
-//! read the old generation took its snapshot before) and moved on by
-//! every later retirement, as nbtree reuses deleted pages. The first
-//! VACUUM past it writes them free
+//! After 4 no entry names `l`'s old chain, but a scan that read the
+//! old directory may still read it. So 5 stamps the sealed tail with
+//! the next full transaction id, as nbtree does a deleted page: the
+//! scan took its snapshot before, and the chain's pages are reused
+//! once no snapshot is as old. A chain waits for its own stamp alone,
+//! whatever is retired after it.
+//!
+//! The metapage keeps the oldest stamp. A VACUUM past it reads every
+//! page ([`recycle`]), writes those it may free
 //! (`pages::free_page_body`) and records them in the free space map,
-//! where `Index::allocate` finds them. A page is reused when its
-//! chain id is no list's and none of the directory's own: only this
-//! module and `engine::regroup` write chains of new ids, and inserts
-//! extend only chains an entry names. Nothing holds a standby's
-//! queries against the stamp (but `hot_standby_feedback`): a scan
-//! checks every page's chain id (`chain::Walker::chain_pages`) and is
-//! cancelled where a reused page carries another.
+//! where `Index::allocate` finds them. A page is dead when its chain
+//! id is no list's and none of the directory's own: only this module
+//! and `engine::regroup` write chains of new ids, and inserts extend
+//! only chains an entry names. A dead chain without a sealed page has
+//! no stamp, and goes with the first VACUUM that reads the pages: it
+//! was never published, so no scan read it, or it was the
+//! directory's, whose readers look whether the generation moved. An
+//! interrupted VACUUM has the next one read them, whatever waits.
+//! Nothing holds a standby's queries against a stamp (but
+//! `hot_standby_feedback`): a scan checks every page's chain id
+//! (`chain::Walker::chain_pages`) and is cancelled where a reused
+//! page carries another.
 //!
 //! ## Interruption
 //! Until 4 nothing names the new chains, so a split that stops leaves
 //! `l` whole. The metapage's split flag is set before the first split
 //! or rewrite and cleared after the last: a crash or a cancel between
-//! leaves at most unnamed pages, which the next VACUUM frees if an
-//! older stamp is past, else stamps, freed like retired ones. One
-//! between 4's seal and its record also leaves the seal: if the
-//! generation has not moved, inserts go on appending, and if another
-//! list's publish moved it, they do once they read the directory
-//! again. A cancel before a run is published loses its copies.
+//! leaves at most unnamed pages, which the next VACUUM frees. One
+//! between 4 and 5 leaves a retired chain without a stamp, which the
+//! next VACUUM gives it. One between 4's seal and its record also
+//! leaves the seal: if the generation has not moved, inserts go on
+//! appending, and if another list's publish moved it, they do once
+//! they read the directory again. A cancel before a run is published
+//! loses its copies.
 //!
 //! Each split or rewrite runs in a subtransaction of its own, and
 //! `amvacuumcleanup` runs the whole in one: an error is a WARNING,
@@ -121,6 +128,7 @@
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
+    num::NonZeroU64,
 };
 
 // The test failure point's.
@@ -185,8 +193,8 @@ pub(crate) struct Outcome {
     pub(crate) freed: u32,
     /// Sparse lists rewritten onto full pages.
     pub(crate) compacted: u32,
-    /// Sparse lists left as they were: retired pages still wait,
-    /// inserts kept ahead of the copy, or an error stopped it.
+    /// Sparse lists left as they were: inserts kept ahead of the
+    /// copy, or an error stopped it.
     pub(crate) sparse_left: u32,
     /// The groups the lists were put in anew (`engine::regroup`).
     pub(crate) regrouped: Option<u32>,
@@ -241,6 +249,12 @@ impl Failure {
                      {chain} stopped"
                 )
             }
+            Step::Retire => {
+                format!(
+                    "stamping the old pages of the list of chain \
+                     {chain} stopped"
+                )
+            }
         };
         let next = match (self.waits, self.step) {
             (true, _) => {
@@ -254,8 +268,12 @@ impl Failure {
                  one frees the pages this one wrote"
             }
             (false, Step::Compact) => {
-                "a later VACUUM, once no snapshot is older, frees \
-                 the pages this one wrote and tries again"
+                "the next VACUUM tries again; it or a later one \
+                 frees the pages this one wrote"
+            }
+            (false, Step::Retire) => {
+                "the list was split or rewritten; a later VACUUM \
+                 stamps its old pages, and one after that frees them"
             }
         };
         warn_of(index, &what, next, &self.caught);
@@ -266,13 +284,15 @@ impl Failure {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Step {
     Split,
-    /// Marking the list to wait after its split came to nothing, and
-    /// stamping the pages it wrote.
+    /// Marking the list to wait after its split came to nothing, or
+    /// having the pages it wrote looked for.
     Repair,
     /// Marking a half nearly as long as its list, for it to wait.
     Mark,
     /// Rewriting a sparse list.
     Compact,
+    /// Stamping a retired chain.
+    Retire,
 }
 
 /// A WARNING of an error the VACUUM went on after: its SQLSTATE and
@@ -401,11 +421,12 @@ pub(crate) fn flat_split_bound(
 }
 
 /// `amvacuumcleanup`'s list maintenance (module docs): walks every
-/// list; past the stamp, reuses retired pages; then splits each list
-/// past its bound ([`split_bound`], [`flat_split_bound`]), largest
-/// first; then rewrites the sparse lists left; then groups the lists
-/// anew if they have outgrown their groups (`engine::regroup`). What
-/// it did goes to `outcome`, which outlives an error.
+/// list; past the oldest stamp, or after an interrupted VACUUM,
+/// reuses dead pages; then splits each list past its bound
+/// ([`split_bound`], [`flat_split_bound`]), largest first; then
+/// rewrites the sparse lists left; then groups the lists anew if they
+/// have outgrown their groups (`engine::regroup`). What it did goes
+/// to `outcome`, which outlives an error.
 pub(crate) fn maintain(
     index: Index,
     heap: Heap,
@@ -419,7 +440,7 @@ pub(crate) fn maintain(
     )
 }
 
-/// [`maintain`] with `removable` deciding whether the stamp is past
+/// [`maintain`] with `removable` deciding whether a stamp is past
 /// every snapshot: a test's own transaction holds it back.
 pub(crate) fn maintain_with(
     index: Index,
@@ -433,23 +454,12 @@ pub(crate) fn maintain_with(
     // of the filter values missed, not one it has.
     let inserted = metapage::read_inserted_count_fresh(index);
     // First: `recycle` trusts the chain ids this checks.
-    let Survey { lists, mut sparse } = survey(index, &meta);
-    let mut deferred = Vec::new();
+    let Survey { lists, sparse } = survey(index, &meta);
     let past = state.recycle.is_some_and(|x| removable(x.get()));
-    if past {
-        // An interrupted VACUUM's unnamed pages too: no scan ever
-        // read them.
-        outcome.freed = recycle(index, &meta);
-        edit_meta(index, |fields| fields.clear_recycle());
-    }
-    if state.interrupted && !past {
-        stamp(index);
-    }
-    if !past && (state.recycle.is_some() || state.interrupted) {
-        // A rewrite moves the one stamp: under a snapshot always
-        // older than the last, no page would ever be freed. The
-        // chains that wait go first.
-        deferred = std::mem::take(&mut sparse);
+    if past || state.interrupted {
+        let (freed, oldest) = recycle(index, &meta, &removable);
+        outcome.freed = freed;
+        edit_meta(index, |fields| fields.wait_for(oldest));
     }
     outcome.repaired = state.interrupted;
     let rows: u64 = lists.iter().map(|l| l.rows as u64).sum();
@@ -476,16 +486,14 @@ pub(crate) fn maintain_with(
         queue.clear();
     }
     let writing = !queue.is_empty() || !sparse.is_empty();
-    let mut stamped = true;
     if writing {
         set_running(index, true);
-        stamped = split_all(index, heap, queue, bound, outcome)
-            && compact_all(index, &sparse, outcome);
-    }
-    outcome.sparse_left += still_listed(index, &deferred);
-    if !stamped {
-        // The flag stays: the next VACUUM repairs.
-        return;
+        if !split_all(index, heap, queue, bound, outcome)
+            || !compact_all(index, &sparse, outcome)
+        {
+            // The flag stays: the next VACUUM repairs.
+            return;
+        }
     }
     if writing || state.interrupted {
         set_running(index, false);
@@ -494,7 +502,7 @@ pub(crate) fn maintain_with(
 }
 
 /// [`regroup`] in a subtransaction of its own. An error is a WARNING:
-/// the lists keep their groups, and the pages written are stamped,
+/// the lists keep their groups, and the pages written wait
 /// for a VACUUM to free.
 fn regroup_lists(index: Index) -> Option<u32> {
     let caught = match isolated(|| regroup(index)) {
@@ -515,7 +523,7 @@ fn regroup_lists(index: Index) -> Option<u32> {
     );
     // An error here ends the maintenance with the split flag set: the
     // next VACUUM repairs.
-    stamp(index);
+    wait(index);
     set_running(index, false);
 
     None
@@ -614,7 +622,8 @@ fn count_filter_values(
 }
 
 /// Splits the lists of `queue`, largest first, and their halves still
-/// past `bound`. False if pages may be left with no stamp.
+/// past `bound`. False if pages may be left that no VACUUM would
+/// look for.
 fn split_all(
     index: Index,
     heap: Heap,
@@ -622,7 +631,7 @@ fn split_all(
     bound: f64,
     outcome: &mut Outcome,
 ) -> bool {
-    let mut stamped = true;
+    let mut noted = true;
     queue.sort_unstable();
     while let Some(list) = queue.pop() {
         check_for_interrupts();
@@ -652,7 +661,8 @@ fn split_all(
             ended
         });
         match ended {
-            Ok(Ended::Split { halves, dead }) => {
+            Ok(Ended::Split { halves, dead, tail }) => {
+                retire_all(index, &[(chain, tail)], outcome);
                 // With the rows that came during the split.
                 let parent =
                     halves[0].rows + halves[1].rows + dead as usize;
@@ -703,7 +713,7 @@ fn split_all(
                     if waits {
                         came_to_nothing(index, &list, true)
                     } else {
-                        stamp(index)
+                        wait(index)
                     }
                 });
                 let failure = Failure {
@@ -714,7 +724,7 @@ fn split_all(
                 };
                 outcome.fail(index, failure);
                 if let Err(caught) = repaired {
-                    stamped = false;
+                    noted = false;
                     let failure = Failure {
                         chain,
                         step: Step::Repair,
@@ -727,7 +737,7 @@ fn split_all(
         }
     }
 
-    stamped
+    noted
 }
 
 /// Runs `body` in a subtransaction of its own; a cancel or a
@@ -765,8 +775,8 @@ fn due(
 }
 
 /// After a split of `list` that came to nothing: its head keeps its
-/// rows, so it waits to grow, and pages it `wrote` are stamped, for a
-/// VACUUM to free.
+/// rows, so it waits to grow, and has a later VACUUM free the pages
+/// it `wrote`.
 fn came_to_nothing(
     index: Index,
     list: &Pending,
@@ -779,7 +789,7 @@ fn came_to_nothing(
     let meta = metapage::read(index);
     set_tried(index, &meta, list);
     if wrote {
-        stamp(index);
+        wait(index);
     }
 }
 
@@ -926,13 +936,13 @@ fn still_listed(
 
 /// Rewrites the lists of `chains` that no split has replaced, each
 /// onto full pages, in runs of [`TOGETHER`] (module docs, "Sparse
-/// lists"). False if pages may be left with no stamp.
+/// lists"). False as [`split_all`].
 fn compact_all(
     index: Index,
     chains: &[u32],
     outcome: &mut Outcome,
 ) -> bool {
-    let mut stamped = true;
+    let mut noted = true;
     // An error that is not the list's: the next would meet it too.
     let mut stopped = false;
     let mut unreached = Vec::new();
@@ -958,7 +968,7 @@ fn compact_all(
                 Ok(None) => {}
                 Err(caught) => {
                     stopped = caught.transient;
-                    stamped &= left(index, chain, caught, outcome);
+                    noted &= left(index, chain, caught, outcome);
                 }
             }
             if stopped {
@@ -984,7 +994,7 @@ fn compact_all(
                     return true;
                 };
                 stopped = caught.transient;
-                stamped &= left(index, chain, caught, outcome);
+                noted &= left(index, chain, caught, outcome);
 
                 false
             });
@@ -992,45 +1002,50 @@ fn compact_all(
         // Past an error, only what needs no more copies.
         let more = !stopped;
         let mut failed = false;
+        let mut retired = Vec::with_capacity(copies.len());
         for mut copied in copies {
             check_for_interrupts();
             let chain = copied.chain.id;
             if failed {
-                // `left` stamped its pages with the failed one's.
+                // Its pages wait with the failed one's.
                 unreached.push(chain);
                 continue;
             }
             let ended = isolated(|| {
-                let published = publish_copy(
+                let tail = publish_copy(
                     index,
                     &meta,
                     &dir,
                     &mut copied,
                     more,
                 );
-                if !published {
+                if tail.is_none() {
                     // Its pages wait.
-                    stamp(index);
+                    wait(index);
                 }
 
-                published
+                tail
             });
             match ended {
-                Ok(true) => outcome.compacted += 1,
-                // Rows still came: a VACUUM past the stamp looks
-                // again.
-                Ok(false) => outcome.sparse_left += 1,
+                Ok(Some(tail)) => {
+                    outcome.compacted += 1;
+                    retired.push((chain, tail));
+                }
+                // Rows still came: the next VACUUM looks again.
+                Ok(None) => outcome.sparse_left += 1,
                 Err(caught) => {
                     failed = caught.transient;
                     stopped |= failed;
-                    stamped &= left(index, chain, caught, outcome);
+                    noted &= left(index, chain, caught, outcome);
                 }
             }
         }
+        // Not between the publishes: searches wait for the last.
+        retire_all(index, &retired, outcome);
     }
     outcome.sparse_left += still_listed(index, &unreached);
 
-    stamped
+    noted
 }
 
 /// [`TOGETHER`], or a test's.
@@ -1043,8 +1058,9 @@ fn together() -> usize {
     TOGETHER
 }
 
-/// Stamps the pages of the rewrite of the list of chain `chain` that
-/// `caught` stopped, and reports it. False if they have no stamp.
+/// Has the pages of the rewrite of the list of chain `chain`, which
+/// `caught` stopped, looked for, and reports it. False as
+/// [`split_all`].
 fn left(
     index: Index,
     chain: u32,
@@ -1052,7 +1068,7 @@ fn left(
     outcome: &mut Outcome,
 ) -> bool {
     outcome.sparse_left += 1;
-    let repaired = isolated(|| stamp(index));
+    let repaired = isolated(|| wait(index));
     let failure = Failure {
         chain,
         step: Step::Compact,
@@ -1179,8 +1195,9 @@ fn catch_up(
 }
 
 /// Gives `copied`'s entry the new chain, once it holds the rows that
-/// came since: true. False, its pages named by nothing, if inserts
-/// keep ahead, or if rows came and `more` allows no further copies.
+/// came since, and returns the old one's tail. `None`, its pages
+/// named by nothing, if inserts keep ahead, or if rows came and
+/// `more` allows no further copies.
 /// `dir` is the directory's pages. With no cost delay: searches wait
 /// for the run's last list.
 fn publish_copy(
@@ -1189,7 +1206,7 @@ fn publish_copy(
     dir: &[DirBlock],
     copied: &mut Copied<'_>,
     more: bool,
-) -> bool {
+) -> Option<pg_sys::BlockNumber> {
     #[cfg(feature = "pg_test")]
     test_before_publish(copied.entry);
     let (entry, chain) = (copied.entry, copied.chain);
@@ -1200,19 +1217,19 @@ fn publish_copy(
     loop {
         let end = copied.end;
         let whole = || end.tail_if_read(index, chain, &geometry);
-        if republish(index, meta, dir, entry, &copied.written, whole)
-        {
-            carry_tried(index, &copied.written, copied.tried);
+        let written = &copied.written;
+        let tail = republish(index, meta, dir, entry, written, whole);
+        if tail.is_some() {
+            carry_tried(index, written, copied.tried);
 
-            return true;
+            return tail;
         }
         if !more {
-            return false;
+            return None;
         }
-        last = catch_up(index, copied, last, check_for_interrupts);
-        if last.is_none() {
-            return false;
-        }
+        let came =
+            catch_up(index, copied, last, check_for_interrupts)?;
+        last = Some(came);
     }
 }
 
@@ -1234,8 +1251,13 @@ fn carry_tried(
 
 /// How a [`split`] ended, but in an error.
 enum Ended {
-    /// Published: the halves, and the dead rows dropped.
-    Split { halves: [Pending; 2], dead: u64 },
+    /// Published: the halves, the dead rows dropped, and the old
+    /// chain's tail.
+    Split {
+        halves: [Pending; 2],
+        dead: u64,
+        tail: pg_sys::BlockNumber,
+    },
     /// `list` is whole ([`came_to_nothing`]). `wrote`: new pages were
     /// written.
     Nothing {
@@ -1397,14 +1419,14 @@ fn split(
         let published = publish(
             index, &meta, &dir, entry, &packed, &written, whole,
         );
-        if !published {
+        let Some(tail) = published else {
             let came = end.unread(index, chain, &geometry);
             if came > unread.max(geometry.capacity) {
                 break;
             }
             unread = came;
             continue;
-        }
+        };
 
         return Ended::Split {
             halves: written.map(|half| Pending {
@@ -1413,6 +1435,7 @@ fn split(
                 tried: 0,
             }),
             dead,
+            tail,
         };
     }
 
@@ -1951,13 +1974,13 @@ fn parsed<T>(
 /// `written[0]`, a new last entry of its group the other half, and
 /// the metapage counts them, in one WAL record; the old list's seal
 /// is a record of its own before it. The group's center page is left
-/// alone: it names the group's first page. True, or
-/// false, with nothing written, if `whole` gives no tail (rows are
-/// still unread). The locks: the old list's tail, held throughout,
-/// then a fresh directory page (if the group's last is full) that
-/// nothing names, then the metapage, then the group's pages in chain
-/// order; a scan takes the metapage and a directory page one at a
-/// time.
+/// alone: it names the group's first page. Returns the old list's
+/// tail, for step 5, or `None`, with nothing written, if `whole`
+/// gives none (rows are still unread). The locks: the old list's
+/// tail, held throughout, then a fresh directory page (if the group's
+/// last is full) that nothing names, then the metapage, then the
+/// group's pages in chain order; a scan takes the metapage and a
+/// directory page one at a time.
 fn publish(
     index: Index,
     meta: &MetaPage,
@@ -1966,7 +1989,7 @@ fn publish(
     centroids: &[Packed; 2],
     written: &[Written; 2],
     whole: impl FnOnce() -> Option<PageBuf>,
-) -> bool {
+) -> Option<pg_sys::BlockNumber> {
     let dim = meta.dim as usize;
     let per_page = pages::dir_entries_per_page(dim);
     let Some((home, slot)) = place_of(blocks, entry) else {
@@ -1988,7 +2011,7 @@ fn publish(
 
         pages::dir_entry(&centroids[i], half.head, half.id)
     });
-    let stamped = |image: &mut PageImage| {
+    let counted = |image: &mut PageImage| {
         metapage::edit_on_page(image.contents_mut(), |fields| {
             fields.publish(
                 entries,
@@ -2003,9 +2026,7 @@ fn publish(
 
     // From here to the record no insert appends to the list. The lock
     // order is an insert's: a list's tail, then block 0.
-    let Some(mut old) = whole() else {
-        return false;
-    };
+    let mut old = whole()?;
     buffer::write(index, [(&mut old, Image::Delta)], |[image]| {
         pages::seal_in_place(image.contents_mut())
     });
@@ -2050,7 +2071,7 @@ fn publish(
                 [(&mut head, delta), (&mut tail, delta)],
                 |[m, l]| {
                     ends(l, last)?;
-                    stamped(m)?;
+                    counted(m)?;
                     keep(l);
                     append(l, None);
 
@@ -2067,7 +2088,7 @@ fn publish(
                 |[m, h, l]| {
                     ends(h, home)?;
                     ends(l, last)?;
-                    stamped(m)?;
+                    counted(m)?;
                     keep(h);
                     append(l, None);
 
@@ -2083,7 +2104,7 @@ fn publish(
                 ],
                 |[m, l, f]| {
                     ends(l, last)?;
-                    stamped(m)?;
+                    counted(m)?;
                     keep(l);
                     append(l, fresh_block);
                     f.write_body(&fresh_body);
@@ -2102,7 +2123,7 @@ fn publish(
                 |[m, h, l, f]| {
                     ends(h, home)?;
                     ends(l, last)?;
-                    stamped(m)?;
+                    counted(m)?;
                     keep(h);
                     append(l, fresh_block);
                     f.write_body(&fresh_body);
@@ -2116,7 +2137,7 @@ fn publish(
         corrupt!(index, "pg_cubelet: corrupt index — {problem}");
     }
 
-    true
+    Some(old.block())
 }
 
 /// A directory page must end where its entries do: an edit reaches no
@@ -2145,11 +2166,10 @@ fn dir_ends(
 
 /// [`publish`] for a list rewritten (module docs, "Sparse lists"):
 /// entry `entry` keeps its centroid and takes the chain `written`,
-/// and the metapage moves its generation and stamps the retirement,
-/// in one WAL record; the old chain's seal is a record of its own
-/// before it. True, or false, with nothing written, if `whole` gives
-/// no tail. The locks, in [`publish`]'s order: the old list's tail,
-/// held throughout, then the metapage, then the entry's page.
+/// and the metapage moves its generation, in one WAL record; the old
+/// chain's seal is a record of its own before it. Returns as
+/// [`publish`]. The locks, in [`publish`]'s order: the old list's
+/// tail, held throughout, then the metapage, then the entry's page.
 fn republish(
     index: Index,
     meta: &MetaPage,
@@ -2157,7 +2177,7 @@ fn republish(
     entry: usize,
     written: &Written,
     whole: impl FnOnce() -> Option<PageBuf>,
-) -> bool {
+) -> Option<pg_sys::BlockNumber> {
     let dim = meta.dim as usize;
     let Some((home, slot)) = place_of(blocks, entry) else {
         corrupt!(
@@ -2167,9 +2187,7 @@ fn republish(
         )
     };
     // From here to the record no insert appends to the list.
-    let Some(mut old) = whole() else {
-        return false;
-    };
+    let mut old = whole()?;
     buffer::write(index, [(&mut old, Image::Delta)], |[image]| {
         pages::seal_in_place(image.contents_mut())
     });
@@ -2209,13 +2227,58 @@ fn republish(
         corrupt!(index, "pg_cubelet: corrupt index — {problem}");
     }
 
-    true
+    Some(old.block())
 }
 
-/// Stamps pages nothing names, for a VACUUM past the stamp to free.
-fn stamp(index: Index) {
+/// Stamps the chain sealed at block `tail`, which a publish retired:
+/// a scan that read the old directory took its snapshot before now.
+/// Returns the stamp.
+fn retire(
+    index: Index,
+    tail: pg_sys::BlockNumber,
+) -> u64 {
+    #[cfg(feature = "pg_test")]
+    if TEST_FAIL_RETIRE.take() {
+        crate::errors::bad_data("a test failed the stamp").raise()
+    }
     let fxid = crate::pg::next_full_xid();
-    edit_meta(index, |fields| fields.stamp(fxid));
+    let mut page = index.read(tail, Lock::Exclusive);
+    buffer::write(index, [(&mut page, Image::Delta)], |[image]| {
+        pages::retire_in_place(image.contents_mut(), fxid)
+    });
+
+    fxid
+}
+
+/// Step 5 (module docs) for the chains just retired, each its id and
+/// tail. After an error the rest have no stamp either: [`recycle`]
+/// gives them one.
+fn retire_all(
+    index: Index,
+    chains: &[(u32, pg_sys::BlockNumber)],
+    outcome: &mut Outcome,
+) {
+    for &(chain, tail) in chains {
+        check_for_interrupts();
+        let Err(caught) = isolated(|| retire(index, tail)) else {
+            continue;
+        };
+        let failure = Failure {
+            chain,
+            step: Step::Retire,
+            waits: false,
+            caught,
+        };
+        outcome.fail(index, failure);
+
+        return;
+    }
+}
+
+/// Has a later VACUUM look for pages nothing names, to free.
+fn wait(index: Index) {
+    let fxid = crate::pg::next_full_xid();
+    edit_meta(index, |fields| fields.wait_from(fxid));
 }
 
 /// Sets or clears the metapage's split flag, set while a VACUUM
@@ -2277,26 +2340,50 @@ fn directory_chains(
         .collect()
 }
 
+/// What [`recycle`] makes of a page.
+enum Use {
+    /// A list's, the directory's or the statistics'.
+    Live,
+    /// Reusable already.
+    Free,
+    /// Of a chain that nothing names, its id, and on a sealed tail
+    /// the stamp of the chain's retirement, 0 where it got none.
+    Dead(u32, Option<u64>),
+}
+
 /// Writes free and records in the free space map every page no list
-/// and no part of the directory owns, by its chain id (module docs,
-/// "Page reuse"). Returns the pages freed.
+/// and no part of the directory owns, by its chain id, but those of
+/// the retired chains whose stamp is not `removable` (module docs,
+/// "Page reuse"). Returns the pages freed and the oldest stamp left.
 fn recycle(
     index: Index,
     meta: &MetaPage,
-) -> u32 {
+    removable: &impl Fn(u64) -> bool,
+) -> (u32, Option<NonZeroU64>) {
     let directory = cached_directory(index, meta);
     let blocks = Walker::new(index).dir_blocks(meta);
     let mut live = directory_chains(meta, &blocks);
     live.extend(
         (0..directory.n_entries()).map(|i| directory.chain_id(i)),
     );
-    let free_body = pages::free_page_body();
-    let reusable = |page: &PageBuf| {
-        page.is_new()
-            || pages::is_free(page.used_contents())
-            || pages::chain_id_of(page.contents())
-                .is_some_and(|id| !live.contains(&id))
+    let use_of = |page: &PageBuf| {
+        if page.is_new() || pages::is_free(page.used_contents()) {
+            return Use::Free;
+        }
+
+        match pages::chain_id_of(page.contents()) {
+            // A damaged page may end before its stamp: as unsealed.
+            Some(id) if !live.contains(&id) => {
+                Use::Dead(id, pages::retired_of(page.used_contents()))
+            }
+            _ => Use::Live,
+        }
     };
+    let mut dead = Vec::new();
+    // Of each retired chain, its sealed page of the latest stamp: an
+    // error between a seal and its publish leaves one with none.
+    let mut retired: HashMap<u32, (u64, pg_sys::BlockNumber)> =
+        HashMap::new();
     let mut freed = 0;
     for block in 1..index.n_blocks() {
         // The one other page without a chain id, block 0 aside.
@@ -2305,29 +2392,74 @@ fn recycle(
         }
         check_for_interrupts();
         crate::pg::vacuum_delay();
-        if !reusable(&index.read(block, Lock::Share)) {
-            continue;
+        match use_of(&index.read(block, Lock::Share)) {
+            Use::Live => continue,
+            Use::Dead(chain, stamp) => {
+                dead.push((block, chain));
+                if let Some(stamp) = stamp {
+                    let found = retired
+                        .entry(chain)
+                        .or_insert((stamp, block));
+                    *found = (*found).max((stamp, block));
+                }
+                continue;
+            }
+            Use::Free => {}
         }
-        let mut page = index.read(block, Lock::Exclusive);
+        #[cfg(feature = "pg_test")]
+        if let Some(run) = TEST_BEFORE_RECHECK.take() {
+            run();
+        }
+        let page = index.read(block, Lock::Exclusive);
         // Again under the exclusive lock: an insert may have taken
-        // a free page from the free space map since.
-        if !reusable(&page) {
+        // it from the free space map since.
+        if matches!(use_of(&page), Use::Free) {
+            freed += u32::from(page.is_new());
+            free(index, page);
+        }
+    }
+    let now = crate::pg::next_full_xid();
+    retired.retain(|_, (stamp, tail)| {
+        // None, after an error or a crash, or a damaged one: a stamp
+        // of the future would wait for ever.
+        if *stamp == 0 || *stamp > now {
+            *stamp = retire(index, *tail);
+        }
+
+        !removable(*stamp)
+    });
+    for (block, chain) in dead {
+        if retired.contains_key(&chain) {
             continue;
         }
-        if page.is_new() || !pages::is_free(page.used_contents()) {
-            buffer::write(
-                index,
-                [(&mut page, Image::Full)],
-                |[image]| image.write_body(&free_body),
-            );
-            freed += 1;
-        }
-        drop(page);
-        index.record_free_page(block);
+        check_for_interrupts();
+        crate::pg::vacuum_delay();
+        free(index, index.read(block, Lock::Exclusive));
+        freed += 1;
     }
     index.vacuum_free_space_map();
+    let oldest = retired.values().map(|(stamp, _)| *stamp).min();
 
-    freed
+    (freed, oldest.and_then(NonZeroU64::new))
+}
+
+/// Writes `page` free, if it is not, and records it in the free space
+/// map.
+fn free(
+    index: Index,
+    mut page: PageBuf,
+) {
+    let block = page.block();
+    if page.is_new() || !pages::is_free(page.used_contents()) {
+        let body = pages::free_page_body();
+        buffer::write(
+            index,
+            [(&mut page, Image::Full)],
+            |[image]| image.write_body(&body),
+        );
+    }
+    drop(page);
+    index.record_free_page(block);
 }
 
 /// TEST-ONLY: [`TEST_FAIL_SPLIT`]'s entry and SQLSTATE.
@@ -2360,6 +2492,13 @@ thread_local! {
     /// TEST-ONLY: runs once, at the first row a split copies.
     pub(crate) static TEST_MID_ROUND: Cell<Option<OnRound>> =
         const { Cell::new(None) };
+    /// TEST-ONLY: the next stamp of a retired chain raises.
+    pub(crate) static TEST_FAIL_RETIRE: Cell<bool> =
+        const { Cell::new(false) };
+    /// TEST-ONLY: runs once, between [`recycle`]'s two looks at a
+    /// free page.
+    pub(crate) static TEST_BEFORE_RECHECK:
+        Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
     /// TEST-ONLY: marking a half to wait raises.
     pub(crate) static TEST_FAIL_MARK: Cell<bool> =
         const { Cell::new(false) };

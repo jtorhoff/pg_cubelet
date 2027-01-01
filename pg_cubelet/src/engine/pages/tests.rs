@@ -15,21 +15,21 @@ fn dir_page_count_matches_naive_division() {
     assert_eq!(dir_page_count(10 * per_page, 8), 10);
 }
 
-/// Pages of `usable` bytes: a 12-byte header, then entries of two
+/// Pages of `usable` bytes: a 16-byte header, then entries of two
 /// bytes a dimension, a scale, a list head and a chain id. At 8
-/// dimensions an entry is 28 bytes, so 96 bytes hold 3 and 95 hold
+/// dimensions an entry is 28 bytes, so 100 bytes hold 3 and 99 hold
 /// 2.
 #[test]
 fn dir_page_count_within_counts_whole_entries_after_the_header() {
     for (n_lists, usable, pages) in [
-        (0, 96, 1),
-        (1, 96, 1),
-        (3, 96, 1),
-        (4, 96, 2),
-        (6, 96, 2),
-        (3, 95, 2),
-        (1, 40, 1),
-        (2, 40, 2),
+        (0, 100, 1),
+        (1, 100, 1),
+        (3, 100, 1),
+        (4, 100, 2),
+        (6, 100, 2),
+        (3, 99, 2),
+        (1, 44, 1),
+        (2, 44, 2),
     ] {
         assert_eq!(
             dir_page_count_within(n_lists, 8, usable),
@@ -1053,4 +1053,25 @@ fn a_directory_page_claiming_more_entries_than_fit_is_refused() {
         "{error}"
     );
     assert!(DirPage::parse(&page.0[..4], dim).is_err());
+}
+
+/// The stamp reads back from a sealed page alone, whatever a
+/// directory page's entries hold where a list page keeps it, and
+/// stays when the page is written again where it is.
+#[test]
+fn a_stamp_is_a_sealed_pages() {
+    let geo = Geometry::new(Format::CURRENT, 32, false);
+    let mut page = ListBody::with_capacity(&geo, 0).finish(7, 9);
+    retire_in_place(&mut page, u64::MAX - 1);
+    assert_eq!(retired_of(&page), None);
+    seal_in_place(&mut page);
+    assert_eq!(retired_of(&page), Some(u64::MAX - 1));
+    let old = ListPage::parse_with(&page, &geo).unwrap();
+    let again = ListBody::with_capacity(&geo, 0).finish_rewrite(&old);
+    assert_eq!(again, page);
+
+    let entry = dir_entry(&Packed::of(&[1.0; 8]), 7, 11);
+    let page = dir_page_body(5, 3, &[entry]);
+    assert_eq!(retired_of(&page), None);
+    assert_eq!(chain_id_of(&page), Some(3));
 }

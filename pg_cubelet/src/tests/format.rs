@@ -203,11 +203,11 @@ fn am_format_older_index_is_refused_until_reindex() {
     }
 }
 
-/// Any format or page layout but this build's, newer (4, layout 4
-/// below) or older (2, layout 2), is refused at every entry point
-/// with 55000 and a HINT naming the REINDEX: scan, insert (a NULL
-/// vector, which has no index record, still inserts), VACUUM, the
-/// drift, fit and calibration readers, scheduling and the page
+/// Any format or page layout but this build's, newer (4; a newer
+/// layout is below) or older (2, layout 2), is refused at every entry
+/// point with 55000 and a HINT naming the REINDEX: scan, insert (a
+/// NULL vector, which has no index record, still inserts), VACUUM,
+/// the drift, fit and calibration readers, scheduling and the page
 /// lister.
 /// `maintenance_status` still lists it, with NULL drift, beside a
 /// readable index's drift (an unknown layout tag too);
@@ -238,7 +238,7 @@ fn am_format_another_format_is_refused_until_reindex() {
         (
             3 | 2 << 8,
             "has format version 3 with page layout 2 (this build \
-             reads layout 4)",
+             reads layout 5)",
         ),
     ] {
         let table = format!("am_fmt_other_{word}");
@@ -371,7 +371,7 @@ fn am_format_a_newer_layout_is_refused_before_its_fields_are_read() {
     let table = "am_fmt_newer_layout";
     let vectors = am_format_native(table, false);
     let index = format!("{table}_idx");
-    am_format_set(&index, 3 | 5 << 8);
+    am_format_set(&index, 3 | 6 << 8);
     // The metric, filter-kind and pad bytes.
     am_format_write(&index, 4, 0xFF);
     Spi::run("SET enable_seqscan = OFF").expect("force the index");
@@ -394,7 +394,7 @@ fn am_format_a_newer_layout_is_refused_before_its_fields_are_read() {
         assert_sql_error(
             &error,
             "55000",
-            &["format version 3 with page layout 5", "REINDEX it"],
+            &["format version 3 with page layout 6", "REINDEX it"],
         );
     };
     refused(error);
@@ -569,7 +569,7 @@ fn am_format_index_format_rejects_other_relations_and_unknown_pages()
     assert_eq!(am_format_of("am_fmt_misc_idx"), (None, false));
 }
 
-/// A layout tag other than this build's 8 is unknown: refused like a
+/// A layout tag other than this build's 9 is unknown: refused like a
 /// corrupt block 0.
 #[pg_test]
 fn am_format_other_layout_tags_are_unknown() {
@@ -587,7 +587,7 @@ fn am_format_other_layout_tags_are_unknown() {
     );
     let literal = vector_literal(&vectors[7]);
 
-    for tag in [0, 1, 7, 9] {
+    for tag in [0, 1, 8, 10] {
         am_format_write(&index, 0, tag);
         assert_eq!(am_format_of(&index), (None, false), "tag {tag}");
         Spi::run("SET enable_seqscan = OFF")
