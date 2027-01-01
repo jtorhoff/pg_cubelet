@@ -19,10 +19,11 @@
 //! the metapage's generation in the record that changes the
 //! directory, as a new calibration does (`engine::recalibrate`):
 //! `metapage::read` checks that word on every call and replaces the
-//! entry, directory and all, when it moved. VACUUM rewrites list
-//! records in place, and `aminsert` appends to list chains and never
-//! touches the directory on disk; in the cached one it keeps where
-//! each list ended, a hint it checks ([`Directory::tail_hint`]).
+//! entry when it moved, and keeps the directory only for the next one
+//! to copy from. VACUUM rewrites list records in place, and
+//! `aminsert` appends to list chains and never touches the directory
+//! on disk; in the cached one it keeps where each list ended, a hint
+//! it checks ([`Directory::tail_hint`]).
 //! The rotation is a function of the metapage's seed and dimension,
 //! so a new generation keeps it. The one metapage field inserts do
 //! change, `inserted_since_build`, is
@@ -186,6 +187,9 @@ pub(crate) trait Words {
 
     /// The directory is whole: other sessions may have it.
     fn share(&mut self);
+
+    /// Whether it is in shared memory.
+    fn is_shared(&self) -> bool;
 }
 
 /// Memory of this session's own.
@@ -221,6 +225,10 @@ impl Words for Private {
     }
 
     fn share(&mut self) {}
+
+    fn is_shared(&self) -> bool {
+        false
+    }
 }
 
 /// Vectors of one dimension and their Euclidean norms.
@@ -375,6 +383,11 @@ impl Directory {
         self.words.share();
     }
 
+    /// Whether it takes shared memory.
+    pub(crate) fn is_shared(&self) -> bool {
+        self.words.is_shared()
+    }
+
     /// The next group's center.
     pub(crate) fn push_center(
         &mut self,
@@ -402,6 +415,36 @@ impl Directory {
         ); // internal
         self.words.fill().1[self.opened] = self.entries as u32;
         self.opened += 1;
+    }
+
+    /// Entry `j` of `old`, a directory of the same dimension, as the
+    /// next one.
+    pub(crate) fn push_from(
+        &mut self,
+        old: &Directory,
+        j: usize,
+    ) {
+        let i = self.entries;
+        let Shape { dim, lists, .. } = self.shape;
+        assert!(
+            i < lists && dim == old.shape.dim,
+            "pg_cubelet: a directory entry without a place"
+        ); // internal
+        let words = self.shape.rotated_words();
+        let (to, from) = (self.shape.places(), old.shape.places());
+        let (values, numbers) = self.words.fill();
+        let (old_values, old_numbers) = old.words.read();
+        values[to.centroids + i * dim..][..dim].copy_from_slice(
+            &old_values[from.centroids + j * dim..][..dim],
+        );
+        values[to.norms + i] = old_values[from.norms + j];
+        values[to.scales + i] = old_values[from.scales + j];
+        numbers[to.rotated + i * words..][..words].copy_from_slice(
+            &old_numbers[from.rotated + j * words..][..words],
+        );
+        numbers[to.heads + i] = old_numbers[from.heads + j];
+        numbers[to.chains + i] = old_numbers[from.chains + j];
+        self.entries += 1;
     }
 
     pub(crate) fn push(
@@ -807,6 +850,9 @@ struct Entry {
     relfilenode: pg_sys::RelFileNumber,
     meta: MetaPage,
     directory: Option<Rc<Directory>>,
+    /// One of another generation, most of which the next has too
+    /// ([`take_previous`]).
+    previous: Option<Rc<Directory>>,
     rotation: Option<Rc<Rotation>>,
 }
 
@@ -849,22 +895,29 @@ pub(crate) fn meta(index: Index) -> Option<MetaPage> {
     with_cache(|cache| live(cache, oid, relfilenode).map(|e| e.meta))
 }
 
-/// Caches `meta` for `index`, dropping the directory of an older
-/// generation, and the rotation too of an older relfilenode.
+/// Caches `meta` for `index`. The directory of an older generation
+/// is the previous one then; of an older relfilenode it goes, with
+/// the rotation.
 pub(crate) fn put_meta(
     index: Index,
     meta: MetaPage,
 ) {
     let (oid, relfilenode) = (index.oid(), index.relfilenode());
     with_cache(|cache| {
-        let rotation = live(cache, oid, relfilenode)
-            .and_then(|entry| entry.rotation.take());
+        let (previous, rotation) = live(cache, oid, relfilenode)
+            .map_or((None, None), |old| {
+                (
+                    old.directory.take().or(old.previous.take()),
+                    old.rotation.take(),
+                )
+            });
         cache.insert(
             oid,
             Entry {
                 relfilenode,
                 meta,
                 directory: None,
+                previous,
                 rotation,
             },
         )
@@ -890,21 +943,34 @@ pub(crate) fn directory(
 }
 
 /// Caches `directory` with `index`'s metapage entry, if that is
-/// still there and of the generation the directory was read at (an
-/// invalidation or a newer metapage may have replaced it while the
-/// directory was read).
+/// still there (an invalidation may have come while the directory was
+/// read); as the previous one if the metapage's generation is
+/// another: it moved since, or the directory was shared before.
 pub(crate) fn put_directory(
     index: Index,
     directory: Rc<Directory>,
 ) {
     let (oid, relfilenode) = (index.oid(), index.relfilenode());
     with_cache(|cache| {
-        if let Some(entry) = live(cache, oid, relfilenode)
-            && entry.meta.generation == directory.generation
-        {
+        let Some(entry) = live(cache, oid, relfilenode) else {
+            return;
+        };
+        if entry.meta.generation == directory.generation {
             entry.directory = Some(directory);
+        } else {
+            entry.previous = Some(directory);
         }
     });
+}
+
+/// `index`'s directory of another generation, no longer cached.
+pub(crate) fn take_previous(index: Index) -> Option<Rc<Directory>> {
+    let (oid, relfilenode) = (index.oid(), index.relfilenode());
+
+    with_cache(|cache| {
+        live(cache, oid, relfilenode)
+            .and_then(|entry| entry.previous.take())
+    })
 }
 
 pub(crate) fn rotation(index: Index) -> Option<Rc<Rotation>> {

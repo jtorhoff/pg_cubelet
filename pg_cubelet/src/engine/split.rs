@@ -50,10 +50,11 @@
 //!    and reads the directory again (`engine::insert`).
 //! 5. Stamp the tail ("Page reuse").
 //!
-//! Before 4 a scan reads `l`'s old chain, after it `A` and `B`: each
-//! row is in one list of any directory. A scan keeps the directory
-//! it read (`metapage::read` reloads one of another generation), and
-//! the old chain's pages stay as they were until they are reused.
+//! A directory read before 4 names `l`'s old chain, one read after it
+//! `A` and `B`: each row is in one list of any directory. A scan
+//! keeps the directory it has, and one that began before 4 may take
+//! an old one that is shared (`scan::directory`). The old chain's
+//! pages stay as they were until they are reused.
 //!
 //! ## Sparse lists
 //! Inserts only append (`engine::insert`) and VACUUM empties a page

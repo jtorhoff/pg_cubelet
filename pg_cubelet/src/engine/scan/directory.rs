@@ -4,6 +4,7 @@
 //! session and shared with the others.
 
 use std::{
+    collections::HashMap,
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -56,14 +57,15 @@ pub(crate) fn cached_directory(
     directory
 }
 
-/// How long a session waits for the one that reads a directory to
-/// share it, before it reads a copy of its own: past what 16 MB of
-/// page reads take from a slow disk, and an end where that session
-/// is stuck.
+/// How long a session waits for a directory another session shares,
+/// before it reads a copy of its own: past what 16 MB of page reads
+/// take from a slow disk, and an end where the session that reads is
+/// stuck. Any shared directory of the generation asked for, or a
+/// later one, ends the wait.
 const PATIENCE: Duration = Duration::from_secs(10);
 
 /// The longest nap of a wait.
-const LONGEST_NAP: Duration = Duration::from_millis(50);
+const LONGEST_NAP: Duration = Duration::from_millis(10);
 
 /// A wait for the session that reads the directory.
 struct Wait {
@@ -90,10 +92,19 @@ impl Wait {
 
     /// Naps, twice as long each time, and takes a cancel.
     fn nap(&mut self) {
-        crate::pg::nap(self.nap);
-        check_for_interrupts();
+        nap(self.nap);
         self.nap = (self.nap * 2).min(LONGEST_NAP);
     }
+}
+
+/// Naps, and takes a cancel.
+fn nap(time: Duration) {
+    #[cfg(feature = "pg_test")]
+    if let Some(run) = TEST_NAP.take() {
+        run();
+    }
+    crate::pg::nap(time);
+    check_for_interrupts();
 }
 
 /// The directory another session shares ([`shared`]), or else read
@@ -109,35 +120,34 @@ impl Wait {
 /// (`engine::regroup`) change the directory and bump the generation
 /// in one WAL record, but a walk locks one page at a time: a walk is
 /// kept only if the generation it started at is still the one after
-/// it, else it starts again.
+/// it, else it starts again. But a directory shared whole serves
+/// whoever asked before it was outdated: a list retired since is left
+/// as it was for their snapshots. Were only the latest good enough, a
+/// VACUUM that splits list after list could have each one shared
+/// outdated before those that wait look again.
 fn shared_or_read(
     index: Index,
     mut meta: MetaPage,
 ) -> Directory {
+    let since = meta.generation;
+    let mut previous = cache::take_previous(index);
     let mut alone: Option<LoadLock<'_>> = None;
     let mut wait = Wait::new();
     loop {
         let shape = shape_of(index, &meta);
         let (mut room, mut refused) = (None, None);
         if shared::is_worth(index, &shape) {
-            let found = shared::find(index, &shape, meta.generation)
-                .unwrap_or_else(|refusal| {
-                    refused = Some(refusal);
-
-                    None
-                });
-            if let Some(words) = found {
-                return Directory::whole(
-                    shape,
-                    Box::new(words),
-                    meta.generation,
-                )
-                .unwrap_or_else(|| out_of_memory(index, &meta));
+            match shared_since(index, &shape, since) {
+                Ok(Some(directory)) => return directory,
+                Ok(None) => {}
+                Err(refusal) => refused = Some(refusal),
             }
             if alone.is_none() {
-                alone = index.try_lock_directory_load();
+                alone = try_lock_load(index);
                 if alone.is_some() || !wait.is_over() {
                     if alone.is_none() {
+                        // The one that reads may need its room.
+                        previous.take_if(|old| old.is_shared());
                         wait.nap();
                     }
                     // Whoever had the lock may have shared it, of a
@@ -146,8 +156,17 @@ fn shared_or_read(
                     continue;
                 }
             }
+            let create =
+                || shared::create(index, &shape, meta.generation);
             let made = if alone.is_some() {
-                shared::create(index, &shape, meta.generation)
+                create().or_else(|refusal| {
+                    // Perhaps for want of the room the old one takes.
+                    previous
+                        .take_if(|old| old.is_shared())
+                        .ok_or(refusal)?;
+
+                    create()
+                })
             } else {
                 Err(Refusal::unread())
             };
@@ -171,19 +190,31 @@ fn shared_or_read(
                     refusal.report();
                 }
 
-                Directory::private(shape, meta.generation)
+                let private =
+                    || Directory::private(shape, meta.generation);
+                private().or_else(|| {
+                    previous.take()?;
+
+                    private()
+                })
             }
         };
         let mut directory =
             empty.unwrap_or_else(|| out_of_memory(index, &meta));
-        let read = read_into(&mut directory, index, &meta);
+        let read = read_into(
+            &mut directory,
+            index,
+            &meta,
+            previous.as_deref(),
+        );
         #[cfg(feature = "pg_test")]
         if let Some(split) = TEST_DIRECTORY_READ.take() {
             split();
         }
         let moved = metapage::read(index);
         if moved.generation != meta.generation {
-            meta = moved;
+            drop(directory);
+            meta = settled(index, moved);
             continue;
         }
         // An unmoved metapage names the entries there are.
@@ -194,6 +225,51 @@ fn shared_or_read(
     }
 }
 
+/// [`Index::try_lock_directory_load`].
+fn try_lock_load(index: Index<'_>) -> Option<LoadLock<'_>> {
+    #[cfg(feature = "pg_test")]
+    if TEST_LOAD_BUSY.get() {
+        return None;
+    }
+
+    index.try_lock_directory_load()
+}
+
+/// The latest directory shared, if of generation `since` or later.
+/// `like` has the index's dimension.
+fn shared_since(
+    index: Index,
+    like: &Shape,
+    since: u32,
+) -> Result<Option<Directory>, Refusal> {
+    let found = shared::find(index, like, since)?;
+
+    Ok(found.map(|(words, shape, generation)| {
+        Directory::whole(shape, Box::new(words), generation)
+            .unwrap_or_else(|| {
+                out_of_memory(index, &metapage::read(index))
+            })
+    }))
+}
+
+/// The metapage, `meta` at first, once its generation stays for a
+/// millisecond: a VACUUM publishes the lists it rewrote one right
+/// after another (`engine::split`), and a walk begun meanwhile comes
+/// to nothing.
+fn settled(
+    index: Index,
+    mut meta: MetaPage,
+) -> MetaPage {
+    loop {
+        nap(Duration::from_millis(1));
+        let now = metapage::read(index);
+        if now.generation == meta.generation {
+            return now;
+        }
+        meta = now;
+    }
+}
+
 #[cfg(feature = "pg_test")]
 thread_local! {
     /// TEST-ONLY: runs once, after a walk of a directory and before
@@ -201,6 +277,16 @@ thread_local! {
     pub(crate) static TEST_DIRECTORY_READ:
         std::cell::Cell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::Cell::new(None) };
+    /// TEST-ONLY: another session reads the directory.
+    pub(crate) static TEST_LOAD_BUSY: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    /// TEST-ONLY: runs once, as this session naps.
+    pub(crate) static TEST_NAP:
+        std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+    /// TEST-ONLY: the centroids rotated, not copied.
+    pub(crate) static TEST_ROTATED: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
     /// TEST-ONLY: [`PATIENCE`].
     pub(crate) static TEST_PATIENCE:
         std::cell::Cell<Option<Duration>> =
@@ -259,15 +345,32 @@ fn out_of_memory(
 
 /// One walk of the directory `meta` names, which a split may move
 /// under it: `Err` where the pages are not that directory.
+///
+/// An entry of `previous`, an older generation's, is copied if its
+/// list's chain id and head are the same: an id keeps both, and its
+/// centroid (`engine::split` takes new ones). The head tells an id
+/// that a damaged page took from another list. Of 4,000 lists a
+/// split changes two, and to unpack and rotate each centroid takes
+/// most of a walk.
 fn read_into(
     directory: &mut Directory,
     index: Index,
     meta: &MetaPage,
+    previous: Option<&Directory>,
 ) -> Result<(), Misread> {
+    // By chain id. Without the memory for it every one is rotated.
+    let mut known = HashMap::new();
+    if let Some(old) = previous
+        && known.try_reserve(old.n_entries()).is_ok()
+    {
+        known.extend(
+            (0..old.n_entries()).map(|i| (old.chain_id(i), (old, i))),
+        );
+    }
     // `P^T c` for every entry, once per directory read.
     let rotation = cached_rotation(index, meta);
 
-    let walker = Walker::new(index);
+    let walker = Walker::new(index).watching(meta.generation);
     walker.centers(meta, |page, i| {
         directory.push_center(page.centroid(i));
     })?;
@@ -278,10 +381,27 @@ fn read_into(
             directory.open_group();
         }
         for i in 0..dir_page.n_entries {
+            let (head, id) =
+                (dir_page.list_head(i), dir_page.chain_id(i));
+            if let Some(&(old, j)) = known.get(&id)
+                && old.list_head(j) == head
+            {
+                debug_assert!(
+                    dir_page
+                        .centroid(i)
+                        .into_iter()
+                        .eq(old.centroid(j).iter().copied()),
+                    "chain {id} has another centroid"
+                );
+                directory.push_from(old, j);
+                continue;
+            }
+            #[cfg(feature = "pg_test")]
+            TEST_ROTATED.set(TEST_ROTATED.get() + 1);
             directory.push(
                 dir_page.centroid(i),
-                dir_page.list_head(i),
-                dir_page.chain_id(i),
+                head,
+                id,
                 |centroid, out| rotation.apply_into(centroid, out),
             );
         }

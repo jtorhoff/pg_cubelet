@@ -15,6 +15,14 @@ pg_pinecone's history.
   With half of the rows replaced before each `VACUUM`, an index levelled off at 3.7 times its built size, where
   it had grown by 0.4 times a round. The server log's VACUUM line counts the lists rewritten and those left for
   the next one.
+- **Searches wait less while `VACUUM` splits lists.** Each split has the sessions read the centroid directory
+  again. They now copy what did not change from the one they had, 8 ms a time instead of 38 for 5,800 lists of 768
+  dimensions. A session that waits for another to read it takes any directory as new as the one it asked for, not
+  only the latest, which the next split could outdate before it looked. And a read that a split outdates stops at
+  once. While one `VACUUM` split list after list at autovacuum's pace, four clients ran 1,900 searches a second
+  instead of 870, the longest 0.16 s instead of 0.30 (medians of three runs, M1, Docker); without a cost delay 890
+  instead of 150, the longest 0.07 s instead of 1.2 (one run). `VACUUM`, which reads the directory too, split two
+  to three times as many lists in that time.
 - **Fixed: a database's own `role`, `session_authorization`, `default_transaction_read_only` or `exit_on_error`
   stopped its maintenance.** Set by `ALTER DATABASE .. SET`, each of the first three ended every round of the worker
   in that database in an ERROR: it read the extension's tables as that role, or could not record what it found.
