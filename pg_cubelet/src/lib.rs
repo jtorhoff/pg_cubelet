@@ -274,6 +274,25 @@ mod cubelet {
         crate::maintain::settle_debt(index)
     }
 
+    /// Locks an index and its table as a plain REINDEX does, and
+    /// keeps its schema from a rename, to the end of the transaction:
+    /// for `cubelet._maintenance_attempt`, which then checks the
+    /// name. `false` if the index is gone or its schema's name is
+    /// being changed.
+    #[pg_extern]
+    fn _lock_index_name(index: pg_sys::Oid) -> bool {
+        let index_lock =
+            pg_sys::AccessExclusiveLock as pg_sys::LOCKMODE;
+        let table_lock = pg_sys::ShareLock as pg_sys::LOCKMODE;
+
+        crate::pg::find_index_table(index).is_some_and(|table| {
+            crate::pg::lock_index_name(
+                (index, index_lock),
+                (table, table_lock),
+            )
+        })
+    }
+
     /// The on-disk format of pg_cubelet index `index` and whether
     /// this build reads it (`format_version` is 3 for one built by
     /// this release). Any other, or an unknown one, has
@@ -469,6 +488,13 @@ extension_sql!(
      FROM PUBLIC;",
     name = "pg_cubelet_settle_debt_revoke",
     requires = [cubelet, _settle_debt],
+);
+
+extension_sql!(
+    "REVOKE EXECUTE ON FUNCTION cubelet._lock_index_name (oid) \
+     FROM PUBLIC;",
+    name = "pg_cubelet_lock_index_name_revoke",
+    requires = [cubelet, _lock_index_name],
 );
 
 // `_debug_list_pages` exposes per-record TIDs of any pg_cubelet index

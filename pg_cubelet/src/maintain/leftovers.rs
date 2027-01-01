@@ -262,6 +262,36 @@ pub(super) fn is_building(index: pg_sys::Oid) -> bool {
     .expect("pg_cubelet: EXISTS is NULL")
 }
 
+/// Whether another session holds, or waits for, the lock on `table`
+/// of a `REINDEX CONCURRENTLY` or `CREATE INDEX CONCURRENTLY` (a
+/// VACUUM's too). A `DROP INDEX CONCURRENTLY` would wait for it with
+/// a snapshot that the build waits out in turn: a deadlock, which
+/// may end the build. Unlike [`is_building`], it finds one that only
+/// waited for the worker's lock and reports no progress yet.
+pub(super) fn may_be_building(table: pg_sys::Oid) -> bool {
+    Spi::get_one_with_args::<bool>(
+        r#"
+            SELECT EXISTS (
+                SELECT 1
+                FROM
+                    pg_catalog.pg_locks AS l
+                JOIN
+                    pg_catalog.pg_database AS d
+                    ON d.oid = l.database
+                WHERE
+                    d.datname = pg_catalog.current_database()
+                    AND l.locktype = 'relation'
+                    AND l.relation = $1
+                    AND l.mode = 'ShareUpdateExclusiveLock'
+                    AND l.pid <> pg_catalog.pg_backend_pid()
+            )
+        "#,
+        &[table.into()],
+    )
+    .expect("pg_cubelet: the table's lock lookup failed")
+    .expect("pg_cubelet: EXISTS is NULL")
+}
+
 /// A dead copy of a scheduled index, which [`dead_copies`] found.
 pub(crate) struct DeadCopy {
     /// Its `DROP INDEX CONCURRENTLY IF EXISTS` (`IF EXISTS`: a

@@ -36,6 +36,10 @@ import re
 import sys
 
 raw = open(sys.argv[1], encoding="utf-8").read()
+# CREATE EXTENSION checks the whole script, comments too, against the database's encoding: EUC_JP refuses UTF-8's bytes.
+for number, line in enumerate(raw.splitlines(), 1):
+    if not line.isascii():
+        sys.exit(f"FAIL: the install script is to be ASCII: line {number}: {line.strip()!r}")
 block = re.compile(r"/\* <begin connected objects> \*/\n(.*?)/\* </end connected objects> \*/\n*", re.S)
 blocks, end = [], 0
 for found in block.finditer(raw):

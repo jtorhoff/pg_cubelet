@@ -131,8 +131,7 @@ pub(crate) fn check(
         .hint(hint)
         .raise()
     };
-    let dimension =
-        catalog::vector_dimension(heap_relid, &column.name);
+    let dimension = column.vector_dimension();
     if dimension <= 0 {
         SqlError::new(
             PgSqlErrorCode::ERRCODE_INVALID_TABLE_DEFINITION,

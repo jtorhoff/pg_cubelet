@@ -54,6 +54,10 @@ thread_local! {
     /// the first are read back.
     pub(crate) static TEST_CANCEL_BATCHES: Cell<bool> =
         const { Cell::new(false) };
+    /// TEST-ONLY: a cancel arrives as k-means trains on the first
+    /// batch of the sample.
+    pub(crate) static TEST_CANCEL_TRAINING: Cell<bool> =
+        const { Cell::new(false) };
     /// TEST-ONLY: the sample pass sees this many live rows, as if a
     /// concurrent build's table lost the others after the count.
     pub(crate) static TEST_KEEP_ROWS: Cell<Option<usize>> =
@@ -119,18 +123,31 @@ pub(super) fn test_no_kmeans_memory() -> bool {
     false
 }
 
-/// TEST-ONLY: raises this backend's cancel flags if
-/// [`TEST_CANCEL_BATCHES`] is set: the next interrupt check takes
-/// the cancel.
+/// TEST-ONLY: [`raise_cancel`] if [`TEST_CANCEL_BATCHES`] is set.
 pub(super) fn test_cancel_batches() {
     #[cfg(feature = "pg_test")]
     if TEST_CANCEL_BATCHES.with(Cell::get) {
-        // SAFETY: this backend's own flags, as a cancel's signal
-        // handler sets them.
-        unsafe {
-            pg_sys::QueryCancelPending = 1;
-            pg_sys::InterruptPending = 1;
-        }
+        raise_cancel();
+    }
+}
+
+/// TEST-ONLY: [`raise_cancel`] if [`TEST_CANCEL_TRAINING`] is set.
+pub(super) fn test_cancel_training() {
+    #[cfg(feature = "pg_test")]
+    if TEST_CANCEL_TRAINING.with(Cell::get) {
+        raise_cancel();
+    }
+}
+
+/// TEST-ONLY: raises this backend's cancel flags: the next interrupt
+/// check takes the cancel.
+#[cfg(feature = "pg_test")]
+fn raise_cancel() {
+    // SAFETY: this backend's own flags, as a cancel's signal
+    // handler sets them.
+    unsafe {
+        pg_sys::QueryCancelPending = 1;
+        pg_sys::InterruptPending = 1;
     }
 }
 

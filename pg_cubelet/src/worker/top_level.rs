@@ -20,6 +20,17 @@ pub(crate) fn run_top_level(
     sql: &DbText,
     role: pg_sys::Oid,
 ) -> Result<(), Caught> {
+    run_top_level_if(sql, role, || true).map(|_| ())
+}
+
+/// [`run_top_level`] if `ready`, which runs as the worker in the
+/// statement's first transaction: what it locks, the statement finds
+/// so. It has no snapshot yet. Whether the statement ran.
+pub(crate) fn run_top_level_if(
+    sql: &DbText,
+    role: pg_sys::Oid,
+    ready: impl FnOnce() -> bool,
+) -> Result<bool, Caught> {
     let sql = sql.as_c_str();
     let mut user = pg_sys::InvalidOid;
     let mut security = 0;
@@ -48,6 +59,11 @@ pub(crate) fn run_top_level(
                 pg_sys::BackendState::STATE_RUNNING,
                 sql.as_ptr(),
             );
+            if !ready() {
+                pg_sys::CommitTransactionCommand();
+
+                return false;
+            }
             // As `SET ROLE` would: a security flag must not span
             // the transactions the statement starts.
             pg_sys::SetUserIdAndSecContext(role, security);
@@ -100,6 +116,8 @@ pub(crate) fn run_top_level(
             pg_sys::PortalDrop(portal, false);
             pg_sys::SetUserIdAndSecContext(user, security);
             pg_sys::CommitTransactionCommand();
+
+            true
         }
     }));
     // SAFETY: ends whichever transaction the ERROR interrupted and,

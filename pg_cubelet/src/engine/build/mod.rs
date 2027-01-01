@@ -101,12 +101,12 @@ pub(crate) use self::{phases::subphase_name, write::empty_index};
 pub(super) use self::hooks::grouped_from;
 #[cfg(feature = "pg_test")]
 pub(crate) use self::hooks::{
-    TEST_BATCH_ROWS, TEST_CANCEL_BATCHES, TEST_COUNT_BLOCKS,
-    TEST_DIRECTORY_GROUPS, TEST_FIRST_DRAW, TEST_GROUPED_LISTS,
-    TEST_HOLD_LIMIT, TEST_KEEP_ROWS, TEST_NEVER_HOLD,
-    TEST_NO_HOLD_MEMORY, TEST_NO_KMEANS_MEMORY, TEST_NO_ROWS,
-    TEST_NO_SAMPLE_MEMORY, TEST_OWN_SAMPLE, TEST_PAGE_ENTRIES,
-    TEST_PROGRESS, TEST_SORT_MEMORY,
+    TEST_BATCH_ROWS, TEST_CANCEL_BATCHES, TEST_CANCEL_TRAINING,
+    TEST_COUNT_BLOCKS, TEST_DIRECTORY_GROUPS, TEST_FIRST_DRAW,
+    TEST_GROUPED_LISTS, TEST_HOLD_LIMIT, TEST_KEEP_ROWS,
+    TEST_NEVER_HOLD, TEST_NO_HOLD_MEMORY, TEST_NO_KMEANS_MEMORY,
+    TEST_NO_ROWS, TEST_NO_SAMPLE_MEMORY, TEST_OWN_SAMPLE,
+    TEST_PAGE_ENTRIES, TEST_PROGRESS, TEST_SORT_MEMORY,
 };
 #[cfg(feature = "pg_test")]
 pub(crate) use self::write::test_overwrite_directory_entry;
@@ -550,7 +550,8 @@ fn check_dimension(dim: u32) {
 /// REINDEX, VACUUM FULL, CLUSTER and TRUNCATE rebuild through
 /// `reindex_index`, which marks the index; CREATE INDEX does not
 /// (nor ALTER TABLE .. TYPE, nor TRUNCATE of a table created in
-/// the same transaction). REINDEX CONCURRENTLY builds an
+/// the same transaction). REPACK (CONCURRENTLY) builds a copy on a
+/// table of its own. REINDEX CONCURRENTLY builds an
 /// unmarked copy, so a concurrent build that does not report
 /// itself as CREATE INDEX CONCURRENTLY is a rebuild. With
 /// `track_activities` off nothing is reported: the safe side,
@@ -566,6 +567,7 @@ unsafe fn is_rebuild(
     // SAFETY: the caller's.
     let concurrent = unsafe { (*index_info).ii_Concurrent };
     let rebuild = crate::pg::reindex_is_processing(idx.oid())
+        || idx.is_repack_copy()
         || (concurrent
             && !crate::pg::reports_create_index_concurrently());
     if rebuild && concurrent {

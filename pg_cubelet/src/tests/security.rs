@@ -345,6 +345,10 @@ fn index_overread_requires_table_ownership() {
         "SELECT cubelet._settle_debt('over_acl_idx'::REGCLASS)",
     );
     assert_sql_error(&error, "42501", &["_settle_debt"]);
+    let error = sql_error(
+        "SELECT cubelet._lock_index_name('over_acl_idx'::REGCLASS)",
+    );
+    assert_sql_error(&error, "42501", &["_lock_index_name"]);
 }
 
 /// A table gone between opening the index and the `SELECT` check

@@ -5,6 +5,26 @@
 pg_cubelet's first release. Entries are relative to pg_pinecone 0.13.0; the ones below this section are
 pg_pinecone's history.
 
+- **Fixed: a query without a `LIMIT` could silently lose rows.** An `ORDER BY` distance that reads every row got the
+  index scan, which ends at `cubelet.max_scan_tuples` rows: 20,000 of 60,000 came back from `SELECT .. ORDER BY` and
+  from `rank() OVER (ORDER BY ..)`. The planner now sorts for such a query, and for one with a `LIMIT` that something
+  reads every row for, such as `count(*) OVER ()` or a sort by another column above a window. A `LIMIT` otherwise, a
+  cursor and `enable_seqscan = off` keep the index. See [Iterative scan](docs/reference.md#iterative-scan).
+- **Fixed: a table's owner could hang the maintenance worker.** It rebuilt an index by its name, so an index on a
+  function of the owner's, given that name while the rebuild waited for a lock, ran the function in the worker, without
+  a time limit. The worker now checks the name under locks that keep it. An index renamed meanwhile is not rebuilt: that
+  is a failed attempt, tried again after 10 minutes.
+- **Fixed: turning `cubelet.auto_maintain` or `cubelet.worker_enabled` off did not stop a round under way**, which went
+  on to rebuild every index it had found due. It now ends after the index it is at.
+- **Fixed: `REPACK (CONCURRENTLY)` failed on an index whose `calibration_queries` could not be read.** It is a
+  rebuild like `REINDEX`: it warns and calibrates on rows of the table.
+- **Fixed: `CREATE EXTENSION pg_cubelet` failed in an `EUC_JP` database** (and its like), at a dash in the script's
+  comments that is not ASCII.
+- **Fixed: a vector column whose name is not ASCII could not be indexed in a database that is not UTF-8.**
+- **A cancel stops a build during k-means' first batch**, at the next of its 10 iterations. It waited for all of
+  them, minutes with tens of thousands of lists.
+- **Fixed: the worker, dropping the copy of its failed rebuild, could end a client's `REINDEX CONCURRENTLY` that had
+  waited for it with a deadlock.** It leaves the copy to a later round while another session builds on the table.
 - **Fixed: a build with `calibration_queries` showed no progress once it had read the queries**, so the worker took
   a client's running `REINDEX CONCURRENTLY` of such an index for one that had died: each round tried to drop its
   copy, waited for its lock and warned. Reading the queries ended the build's report in
@@ -341,7 +361,7 @@ pg_pinecone's history.
   the sample. The draw takes at most a quarter of the setting, 24 bytes a sample row (700,000 rows at 64
   MB, 2.8M at 256 MB), and a NOTICE names the setting that draws the whole sample, or that holds a least
   batch of 10 rows a list where that is over it. A table of up to 160,000 rows whose sample fit the memory
-  builds the index it did. A cancel is taken between batches. A table counted from random blocks that hold
+  builds the index it did. A cancel is taken between batches, and between the first one's iterations. A table counted from random blocks that hold
   fewer live rows than the sample asks (wide rows a block holds few of, as a `STORAGE PLAIN` column's)
   trains on the rows counted, and a NOTICE says how many. No reindex: a rebuilt index of a larger table
   gets the new centroids.

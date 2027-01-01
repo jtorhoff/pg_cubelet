@@ -527,6 +527,35 @@ pub(super) fn still_due(due: &Due) -> bool {
     .expect("pg_cubelet: EXISTS is NULL")
 }
 
+/// Locks `due`'s index, its table and its schema as the first
+/// transaction of its REINDEX CONCURRENTLY does, and says whether
+/// the name that looks up is still the index's. Call it in that
+/// transaction, without a snapshot: it waits for the locks.
+pub(super) fn keep_name(due: &Due) -> bool {
+    let lock = pg_sys::ShareUpdateExclusiveLock as pg_sys::LOCKMODE;
+    let locked = crate::pg::lock_index_name(
+        (due.index_relid, lock),
+        (due.table_relid, lock),
+    );
+    if !locked {
+        return false;
+    }
+
+    crate::pg::with_new_snapshot(|| {
+        Spi::get_one_with_args::<bool>(
+            r#"
+                SELECT COALESCE(
+                    pg_catalog.to_regclass($1)::OID = $2,
+                    FALSE
+                )
+            "#,
+            &[due.qualified.clone().into(), due.index_relid.into()],
+        )
+    })
+    .expect("pg_cubelet: the due index's name lookup failed")
+    .expect("pg_cubelet: COALESCE is NULL")
+}
+
 /// Records how `due`'s rebuild ended, on the copy if that replaced
 /// the index.
 pub(super) fn settle(
@@ -555,7 +584,7 @@ pub(super) fn settle(
         (None, Some(copy)) => record_success(copy, true, 0.0),
         (None, None) => record_failure(
             keyed,
-            "another index had taken its name and was rebuilt in its \
+            "its REINDEX CONCURRENTLY ended without a copy in its \
              place",
         ),
     }

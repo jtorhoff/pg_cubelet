@@ -40,10 +40,8 @@ fn catalog_lookups_skip_a_dropped_column() {
     assert!(crate::pg::attribute_by_name(relid, dropped).is_none());
     assert_eq!(crate::catalog::column_storage(relid, dropped), None);
     assert!(crate::pg::attribute_by_name(relid, "ctid").is_none());
-    assert_eq!(
-        crate::catalog::vector_dimension(relid, "embedding"),
-        3
-    );
+    let columns = crate::catalog::all_columns(relid);
+    assert_eq!(columns[2].vector_dimension(), 3);
     let storage = Spi::get_one::<String>(
         r#"
             SELECT attstorage::TEXT

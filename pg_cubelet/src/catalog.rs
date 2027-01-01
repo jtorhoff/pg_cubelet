@@ -19,6 +19,16 @@ pub(crate) struct ColumnCatalog {
     pub(crate) attnum: i16,
     pub(crate) type_oid: pg_sys::Oid,
     pub(crate) type_name: String,
+    typmod: i32,
+}
+
+impl ColumnCatalog {
+    /// The declared dimension of a vector column, its own or its
+    /// domain's (`-1` when undeclared, e.g. a bare `vector` column
+    /// with no `(n)`).
+    pub(crate) fn vector_dimension(&self) -> i32 {
+        pg::base_typmod(self.type_oid, self.typmod)
+    }
 }
 
 /// A `schema.table` display name for error messages, quoted by
@@ -79,6 +89,7 @@ pub(crate) fn all_columns(relid: pg_sys::Oid) -> Vec<ColumnCatalog> {
             type_name: type_name(attribute.type_oid),
             name: attribute.name,
             attnum: attribute.attnum,
+            typmod: attribute.typmod,
         })
         .collect()
 }
@@ -99,23 +110,6 @@ pub(crate) fn column_storage(
     column: &str,
 ) -> Option<char> {
     pg::attribute_by_name(relid, column).map(|a| a.storage)
-}
-
-/// The declared dimension of vector column `column`, its own or its
-/// domain's (`-1` when undeclared, e.g. a bare `vector` column with
-/// no `(n)`).
-/// Panics if `column` doesn't exist — callers must already have
-/// validated that via [`all_columns`] or [`pg::attribute_by_name`].
-pub(crate) fn vector_dimension(
-    relid: pg_sys::Oid,
-    column: &str,
-) -> i32 {
-    let attribute = pg::attribute_by_name(relid, column).expect(
-        "pg_cubelet: column disappeared between its catalog lookup \
-         and the dimension check",
-    );
-
-    pg::base_typmod(attribute.type_oid, attribute.typmod)
 }
 
 /// The opclass of `index_relid`'s first key column, keyed by the

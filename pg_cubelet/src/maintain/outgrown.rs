@@ -21,7 +21,7 @@ use crate::{
         buffer::{Index, OpenIndex},
         metapage,
     },
-    guard, pg,
+    errors, guard, pg,
 };
 
 /// The valid pg_cubelet indexes without a schedule, each with its
@@ -175,7 +175,9 @@ fn outgrown(
                 let name = pg::relation_name(index_relid)
                     .map_or_else(
                         || format!("oid {index_relid}"),
-                        |(schema, name)| format!("{schema}.{name}"),
+                        |(schema, name)| {
+                            errors::qualified(Some(&schema), &name)
+                        },
                     );
                 warning!(
                     "pg_cubelet: reading index {name} failed \
