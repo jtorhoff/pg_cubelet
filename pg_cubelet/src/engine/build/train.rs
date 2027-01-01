@@ -19,8 +19,9 @@ use super::{
     BuildCtx, Counted, Plan, Trained,
     hooks::{
         grouped_from, test_batch_rows, test_cancel_batches,
-        test_directory_groups, test_keep_rows, test_no_kmeans_memory,
-        test_no_sample_memory, test_own_sample,
+        test_cancel_training, test_directory_groups, test_keep_rows,
+        test_no_kmeans_memory, test_no_sample_memory,
+        test_own_sample,
     },
     memory::Batches,
     phases::{Phase, Phases, SCAN_SAMPLE_ROWS},
@@ -252,7 +253,10 @@ fn sample_and_train(
             grouped_from: grouped_from(),
         },
         rng,
-        || {},
+        || {
+            test_cancel_training();
+            check_for_interrupts();
+        },
         |batch| {
             phases.sample();
             phases.report_rows(trained as u64);

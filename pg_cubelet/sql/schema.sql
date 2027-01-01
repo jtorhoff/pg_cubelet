@@ -119,6 +119,15 @@ RETURNS NULL ON NULL INPUT
 LANGUAGE c /* Rust */
 AS $$MODULE_PATHNAME$$, $$_debug_list_pages_wrapper$$;
 
+-- pg_cubelet::cubelet::_lock_index_name
+CREATE FUNCTION cubelet._lock_index_name(
+    index oid /* pg_sys :: Oid */
+)
+RETURNS bool /* bool */
+RETURNS NULL ON NULL INPUT
+LANGUAGE c /* Rust */
+AS $$MODULE_PATHNAME$$, $$_lock_index_name_wrapper$$;
+
 -- pg_cubelet::cubelet::_settle_debt
 CREATE FUNCTION cubelet._settle_debt(
     index oid /* pg_sys :: Oid */
@@ -317,7 +326,7 @@ AS $$MODULE_PATHNAME$$, $$install_opclasses_wrapper$$;
 -- The role `cubelet.schedule_maintenance` verified as
 -- owning (or being superuser over) the index's table at
 -- scheduling time, or the worker's own for a flat index
--- it scheduled itself — an audit trail for who
+-- it scheduled itself: an audit trail for who
 -- authorized this policy, independent of
 -- `_maintenance_attempt`'s own choice of which identity
 -- actually runs the REINDEX (see that function's
@@ -396,6 +405,13 @@ REVOKE execute ON FUNCTION cubelet._debug_list_pages(
 
 -- requires:
 --   cubelet
+--   _lock_index_name
+REVOKE execute ON FUNCTION cubelet._lock_index_name(
+    oid
+) FROM public;
+
+-- requires:
+--   cubelet
 --   _settle_debt
 REVOKE execute ON FUNCTION cubelet._settle_debt(
     oid
@@ -452,6 +468,7 @@ CREATE EVENT TRIGGER pg_cubelet_on_create_vector
 --   cubelet
 --   pg_cubelet_index_maintenance
 --   _settle_debt
+--   _lock_index_name
 CREATE FUNCTION cubelet._maintenance_attempt(
     p_index_relid oid,
     -- Whether to REINDEX an index found due, blocking writes:
@@ -471,7 +488,8 @@ CREATE FUNCTION cubelet._maintenance_attempt(
     OUT reindexed boolean,
     OUT gone boolean,
     OUT error text,
-    -- Whether the REINDEX gave up on a lock.
+    -- Whether the REINDEX gave up on a lock, or came after
+    -- a rename.
     OUT gave_up boolean
 )
 LANGUAGE plpgsql SET search_path TO pg_catalog, pg_temp
@@ -494,7 +512,7 @@ AS $$
             -- (whose rendering depends on the CALLER's `search_path`,
             -- unqualified whenever the index's schema happens to be
             -- on it) or the `scheduled_by` column (which can go stale
-            -- if ownership changes after scheduling) — `%I.%I`/`%I`
+            -- if ownership changes after scheduling): `%I.%I`/`%I`
             -- below are always unambiguous, and this doubles as the
             -- existence check `_maintenance_attempt` needs anyway.
             SELECT
@@ -531,6 +549,21 @@ AS $$
                 FROM pg_catalog.pg_settings AS s
                 WHERE
                     s.name = 'lock_timeout';
+                -- The REINDEX looks the name up: another index the
+                -- owner gave it since would run the functions it
+                -- indexes here. The locks keep the name.
+                IF NOT cubelet._lock_index_name(p_index_relid)
+                    OR pg_catalog.to_regclass(pg_catalog.format(
+                        '%I.%I', v_schema, v_index))::oid
+                        IS DISTINCT FROM p_index_relid THEN
+                    PERFORM pg_catalog.set_config('lock_timeout',
+                        v_lock_timeout, TRUE);
+                    gave_up := TRUE;
+                    error := 'not rebuilt, as the index or its '
+                        'schema was renamed, or the index dropped, '
+                        'before the rebuild had its locks';
+                    RETURN;
+                END IF;
                 EXECUTE pg_catalog.format('SET ROLE %I', v_owner);
                 EXECUTE pg_catalog.format('REINDEX INDEX %I.%I',
                     v_schema, v_index);

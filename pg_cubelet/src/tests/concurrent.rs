@@ -22,6 +22,63 @@ fn latin1_db(db: &str) -> String {
     )
 }
 
+/// The extension installs in a database whose encoding refuses
+/// UTF-8's bytes: its script is ASCII, comments included.
+#[pg_test]
+fn the_extension_installs_in_an_euc_jp_database() {
+    let db = "cubelet_euc_jp";
+    let conninfo = concurrent_db_by(
+        db,
+        "CREATE DATABASE %I ENCODING 'EUC_JP' LOCALE 'C' TEMPLATE \
+         template0",
+    );
+    let installed = dblink_i64(
+        &conninfo,
+        "SELECT count(*) FROM pg_extension WHERE extname = \
+         'pg_cubelet'",
+    );
+    assert_eq!(installed, 1);
+    dblink_exec(
+        &dblink_conninfo(),
+        &format_sql("DROP DATABASE %I WITH (FORCE)", &[&db]),
+    );
+}
+
+/// A vector column whose name is not UTF-8 in the database is
+/// indexed, and rebuilt. The name is not in the statements: the
+/// server logs them, and pgrx stops reading its log at a line that is
+/// not UTF-8, which fails each later test that prints.
+#[pg_test]
+fn a_column_whose_name_is_not_utf_8_is_indexed() {
+    let db = "cubelet_latin1_column";
+    let conninfo = latin1_db(db);
+    concurrent_table(&conninfo, "named", 300);
+    dblink_exec(
+        &conninfo,
+        r#"
+            DO $d$
+            BEGIN
+                EXECUTE format(
+                    'ALTER TABLE named RENAME embedding TO %I',
+                    chr(233)
+                );
+                EXECUTE format(
+                    'CREATE INDEX named_idx ON named USING cubelet '
+                        '(%I vector_l2_ops) WITH '
+                        '(small_n_threshold = 100)',
+                    chr(233)
+                );
+            END
+            $d$
+        "#,
+    );
+    dblink_exec(&conninfo, "REINDEX INDEX CONCURRENTLY named_idx");
+    dblink_exec(
+        &dblink_conninfo(),
+        &format_sql("DROP DATABASE %I WITH (FORCE)", &[&db]),
+    );
+}
+
 fn concurrent_db_by(
     db: &str,
     create: &'static str,
@@ -538,6 +595,48 @@ fn a_concurrent_reindex_outlives_its_calibration_table() {
         &dblink_conninfo(),
         "DROP DATABASE cubelet_concurrent_calib WITH (FORCE)",
     );
+}
+
+/// `REPACK (CONCURRENTLY)` is a rebuild too, though it builds its
+/// copies as CREATE INDEX does, on its transient table: made by hand
+/// here, as in [`a_repack_copys_hints_name_the_index`].
+#[pg_test]
+fn a_concurrent_repack_outlives_its_calibration_table() {
+    install_am_opclasses();
+    unit_table("repack_calib", 16, 1_000);
+    let build = |index: &str, table: &str| {
+        format_sql(
+            "CREATE INDEX %I ON %I USING cubelet (embedding \
+             vector_l2_ops) WITH (small_n_threshold = 100, \
+             calibration_queries = 'public.repack_queries')",
+            &[&index, &table],
+        )
+    };
+    run_sql(
+        "CREATE TABLE repack_queries AS SELECT embedding FROM \
+         repack_calib WHERE id <= 300",
+    );
+    run_sql(&build("repack_calib_idx", "repack_calib"));
+    run_sql("DROP TABLE repack_queries");
+    let oid = Spi::get_one::<pg_sys::Oid>(
+        "SELECT 'repack_calib'::REGCLASS::OID",
+    )
+    .expect("the table's oid")
+    .unwrap()
+    .to_u32();
+    let transient = format!("pg_temp_{oid}");
+    run_fmt("CREATE TABLE %I AS TABLE repack_calib", &[&transient]);
+
+    let copy = build("repack_calib_idx_repacknew", &transient);
+    let (_, reports) = capture_reports(|| run_sql(&copy));
+    assert!(
+        reports.iter().any(|r| {
+            r.message.contains("calibrating on table rows instead")
+        }),
+        "{reports:?}"
+    );
+    let error = sql_error(&build("repack_calib_new", "repack_calib"));
+    assert_sql_error(&error, "42P01", &["does not exist"]);
 }
 
 /// A build's hint names the index the user knows, not the copy a
@@ -2972,19 +3071,58 @@ fn a_renamed_copy_gets_its_unsettled_schedule() {
     drop_scratch(db);
 }
 
-/// An index that takes the due one's name while its rebuild waits
-/// is rebuilt in its place: each keeps its own schedule at once, and
-/// the due one is rebuilt in a later round. The two are twins.
+/// An index that takes the due one's name while its rebuild waits is
+/// not rebuilt in its place: the worker would run what the owner has
+/// that index compute. The due one is rebuilt in a later round, by
+/// its new name.
 #[pg_test]
-fn a_rebuild_of_a_swapped_name_is_the_other_indexs() {
+fn a_rebuild_passes_over_an_index_that_took_the_name() {
     swap_names_under_a_rebuild("cubelet_worker_swapped", false);
 }
 
-/// An invalid one was no more replaced for that.
+/// Nor for an invalid one.
 #[pg_test]
-fn a_rebuild_of_an_invalid_indexs_name_is_the_other_indexs() {
+fn a_rebuild_of_an_invalid_index_passes_over_its_namesake() {
     swap_names_under_a_rebuild("cubelet_worker_swapinv", true);
 }
+
+/// A connection `ric_swap` to `conninfo`, for [`swap`].
+fn connect_swapper(conninfo: &str) {
+    Spi::run_with_args(
+        "SELECT dblink_connect('ric_swap', $1)",
+        &[conninfo.into()],
+    )
+    .expect("connect the swapper");
+}
+
+fn swap(sql: &str) {
+    Spi::run_with_args(
+        "SELECT dblink_exec('ric_swap', $1)",
+        &[sql.into()],
+    )
+    .expect("swap the names");
+}
+
+fn disconnect_swapper() {
+    Spi::run("SELECT dblink_disconnect('ric_swap')")
+        .expect("disconnect the swapper");
+}
+
+/// The file of `index`, which a rebuild replaces.
+fn file_of(
+    conninfo: &str,
+    index: &str,
+) -> i64 {
+    dblink_i64(
+        conninfo,
+        &format_sql("SELECT pg_relation_filenode(%L)", &[&index]),
+    )
+}
+
+/// The schedule put off for a rename, its rebuild not noted any more.
+const RENAMED: &str = "attempts = 1 AND retry_after > NOW() AND \
+                       last_error LIKE '%was renamed%' AND \
+                       rebuild_table IS NULL";
 
 fn swap_names_under_a_rebuild(
     db: &str,
@@ -2994,22 +3132,21 @@ fn swap_names_under_a_rebuild(
     dblink_exec(
         &conninfo,
         r#"
-            CREATE INDEX zzz_two ON zzz
-                USING cubelet (embedding vector_l2_ops) WITH
-                (small_n_threshold = 100);
+            CREATE FUNCTION zzz_id(id BIGINT) RETURNS BIGINT
+                LANGUAGE sql
+                IMMUTABLE
+                RETURN id;
 
-            DO $d$ BEGIN
-                PERFORM cubelet.schedule_maintenance('zzz_two', 7);
-            END $d$
+            CREATE INDEX zzz_two ON zzz (zzz_id(id))
         "#,
     );
     for index in ["ric_idx", "zzz_idx"] {
         dblink_exec(&conninfo, &owe_sql(index));
     }
-    let two =
-        dblink_i64(&conninfo, "SELECT 'zzz_two'::REGCLASS::OID");
-    let due =
-        dblink_i64(&conninfo, "SELECT 'zzz_idx'::REGCLASS::OID");
+    let (two, due) = (
+        file_of(&conninfo, "zzz_two"),
+        file_of(&conninfo, "zzz_idx"),
+    );
     if invalid {
         invalidate("zzz_idx", &conninfo);
     }
@@ -3017,18 +3154,7 @@ fn swap_names_under_a_rebuild(
     hold(&conninfo, &OLD_SNAPSHOT);
     let (worker, pid) = start_round(db);
     wait_until(&conninfo, WAITING_FOR_SNAPSHOTS, &[&pid]);
-    let swap = |sql: &str| {
-        Spi::run_with_args(
-            "SELECT dblink_exec('ric_swap', $1)",
-            &[sql.into()],
-        )
-        .expect("swap the names");
-    };
-    Spi::run_with_args(
-        "SELECT dblink_connect('ric_swap', $1)",
-        &[conninfo.as_str().into()],
-    )
-    .expect("connect the swapper");
+    connect_swapper(&conninfo);
     swap("BEGIN");
     swap("ALTER INDEX zzz_idx RENAME TO zzz_old");
     swap("ALTER INDEX zzz_two RENAME TO zzz_idx");
@@ -3040,34 +3166,207 @@ fn swap_names_under_a_rebuild(
         &[&pid],
     );
     swap("COMMIT");
-    Spi::run("SELECT dblink_disconnect('ric_swap')")
-        .expect("disconnect the swapper");
+    disconnect_swapper();
     worker.wait_for_shutdown().expect("the round ended");
-    let oid = |index: &str| {
-        dblink_i64(
-            &conninfo,
-            &format_sql("SELECT %L::REGCLASS::OID", &[&index]),
-        )
-    };
-    assert_ne!(oid("zzz_idx"), two, "the other was rebuilt");
-    // Now: only that worker knew the copy.
-    assert_eq!(rebuilt_index(&conninfo, "zzz_idx"), 1, "recorded");
-    assert_eq!(
-        scheduled_where(
-            &conninfo,
-            "debt_threshold = 7 AND index_relid = \
-             'zzz_idx'::REGCLASS",
-        ),
-        1,
-        "its own schedule"
+    assert_eq!(file_of(&conninfo, "zzz_idx"), two, "the other's");
+    assert_eq!(file_of(&conninfo, "zzz_old"), due, "the due one's");
+    assert_eq!(scheduled_where(&conninfo, RENAMED), 1);
+    assert_eq!(invalid_indexes(&conninfo), 0, "no copy");
+
+    dblink_exec(&conninfo, RESUME);
+    a_round(db);
+    assert_ne!(file_of(&conninfo, "zzz_old"), due, "rebuilt");
+    assert_eq!(rebuilt_index(&conninfo, "zzz_old"), 1);
+    assert_eq!(file_of(&conninfo, "zzz_idx"), two, "never");
+    assert_eq!(all_schedules(&conninfo), 2, "none lost");
+    drop_scratch(db);
+}
+
+/// A plain REINDEX passes over it too: the name goes to another index
+/// while the rebuild waits for the table.
+#[pg_test]
+fn a_plain_rebuild_passes_over_an_index_that_took_the_name() {
+    let db = "cubelet_worker_swapplain";
+    let (conninfo, worker, _) = hold_a_rebuild(db, "zzz");
+    let due = file_of(&conninfo, "zzz_idx");
+    // Another table's: the writer on `zzz` lets none be built there.
+    dblink_exec(
+        &conninfo,
+        r#"
+            ALTER INDEX zzz_idx RENAME TO zzz_old;
+
+            ALTER INDEX ric_idx RENAME TO zzz_idx
+        "#,
     );
-    assert_eq!(oid("zzz_old"), due, "premise: the due one was not");
-    assert_eq!(rebuilt_index(&conninfo, "zzz_old"), 0, "nor said so");
+    let other = file_of(&conninfo, "zzz_idx");
+    release();
+    worker.wait_for_shutdown().expect("the round ended");
+    assert_eq!(file_of(&conninfo, "zzz_idx"), other, "the other's");
+    assert_eq!(file_of(&conninfo, "zzz_old"), due, "the due one's");
+    assert_eq!(scheduled_where(&conninfo, RENAMED), 1);
+
+    dblink_exec(&conninfo, RESUME);
+    a_round(db);
+    assert_ne!(file_of(&conninfo, "zzz_old"), due, "rebuilt");
+    assert_eq!(rebuilt_index(&conninfo, "zzz_old"), 1);
+    drop_scratch(db);
+}
+
+/// A rename of the schema gives another index the name as well: the
+/// rebuild passes over one under way, without waiting for it.
+#[pg_test]
+fn a_rebuild_passes_over_a_schema_being_renamed() {
+    let db = "cubelet_worker_swapschema";
+    let conninfo = two_schedules(db);
+    dblink_exec(
+        &conninfo,
+        r#"
+            CREATE SCHEMA before;
+
+            ALTER TABLE zzz SET SCHEMA before
+        "#,
+    );
+    for index in ["ric_idx", "before.zzz_idx"] {
+        dblink_exec(&conninfo, &owe_sql(index));
+    }
+    let due = file_of(&conninfo, "before.zzz_idx");
+    hold(&conninfo, &OLD_SNAPSHOT);
+    let (worker, pid) = start_round(db);
+    wait_until(&conninfo, WAITING_FOR_SNAPSHOTS, &[&pid]);
+    connect_swapper(&conninfo);
+    swap("BEGIN");
+    swap("ALTER SCHEMA before RENAME TO after");
+    release();
+    let ended = ends_within_30s(&worker);
+    swap("COMMIT");
+    disconnect_swapper();
+    assert!(ended, "the round waited for the rename");
+    worker.wait_for_shutdown().expect("the round ended");
+    assert_eq!(rebuilt_schedule(&conninfo), 1, "the first");
+    assert_eq!(file_of(&conninfo, "after.zzz_idx"), due);
+    assert_eq!(scheduled_where(&conninfo, RENAMED), 1);
+
+    dblink_exec(&conninfo, RESUME);
+    a_round(db);
+    assert_eq!(rebuilt_index(&conninfo, "after.zzz_idx"), 1);
+    drop_scratch(db);
+}
+
+/// Turning `cubelet.auto_maintain` off stops a round after the
+/// rebuild it is at: the next index is left alone.
+#[pg_test]
+fn a_round_stops_once_maintenance_is_turned_off() {
+    turn_off_mid_round("cubelet_worker_turned_off", "on");
+}
+
+/// A round of plain REINDEXes too.
+#[pg_test]
+fn a_plain_round_stops_once_maintenance_is_turned_off() {
+    turn_off_mid_round("cubelet_worker_turned_off_plain", "off");
+}
+
+fn turn_off_mid_round(
+    db: &str,
+    concurrently: &str,
+) {
+    let conninfo = two_schedules(db);
+    for index in ["ric_idx", "zzz_idx"] {
+        dblink_exec(&conninfo, &owe_sql(index));
+    }
+    // On by default then, and not pinned over the server's setting.
+    dblink_exec(
+        &conninfo,
+        &format_sql(
+            "ALTER DATABASE %I RESET cubelet.auto_maintain; ALTER \
+             DATABASE %I SET cubelet.maintain_concurrently = %L",
+            &[&db, &db, &concurrently],
+        ),
+    );
+    let here = dblink_conninfo();
+    let set = |sql: &str| {
+        dblink_exec(&here, sql);
+        dblink_exec(
+            &here,
+            "DO $d$ BEGIN PERFORM pg_reload_conf(); END $d$",
+        );
+    };
+    // Holds the first rebuild, whichever it is: a plain one at its
+    // start, a concurrent one before its copy is built.
+    hold(
+        &conninfo,
+        &["BEGIN", "LOCK TABLE ric, zzz IN ROW EXCLUSIVE MODE"],
+    );
+    let (worker, pid) = start_round(db);
+    wait_until(&conninfo, WAITING_FOR_A_LOCK, &[&pid]);
+    set("ALTER SYSTEM SET cubelet.auto_maintain = off");
+    // A new session has it once the worker was signalled.
+    wait_until(
+        &conninfo,
+        "SELECT count(*) FROM pg_settings WHERE name = \
+         'cubelet.auto_maintain' AND setting = %L",
+        &[&"off"],
+    );
+    Spi::run("SELECT pg_sleep(0.2)").expect("sleep");
+    release();
+    let ended = ends_within_30s(&worker);
+    set("ALTER SYSTEM RESET cubelet.auto_maintain");
+    assert!(ended, "the round went on");
+    worker.wait_for_shutdown().expect("the round ended");
+    let rebuilt = ["ric_idx", "zzz_idx"]
+        .map(|index| rebuilt_index(&conninfo, index));
+    assert_eq!(rebuilt.iter().sum::<i64>(), 1, "{rebuilt:?}");
+    drop_scratch(db);
+}
+
+/// The copy of a failed rebuild stays while a client's `REINDEX
+/// CONCURRENTLY`, which waited for it, runs: a drop would wait for
+/// that with a snapshot it waits out in turn. A later round drops it.
+#[pg_test]
+fn a_failed_rebuild_leaves_its_copy_beside_a_clients_reindex() {
+    let db = "cubelet_worker_beside";
+    let (conninfo, _) = drifted_schedule(db);
+    hold(&conninfo, &OLD_SNAPSHOT);
+    let (worker, pid) = start_round(db);
+    wait_until(&conninfo, WAITING_FOR_SNAPSHOTS, &[&pid]);
+    Spi::run_with_args(
+        "SELECT dblink_connect('ric_client', $1)",
+        &[conninfo.as_str().into()],
+    )
+    .expect("connect the client");
+    Spi::run(
+        "SELECT dblink_send_query('ric_client', 'REINDEX INDEX \
+         CONCURRENTLY ric_idx')",
+    )
+    .expect("queue the client's REINDEX");
+    wait_until(
+        &conninfo,
+        "SELECT count(*) FROM pg_locks WHERE NOT granted AND pid <> \
+         %L AND relation = 'ric'::REGCLASS",
+        &[&pid],
+    );
+    Spi::run_with_args("SELECT pg_cancel_backend($1)", &[pid.into()])
+        .expect("cancel the rebuild");
+    let ended = ends_within_30s(&worker);
+    let left = scheduled_where(
+        &conninfo,
+        "attempts = 1 AND last_error LIKE '%for a later round%'",
+    );
+    release();
+    assert!(ended, "the round waited for the client");
+    worker.wait_for_shutdown().expect("the round ended");
+    assert_eq!(left, 1, "left, and said so");
+    let result = Spi::get_one::<String>(
+        r#"
+            SELECT r
+            FROM dblink_get_result('ric_client') AS t(r TEXT)
+        "#,
+    );
+    assert_eq!(result, Ok(Some("REINDEX".to_string())));
+    Spi::run("SELECT dblink_disconnect('ric_client')")
+        .expect("disconnect the client");
 
     a_round(db);
-    assert_ne!(oid("zzz_old"), due, "rebuilt by the next worker");
-    assert_eq!(rebuilt_index(&conninfo, "zzz_old"), 1);
-    assert_eq!(all_schedules(&conninfo), 3, "none lost");
+    assert_eq!(invalid_indexes(&conninfo), 0, "dropped");
     drop_scratch(db);
 }
 

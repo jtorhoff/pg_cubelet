@@ -1861,6 +1861,39 @@ fn a_cancel_between_batches_stops_the_build() {
     assert!(!index, "the cancelled build left an index");
 }
 
+/// A cancel that arrives while k-means trains on the sample's first
+/// batch, which can take minutes and is the only one of a small
+/// table, is taken there and not in a later phase: on one thread and
+/// on several.
+#[pg_test]
+fn a_cancel_while_k_means_trains_stops_the_build() {
+    use crate::engine::build::{
+        TEST_CANCEL_TRAINING, TEST_PROGRESS, subphase_name,
+    };
+    install_am_opclasses();
+    stream_table("training_cancel", 32, 2_000);
+    for threads in [1, 2] {
+        run_fmt("SET cubelet.build_parallelism = %L", &[&threads]);
+        TEST_PROGRESS.set(Some(Vec::new()));
+        TEST_CANCEL_TRAINING.set(true);
+        let error = sql_error(
+            "CREATE INDEX training_cancel_idx ON training_cancel \
+             USING cubelet (embedding vector_l2_ops) WITH \
+             (small_n_threshold = 100)",
+        );
+        TEST_CANCEL_TRAINING.set(false);
+        assert_eq!(error.sqlstate, "57014", "{threads}: {error:?}");
+        let log = TEST_PROGRESS.take().unwrap();
+        let last = log[log.len() - 1]
+            .param(pg_sys::PROGRESS_CREATEIDX_SUBPHASE);
+        assert_eq!(
+            subphase_name(last),
+            Some(c"training k-means"),
+            "{threads}"
+        );
+    }
+}
+
 /// The sample rows `(trained on, asked)` of a build's NOTICE that
 /// its k-means sample is short.
 fn short_sample(message: &str) -> (usize, usize) {

@@ -768,3 +768,202 @@ fn am_costestimate_leaves_two_distances_to_a_sort() {
     assert_eq!(ids.len(), 5);
     assert_eq!(ids, rq_ids(&sorted));
 }
+
+/// A scan of lists ends at `cubelet.max_scan_tuples` rows, so a
+/// query that reads every row gets a sort, and every row, at default
+/// planner settings, under a `LIMIT` too if something above the scan
+/// reads all of it first. What stops early keeps the index: a
+/// `LIMIT`, also a parameter's or the outer query's, and a cursor.
+/// `enable_seqscan = off` still asks for the index.
+#[pg_test]
+fn am_costestimate_leaves_a_query_without_a_limit_to_a_sort() {
+    install_am_opclasses();
+    let table = "am_cost_no_limit";
+    let index = format!("{table}_idx");
+    let (n, dim) = (1_000, 768);
+    run_fmt(
+        "CREATE TABLE %I (id BIGINT, embedding VECTOR(%L))",
+        &[&table, &dim],
+    );
+    let vectors = gaussian_mixture(78, n, dim, 16, SEPARATION_768D);
+    insert_in_chunks(table, "id, embedding", &vectors, |_| {
+        String::new()
+    });
+    run_fmt(
+        "CREATE INDEX %I ON %I USING cubelet (embedding \
+         vector_l2_ops)",
+        &[&index, &table],
+    );
+    run_fmt("ANALYZE %I", &[&table]);
+    Spi::run("SET cubelet.max_scan_tuples = 100").expect("the cap");
+    let q = vector_literal(&vectors[7]);
+    let sorted = format_sql(
+        r#"
+            SELECT id
+            FROM %I
+            ORDER BY embedding <-> %L::VECTOR
+        "#,
+        &[&table, &q],
+    );
+    let ranked = format_sql(
+        r#"
+            SELECT RANK() OVER (ORDER BY embedding <-> %L::VECTOR)
+            FROM %I
+        "#,
+        &[&q, &table],
+    );
+    let rows = |query: &str| {
+        Spi::get_one::<i64>(&format_sql(
+            "SELECT COUNT(*) FROM (%s OFFSET 0) AS q",
+            &[&query],
+        ))
+        .expect("count")
+        .expect("a count")
+    };
+    let uses_index = |statement: &str| {
+        explain_lines(statement).join("\n").contains(&index)
+    };
+
+    // Read to its end under a LIMIT too: what sorts, aggregates or
+    // looks ahead above the scan, and a hashed `IN`.
+    let distance = format_sql("embedding <-> %L::VECTOR", &[&q]);
+    for query in [
+        format_sql(
+            "SELECT id, RANK() OVER (ORDER BY %s) FROM %I ORDER BY \
+             id LIMIT 1000",
+            &[&distance, &table],
+        ),
+        format_sql(
+            "SELECT UNNEST(ids) FROM (SELECT ARRAY_AGG(id ORDER BY \
+             %s) AS ids FROM %I LIMIT 1) AS a",
+            &[&distance, &table],
+        ),
+        format_sql(
+            "SELECT GENERATE_SERIES(1, n) FROM (SELECT COUNT(*) \
+             OVER () AS n FROM %I ORDER BY %s LIMIT 1) AS a",
+            &[&table, &distance],
+        ),
+        format_sql(
+            "SELECT DISTINCT id, RANK() OVER (ORDER BY %s) FROM %I \
+             LIMIT 1000",
+            &[&distance, &table],
+        ),
+        format_sql(
+            "SELECT id, RANK() OVER (ORDER BY %s) AS r FROM %I ORDER \
+             BY r DESC LIMIT 1000",
+            &[&distance, &table],
+        ),
+        format_sql(
+            "SELECT id FROM %I WHERE id IN (%s)",
+            &[&table, &sorted],
+        ),
+        format_sql(
+            "(%s) UNION (SELECT 1) ORDER BY id LIMIT 1000",
+            &[&sorted],
+        ),
+        sorted.clone(),
+        ranked.clone(),
+    ] {
+        assert!(!uses_index(&query), "{query}");
+        assert_eq!(rows(&query), n as i64, "{query}");
+    }
+    run_sql("SET plan_cache_mode = force_generic_plan");
+    run_fmt("PREPARE no_limit(BIGINT) AS %s LIMIT $1", &[&sorted]);
+    for statement in [
+        format_sql("%s LIMIT 10", &[&sorted]),
+        format_sql("SELECT * FROM (%s) AS q LIMIT 10", &[&sorted]),
+        format_sql("SELECT * FROM (%s) AS q LIMIT 10", &[&ranked]),
+        // Hybrid search ranks its nearest rows by one of these.
+        format_sql(
+            "SELECT id, ROW_NUMBER() OVER (ORDER BY %s) AS r FROM \
+             %I ORDER BY r LIMIT 10",
+            &[&distance, &table],
+        ),
+        format_sql(
+            "SELECT * FROM (SELECT id, ROW_NUMBER() OVER (ORDER BY \
+             %s) AS r FROM %I) AS q WHERE r <= 10",
+            &[&distance, &table],
+        ),
+        format_sql(
+            "SELECT id, ROW_NUMBER() OVER () FROM %I ORDER BY %s \
+             LIMIT 10",
+            &[&table, &distance],
+        ),
+        format_sql(
+            "SELECT id, RANK() OVER (ORDER BY %s) FROM %I ORDER BY \
+             %s LIMIT 10",
+            &[&distance, &table, &distance],
+        ),
+        format_sql(
+            "SELECT id FROM %I ORDER BY %s, id LIMIT 10",
+            &[&table, &distance],
+        ),
+        format_sql("DECLARE c CURSOR FOR %s", &[&sorted]),
+        "EXECUTE no_limit(10)".to_string(),
+    ] {
+        assert!(uses_index(&statement), "{statement}");
+    }
+    run_sql("SET enable_seqscan = off");
+    assert!(uses_index(&sorted), "asked for");
+    assert!(rows(&sorted) < n as i64, "premise: the scan is capped");
+}
+
+/// A mode L scan returns every match, so a query without a `LIMIT`
+/// is priced as ever, above mode H's.
+#[pg_test]
+fn am_costestimate_prices_mode_l_without_a_limit() {
+    install_am_opclasses();
+    let table = "am_cost_all_l";
+    let vectors = deterministic_clustered_vectors(61, 2_000, 8, 10);
+    run_fmt(
+        "CREATE TABLE %I (id BIGINT, embedding VECTOR(8), tenant \
+         BIGINT)",
+        &[&table],
+    );
+    bulk_insert_vectors_with_tenant(table, &vectors, |i| {
+        Some((i % 20).to_string())
+    });
+    run_fmt(
+        "CREATE INDEX ON %I USING cubelet (embedding vector_l2_ops, \
+         tenant) WITH (small_n_threshold = 100)",
+        &[&table],
+    );
+    run_sql("SET enable_seqscan = off");
+    let total = |mode: &str| {
+        run_fmt("SET cubelet.force_scan_mode = %L", &[&mode]);
+        let plan = explain_lines(&format_sql(
+            "SELECT id FROM %I WHERE tenant = 1 ORDER BY embedding \
+             <-> %L::VECTOR",
+            &[&table, &vector_literal(&vectors[3])],
+        ));
+
+        index_scan_cost(&plan).1
+    };
+
+    assert!(total("l") < 1e6, "every match");
+    assert!(total("h") > 1e9, "premise: a pool of them");
+}
+
+/// So does a flat index return every row.
+#[pg_test]
+fn am_costestimate_prices_a_flat_index_without_a_limit() {
+    install_am_opclasses();
+    unit_table("am_cost_flat_all", 16, 200);
+    run_sql(
+        r#"
+            CREATE INDEX am_cost_flat_all_idx ON am_cost_flat_all
+                USING cubelet (embedding vector_l2_ops);
+
+            SET enable_seqscan = off
+        "#,
+    );
+    let q = vec!["0.5"; 16].join(",");
+    let plan = explain_lines(&format_sql(
+        "SELECT id FROM am_cost_flat_all ORDER BY embedding <-> \
+         %L::VECTOR",
+        &[&format!("[{q}]")],
+    ));
+    let (_, total) = index_scan_cost(&plan);
+
+    assert!(total < 1e6, "{plan:?}");
+}

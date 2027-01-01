@@ -969,6 +969,33 @@ pub(crate) fn try_lock_relation(
     unsafe { pg_sys::ConditionalLockRelationOid(relid, lock) }
 }
 
+/// Takes `index_lock` on `index` and `table_lock` on its `table` to
+/// the end of the transaction, and keeps its schema from a rename:
+/// by oid, so its name, checked after this, stays. Waits for the
+/// table, then the index, as a REINDEX does, and takes no snapshot
+/// before that: a concurrent build would wait for it in turn.
+/// `false` if the index is gone or its schema is being renamed.
+pub(crate) fn lock_index_name(
+    (index, index_lock): (pg_sys::Oid, pg_sys::LOCKMODE),
+    (table, table_lock): (pg_sys::Oid, pg_sys::LOCKMODE),
+) -> bool {
+    // SAFETY: lock-manager calls and a syscache lookup by OID. A
+    // rename takes a lock on the schema that conflicts with any.
+    unsafe {
+        pg_sys::LockRelationOid(table, table_lock);
+        pg_sys::LockRelationOid(index, index_lock);
+        let schema = pg_sys::get_rel_namespace(index);
+
+        schema != pg_sys::InvalidOid
+            && pg_sys::ConditionalLockDatabaseObject(
+                pg_sys::NamespaceRelationId,
+                schema,
+                0,
+                pg_sys::AccessShareLock as pg_sys::LOCKMODE,
+            )
+    }
+}
+
 /// The last field of the tag of a lock only this library takes: SQL's
 /// advisory locks have 1 or 2 there. `pg_locks.objsubid` shows it.
 pub(crate) const PRIVATE_LOCK: i16 = 3;

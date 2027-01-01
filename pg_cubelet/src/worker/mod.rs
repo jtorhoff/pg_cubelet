@@ -802,11 +802,42 @@ fn pause(duration: Duration) -> bool {
     if !BackgroundWorker::wait_latch(Some(duration)) {
         return false;
     }
+    serve_sighup();
+
+    true
+}
+
+/// Rereads the configuration if a SIGHUP asked for it. Call it
+/// outside a transaction.
+fn serve_sighup() {
     if BackgroundWorker::sighup_received() {
         crate::pg::reload_config();
     }
+}
 
-    true
+/// Whether a round goes on to its next index, by the settings as
+/// they are now and `cubelet.worker_enabled` as it began
+/// (`was_enabled`). A round can take hours, and turning maintenance
+/// off is to stop it there. Call it outside a transaction.
+fn goes_on(was_enabled: bool) -> bool {
+    serve_sighup();
+
+    stays_on(
+        was_enabled,
+        worker_enabled(),
+        crate::gucs::AUTO_MAINTAIN.get(),
+    )
+}
+
+/// [`goes_on`], of `cubelet.worker_enabled` as the round began and
+/// now, and `cubelet.auto_maintain` now. A test's round runs with the
+/// worker off.
+const fn stays_on(
+    was_enabled: bool,
+    enabled: bool,
+    auto_maintain: bool,
+) -> bool {
+    (enabled || !was_enabled) && auto_maintain
 }
 
 /// Pins seven settings a database's owner could set for its sessions:
@@ -879,8 +910,10 @@ fn join() -> bool {
 /// One round, `Err` if the guard ended it. Each check is a
 /// transaction of its own, the guard asked again in each. Concurrent
 /// rebuilds (`cubelet.maintain_concurrently`) run after them, then,
-/// in both modes, the drops of dead copies.
+/// in both modes, the drops of dead copies. Turned off meanwhile, it
+/// ends before the next index ([`goes_on`]).
 fn round(version_guard: &mut VersionGuard) -> Result<u32, NotRun> {
+    let was_enabled = worker_enabled();
     let concurrently = crate::gucs::MAINTAIN_CONCURRENTLY.get();
     let scheduled =
         guarded_transaction(version_guard, None, begin_round)
@@ -889,6 +922,9 @@ fn round(version_guard: &mut VersionGuard) -> Result<u32, NotRun> {
     let mut reindexed = 0;
     let mut give_ups = 0;
     for index in scheduled {
+        if !goes_on(was_enabled) {
+            break;
+        }
         let checked = if concurrently {
             guarded_transaction(version_guard, Some(index), || {
                 maintain::check(index, false)
@@ -912,8 +948,9 @@ fn round(version_guard: &mut VersionGuard) -> Result<u32, NotRun> {
             Checked::Due(due_index) => due.push(due_index),
         }
     }
-    reindexed += maintain::rebuild_all(due);
+    reindexed += maintain::rebuild_all(due, || goes_on(was_enabled));
     // Asked again: the rebuilds may have taken hours.
+    serve_sighup();
     match guarded_transaction(version_guard, None, maintain::all_dead)
     {
         Some(Ok(dead)) => maintain::drop_copies(dead),
@@ -1136,6 +1173,15 @@ pub(crate) fn start_test_rounds(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_round_ends_once_either_setting_is_turned_off() {
+        assert!(stays_on(true, true, true));
+        assert!(!stays_on(true, false, true), "worker_enabled");
+        assert!(!stays_on(true, true, false), "auto_maintain");
+        assert!(stays_on(false, false, true), "a test's round");
+        assert!(!stays_on(false, false, false));
+    }
 
     /// Only a database asked for is woken, or spawned while its
     /// cooldown runs.

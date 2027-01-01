@@ -65,6 +65,32 @@ fn an_unknown_metapage_byte_is_a_corrupt_index_with_a_reindex_hint() {
     }
 }
 
+/// A round that cannot read an index without a schedule names it as
+/// SQL takes it, for the REINDEX its WARNING asks for.
+#[pg_test]
+fn an_unread_index_is_named_as_sql_takes_it() {
+    am_format_native("meta_named", true);
+    run_sql(
+        r#"
+            ALTER INDEX meta_named_idx RENAME TO "Bad Idx";
+
+            SET cubelet.auto_maintain = on
+        "#,
+    );
+    crate::maintain::TEST_FAIL_ONCE.set(true);
+    let (_, reports) = capture_reports(crate::maintain::run_round);
+    let warning = reports
+        .iter()
+        .find(|r| r.message.contains("reading index"))
+        .unwrap_or_else(|| panic!("{reports:?}"));
+
+    assert!(
+        warning.message.contains("index public.\"Bad Idx\" failed"),
+        "{}",
+        warning.message
+    );
+}
+
 /// A metapage naming a filter column the index does not have is a
 /// corrupt index on insert, not rows indexed with a NULL filter
 /// value that filtered scans then miss.

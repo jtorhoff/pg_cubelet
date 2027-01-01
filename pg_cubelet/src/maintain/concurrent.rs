@@ -8,9 +8,9 @@
 //!
 //! A failed rebuild leaves its copy behind, invalid but still
 //! written to: [`rebuild_all`] drops it, or every retry would add
-//! one. [`drop_copies`] drops any other dead copy of a
-//! scheduled index (a shutdown's, a client's) after each round's
-//! rebuilds.
+//! one; beside another build on the table a later round does.
+//! [`drop_copies`] drops any other dead copy of a scheduled index (a
+//! shutdown's, a client's) after each round's rebuilds.
 
 #![forbid(unsafe_code)]
 
@@ -21,24 +21,31 @@ use pgrx::{bgworkers::BackgroundWorker, prelude::*, spi::Spi};
 use super::{
     GIVE_UPS_PER_ROUND, carry,
     leftovers::{self, DeadCopy, dead_copies, is_building},
-    round::{
-        self, BUILDING, Due, is_contention, note_held, unless_held,
-    },
+    round::{self, BUILDING, Due, is_contention, note_held},
     table::{self, Failure, Pause},
 };
 use crate::{
     guard::{self, Caught},
     pg::DbText,
-    worker::{limit_lock_waits, top_level::run_top_level},
+    worker::{
+        limit_lock_waits,
+        top_level::{run_top_level, run_top_level_if},
+    },
 };
 
 /// Rebuilds the indexes of `due`, those that failed before last, up
-/// to [`GIVE_UPS_PER_ROUND`]; returns how many succeeded. Call it
-/// outside a transaction.
-pub(crate) fn rebuild_all(mut due: Vec<Due>) -> u32 {
+/// to [`GIVE_UPS_PER_ROUND`] and while `goes_on` says so; returns how
+/// many succeeded. Call it outside a transaction.
+pub(crate) fn rebuild_all(
+    mut due: Vec<Due>,
+    goes_on: impl Fn() -> bool,
+) -> u32 {
     due.sort_by_key(|due| due.attempts);
     let (mut rebuilt, mut give_ups) = (0, 0);
     for due in due {
+        if !goes_on() {
+            break;
+        }
         match rebuild(due) {
             Ended::Rebuilt => rebuilt += 1,
             Ended::GaveUp => give_ups += 1,
@@ -290,20 +297,41 @@ fn in_the_way(caught: &Caught) -> Pause {
     }
 }
 
+/// Runs `due`'s REINDEX if its name is still its own, checked under
+/// locks that keep it: the statement looks the name up, and another
+/// index the owner gave it would run what that indexes, the owner's
+/// functions, in the worker. A rename is a [`Pause::Table`]: the
+/// wait for its lock may have been as long as any, and passed over
+/// for free it could hold up every round.
 fn reindex(due: &Due) -> Result<(), Failure> {
-    with_lock_timeout(REBUILD_LOCK_WAIT_MS, false, || {
-        run_top_level(due.statement(), due.owner())
-    })
-    .map_err(|caught| {
-        let pause = in_the_way(&caught);
-        let mut message = caught.message;
-        with_lock_timeout(DROP_LOCK_WAIT_MS, true, || {
-            drop_leftovers(due, &mut message)
-        });
+    let ran = with_lock_timeout(REBUILD_LOCK_WAIT_MS, false, || {
+        run_top_level_if(due.statement(), due.owner(), || {
+            round::keep_name(due)
+        })
+    });
+    let caught = match ran {
+        Ok(true) => return Ok(()),
+        Ok(false) => {
+            return Err(Failure {
+                message: RENAMED.to_string(),
+                pause: Pause::Table,
+            });
+        }
+        Err(caught) => caught,
+    };
+    let pause = in_the_way(&caught);
+    let mut message = caught.message;
+    with_lock_timeout(DROP_LOCK_WAIT_MS, true, || {
+        drop_leftovers(due, &mut message)
+    });
 
-        Failure { message, pause }
-    })
+    Err(Failure { message, pause })
 }
+
+/// `_maintenance_attempt` says the same.
+const RENAMED: &str = "not rebuilt, as the index or its schema was \
+                       renamed, or the index dropped, before the \
+                       rebuild had its locks";
 
 /// Drops the copies the failed rebuild of `due` left, and adds to its
 /// `message` what comes of it.
@@ -311,8 +339,22 @@ fn drop_leftovers(
     due: &Due,
     message: &mut String,
 ) {
-    let drops = match bookkeeping(due, || leftovers::leftovers(due)) {
-        Ok(drops) => drops,
+    let drops = match bookkeeping(due, || {
+        let drops = leftovers::leftovers(due);
+        let wait = !drops.is_empty()
+            && leftovers::may_be_building(due.table_relid);
+
+        (drops, wait)
+    }) {
+        Ok((_, true)) => {
+            message.push_str(
+                "; its leftover copy is for a later round to drop, \
+                 as a build or a VACUUM runs on the table",
+            );
+
+            return;
+        }
+        Ok((drops, false)) => drops,
         Err(e) => {
             message.push_str(&format!(
                 "; looking up its leftover copy failed: {}",
@@ -354,7 +396,6 @@ fn settle(
     let succeeded = failure.is_none();
     let Err(e) = settled(failure.as_ref()) else {
         carry::recorded(due.index_relid);
-        settle_other(&due);
 
         return succeeded;
     };
@@ -388,27 +429,6 @@ fn settle(
     }
 
     false
-}
-
-/// Moves the schedule of an index that the REINDEX for `due` rebuilt
-/// in its place, having its name by then. Now and not in the next
-/// round: only this worker knows the copy.
-fn settle_other(due: &Due) {
-    let Some(other) = carry::last_copied() else {
-        return;
-    };
-    // An ERROR is reported, and the next round asks.
-    let _ = bookkeeping(due, || {
-        if crate::pg::relation_name(other).is_some() {
-            return;
-        }
-        if table::held_by_another(other) {
-            note_held(Some(other), "its schedule is locked");
-
-            return;
-        }
-        unless_held(Some(other), || table::purge_gone(other));
-    });
 }
 
 /// Runs `body` in a transaction of its own; an ERROR in it comes back

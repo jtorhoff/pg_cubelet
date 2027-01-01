@@ -48,13 +48,6 @@ pub(super) fn kept_copy(index: pg_sys::Oid) -> Option<pg_sys::Oid> {
     })
 }
 
-/// The index the worker copied last, not yet [`recorded`]. Not always
-/// the one it was to: the REINDEX looks its name up again after a
-/// wait for a lock.
-pub(super) fn last_copied() -> Option<pg_sys::Oid> {
-    KEPT.with_borrow(|kept| kept.last().map(|(copied, _)| *copied))
-}
-
 /// The rebuild of `index` is recorded: its copy is not needed.
 pub(super) fn recorded(index: pg_sys::Oid) {
     KEPT.with_borrow_mut(|kept| {

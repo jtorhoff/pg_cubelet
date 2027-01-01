@@ -276,6 +276,10 @@ ALTER SYSTEM SET cubelet.auto_maintain = off;   -- or per database: ALTER DATABA
 SELECT pg_reload_conf();
 ```
 
+After the reload a round under way stops at the end of the index it is at. A database's own setting reaches a worker
+only when it starts: end the running one with `pg_terminate_backend`. To end a rebuild but not the worker, `pg_cancel_backend` the worker (backend
+type `pg_cubelet worker (database <oid>)` in `pg_stat_activity`): it counts as a failed attempt.
+
 With it off `debt` and `overread` stand still; `cubelet.index_overread` and `cubelet.index_drift` still
 report, and the first round after charges the searches made meanwhile. What the worker does:
 
@@ -373,7 +377,9 @@ rebuild, room for two copies of the index while it runs, and waits for other tra
 ([below](#how-long-a-rebuild-waits)). It
 swaps in an index with a new oid and moves the schedule to it. A failed rebuild drops the invalid
 copy it left (`<index>_ccnew`, or `<index>_ccold` if it failed after its swap) and counts as a failed
-attempt. A shutdown or `pg_terminate_backend` ends a rebuild at its next interrupt check, leaving its
+attempt; while another session builds or vacuums on the table, the copy is left to a later round. An index
+renamed, or whose schema is, between its check and its rebuild is not rebuilt, a failed attempt that waits as one
+that gave up on a lock does. A shutdown or `pg_terminate_backend` ends a rebuild at its next interrupt check, leaving its
 copy. With `auto_maintain` on, each round then drops any invalid `_ccnew` or `_ccold` of a scheduled
 index's definition, unless an index build is running on the table. A drop waits at most 5 s for a
 transaction on the table to end and is otherwise retried the next round, which stops dropping after
