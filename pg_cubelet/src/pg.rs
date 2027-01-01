@@ -253,6 +253,26 @@ pub(crate) fn with_latest_snapshot<T>(body: impl FnOnce() -> T) -> T {
     out
 }
 
+/// Runs `body` under the snapshot a statement begun now would take:
+/// it sees what the transaction did so far, and what others
+/// committed where its isolation level lets a new statement. SPI
+/// that only reads, as a standby's must, sees the running
+/// statement's snapshot otherwise. After an ERROR as
+/// [`with_latest_snapshot`].
+pub(crate) fn with_new_snapshot<T>(body: impl FnOnce() -> T) -> T {
+    // SAFETY: what SPI does before a statement that may write, less
+    // the transaction id; pushed and popped in pairs.
+    unsafe {
+        pg_sys::CommandCounterIncrement();
+        pg_sys::PushActiveSnapshot(pg_sys::GetTransactionSnapshot());
+    }
+    let out = body();
+    // SAFETY: as above.
+    unsafe { pg_sys::PopActiveSnapshot() };
+
+    out
+}
+
 /// Sets the `values`, each at its parameter (`PROGRESS_*`), of this
 /// backend's command progress report. Does nothing with
 /// `track_activities` off.

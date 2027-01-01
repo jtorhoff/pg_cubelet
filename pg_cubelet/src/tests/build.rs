@@ -151,22 +151,26 @@ fn build_progress(
 
     phases
         .into_iter()
-        .map(|(subphase, shown)| {
-            let name = Spi::get_one_with_args::<String>(
-                r#"
-                    SELECT pg_indexam_progress_phasename(oid, $1)
-                    FROM pg_am
-                    WHERE
-                        amname = 'cubelet'
-                "#,
-                &[subphase.into()],
-            )
-            .expect("the phase's name")
-            .expect("a name");
-
-            PhaseShown { name, shown }
+        .map(|(subphase, shown)| PhaseShown {
+            name: phase_name(subphase),
+            shown,
         })
         .collect()
+}
+
+/// What `pg_stat_progress_create_index` calls `subphase`.
+fn phase_name(subphase: i64) -> String {
+    Spi::get_one_with_args::<String>(
+        r#"
+            SELECT pg_indexam_progress_phasename(oid, $1)
+            FROM pg_am
+            WHERE
+                amname = 'cubelet'
+        "#,
+        &[subphase.into()],
+    )
+    .expect("the phase's name")
+    .expect("a name")
 }
 
 /// What each of `phases` ended on.

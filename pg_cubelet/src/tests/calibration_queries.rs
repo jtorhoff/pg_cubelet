@@ -267,6 +267,174 @@ fn native_calib_queries_calibrate_a_streamed_build_the_same() {
     assert_eq!(built[0], built[1]);
 }
 
+/// A build goes on reporting its progress once it has read the
+/// queries, in a subtransaction whose rollback ends the report, as
+/// does that of an EXCEPTION block in a view's function: a round
+/// spares a running build's copy by it.
+#[pg_test]
+fn native_calib_queries_leave_the_builds_progress_report() {
+    calq_tables("calq_progress", 16, 1_500, 300, 0xC6);
+    run_sql(
+        r#"
+            CREATE FUNCTION calq_caught(v VECTOR) RETURNS VECTOR
+                LANGUAGE plpgsql
+                AS $$
+            BEGIN
+                BEGIN
+                    RAISE EXCEPTION 'caught';
+                EXCEPTION
+                    WHEN OTHERS THEN
+                        NULL;
+                END;
+                RETURN v;
+            END $$;
+
+            CREATE VIEW calq_progress_v AS
+            SELECT public.calq_caught(embedding)::VECTOR(16)
+                AS embedding
+            FROM calq_progress_q
+        "#,
+    );
+
+    for queries in
+        ["public.calq_progress_q", "public.calq_progress_v"]
+    {
+        crate::engine::build::TEST_PROGRESS.set(Some(Vec::new()));
+        calq_create(
+            "calq_progress_idx",
+            "calq_progress",
+            Some(queries),
+        );
+        let log = crate::engine::build::TEST_PROGRESS.take().unwrap();
+        calq_is("calq_progress_idx", "table", 200);
+        run_sql("DROP INDEX calq_progress_idx");
+        let subphase = log
+            .last()
+            .expect("a report")
+            .param(pg_sys::PROGRESS_CREATEIDX_SUBPHASE);
+        assert_eq!(
+            phase_name(subphase),
+            "calibrating defaults",
+            "{queries}"
+        );
+    }
+}
+
+/// The queries are read under a snapshot of their own, not the
+/// statement's, which is as old as the build: those another session
+/// committed since are read, and those it commits between the
+/// table's checks and its lock.
+#[pg_test]
+fn native_calib_queries_committed_meanwhile_are_read() {
+    use crate::engine::calibration_queries::{
+        Draw, Purpose, TEST_BEFORE_LOCK, draw,
+    };
+    // Autocommitted by a session of its own, which has no `vector`
+    // type: this transaction made it. Only read here, the conninfo
+    // looked up once, before the draw: after a statement that may
+    // write, each takes a snapshot of its own.
+    fn elsewhere(sql: &str) {
+        static HERE: std::sync::OnceLock<String> =
+            std::sync::OnceLock::new();
+        let here = HERE.get_or_init(dblink_conninfo).as_str();
+        crate::spi::read_one::<String>(
+            "SELECT dblink_exec($1, $2)",
+            &[here.into(), sql.into()],
+        )
+        .expect("dblink_exec");
+    }
+    fn more_queries() {
+        elsewhere(
+            r#"
+                INSERT INTO calq_late_q
+                SELECT (
+                    SELECT ARRAY_AGG(sin(g * 0.37 + i * 1.3)::REAL)
+                    FROM GENERATE_SERIES(1, 16) AS i
+                )
+                FROM GENERATE_SERIES(61, 120) AS g
+            "#,
+        );
+    }
+    rq_table("calq_late", 16, "");
+    let heap =
+        pgrx::PgRelation::open_with_name_and_share_lock("calq_late")
+            .expect("heap");
+    let owner = table_owner(heap.oid());
+    elsewhere("DROP TABLE IF EXISTS calq_late_q");
+    elsewhere(
+        r#"
+            CREATE TABLE calq_late_q AS
+            SELECT (
+                SELECT ARRAY_AGG(sin(g * 0.37 + i * 1.3)::REAL)
+                FROM GENERATE_SERIES(1, 16) AS i
+            ) AS embedding
+            FROM GENERATE_SERIES(1, 60) AS g
+        "#,
+    );
+
+    TEST_BEFORE_LOCK.set(Some(more_queries));
+    // Rolled back for the view's lock on the table, which would
+    // keep the other session from dropping it.
+    let drawn = crate::guard::rolled_back_caught(
+        std::panic::AssertUnwindSafe(|| {
+            run_sql(
+                r#"
+                    CREATE VIEW calq_late_v AS
+                    SELECT embedding::VECTOR(16) AS embedding
+                    FROM calq_late_q
+                "#,
+            );
+
+            draw(
+                Some("public.calq_late_v"),
+                heap.oid(),
+                owner,
+                2,
+                16,
+                7,
+                200,
+                Purpose::Create,
+            )
+        }),
+    );
+    TEST_BEFORE_LOCK.set(None);
+    elsewhere("DROP TABLE calq_late_q");
+
+    let Ok(Draw::Drawn(drawn)) = drawn else {
+        panic!("expected the view's queries");
+    };
+    assert_eq!(drawn.vectors().len(), 120);
+}
+
+/// A view that locks the rows it reads is refused: the queries are
+/// only read, as a standby must.
+#[pg_test]
+fn native_calib_queries_refuse_a_view_that_locks_rows() {
+    calq_tables("calq_locking", 16, 1_500, 120, 0xC7);
+    run_sql(
+        r#"
+            CREATE VIEW calq_locking_v AS
+            SELECT embedding
+            FROM calq_locking_q
+            FOR SHARE
+        "#,
+    );
+
+    let error = error_of(|| {
+        calq_create(
+            "calq_locking_idx",
+            "calq_locking",
+            Some("public.calq_locking_v"),
+        );
+    });
+
+    assert_sql_error(
+        &error,
+        "0A000",
+        &["calibration_queries", "FOR SHARE"],
+    );
+}
+
 #[pg_test]
 fn native_calib_queries_name_forms_and_the_default_column() {
     let data = calq_tables("calq_forms", 16, 1_200, 120, 0xC1);
