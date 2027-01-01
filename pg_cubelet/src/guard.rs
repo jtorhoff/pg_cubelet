@@ -166,7 +166,8 @@ pub(crate) fn caught<T>(
 
 /// [`rolled_back_caught`], except that an ERROR `raise` picks is
 /// raised again after the rollback, unchanged: its detail, hint and
-/// context included.
+/// context included. In a build or a VACUUM the progress report,
+/// which a rollback ends, begins again.
 pub(crate) fn rolled_back_caught_unless<T>(
     body: impl FnOnce() -> T + UnwindSafe,
     raise: impl Fn(&Caught) -> bool,
@@ -177,7 +178,7 @@ pub(crate) fn rolled_back_caught_unless<T>(
 /// [`isolated`], except that an ERROR `raise` picks is raised again
 /// after the rollback, unchanged. For a build or a VACUUM: a rollback
 /// ends its progress report (`AbortSubTransaction`), a commit does
-/// not, and after an ERROR the report begins again.
+/// not, and a report that was ended begins again.
 pub(crate) fn isolated_unless<T>(
     body: impl FnOnce() -> T + UnwindSafe,
     raise: impl Fn(&Caught) -> bool,
@@ -193,28 +194,31 @@ fn caught_unless<T>(
     raise: impl Fn(&Caught) -> bool,
     commit: bool,
 ) -> Result<T, Caught> {
+    // A rollback ends the report: this one, or one in `body` (a
+    // function's EXCEPTION block), which leaves only the one before.
+    let before = crate::pg::Progress::now();
     let frame = begin();
     let result = PgTryBuilder::new(|| Ok(body()))
         .catch_others(|error| Err(Box::new(error)))
         .execute();
     // As late as this: a parallel VACUUM's workers count in it too.
-    let progress = result
-        .as_ref()
-        .err()
-        .and_then(|_| crate::pg::Progress::now());
+    let progress = crate::pg::Progress::now().or(before);
     end(frame, commit && result.is_ok());
-
-    result.map_err(|error| {
+    let result = result.map_err(|error| {
         let caught = Caught::new(&error);
         if raise(&caught) {
             (*error).rethrow();
         }
-        if let Some(progress) = progress {
-            progress.begin_again();
-        }
 
         caught
-    })
+    });
+    if crate::pg::Progress::now().is_none()
+        && let Some(progress) = progress
+    {
+        progress.begin_again();
+    }
+
+    result
 }
 
 #[cfg(test)]

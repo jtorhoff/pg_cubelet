@@ -2477,6 +2477,39 @@ fn index_overread_reads_the_queries_as_the_owner() {
     assert_eq!(user, Ok(Some(true)), "the caller again");
 }
 
+/// The test reads `calibration_queries` in a session that has no
+/// transaction id and takes none: a hot standby can assign none, and
+/// would fall back to the table's rows.
+#[pg_test]
+fn index_overread_takes_no_transaction_id() {
+    let db = "cubelet_overread_no_xid";
+    let conninfo = concurrent_db(db);
+    concurrent_table(&conninfo, "items", 2_000);
+    dblink_exec(
+        &conninfo,
+        "CREATE TABLE queries AS SELECT embedding FROM items WHERE \
+         id <= 300",
+    );
+    dblink_exec(
+        &conninfo,
+        "CREATE INDEX items_idx ON items USING cubelet (embedding \
+         vector_l2_ops) WITH (small_n_threshold = 100, seed = 7, \
+         calibration_queries = 'public.queries')",
+    );
+    dblink_exec(
+        &conninfo,
+        "DO $d$ DECLARE source TEXT; BEGIN SELECT queries_source \
+         INTO source FROM cubelet.index_overread('items_idx'); IF \
+         source IS DISTINCT FROM 'table' THEN RAISE EXCEPTION 'the \
+         queries came from %', source; END IF; IF \
+         pg_catalog.pg_current_xact_id_if_assigned() IS NOT NULL \
+         THEN RAISE EXCEPTION 'cubelet.index_overread() took a \
+         transaction id'; END IF; END $d$",
+    );
+
+    split_drop_db(db);
+}
+
 /// `idx_scan` counts each search once, a rescan too: what a round
 /// charges.
 #[pg_test]

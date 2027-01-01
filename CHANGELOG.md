@@ -5,6 +5,14 @@
 pg_cubelet's first release. Entries are relative to pg_pinecone 0.13.0; the ones below this section are
 pg_pinecone's history.
 
+- **Fixed: a build with `calibration_queries` showed no progress once it had read the queries**, so the worker took
+  a client's running `REINDEX CONCURRENTLY` of such an index for one that had died: each round tried to drop its
+  copy, waited for its lock and warned. Reading the queries ended the build's report in
+  `pg_stat_progress_create_index`, which now begins again.
+- **Fixed: `cubelet.index_overread` could not read `calibration_queries` on a hot standby.** It warned that reading
+  the table failed and tested on the table's rows (`queries_source` `fallback`): its lookups asked for a
+  transaction id, which a standby cannot give, and now only read. A view that locks the rows it reads
+  (`FOR UPDATE`, `FOR SHARE`) is refused as `calibration_queries` for it, on a primary too.
 - **Fixed: `cubelet.doctor()`, `cubelet.worker_version()` and `cubelet.maintenance_status()` failed on a hot
   standby** with `cannot assign TransactionIds during recovery` (`maintenance_status()` once an index was
   scheduled). Their lookups asked for a transaction id, which a standby cannot give; they now only read.

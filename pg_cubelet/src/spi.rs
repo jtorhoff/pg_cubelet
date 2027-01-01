@@ -83,7 +83,7 @@ fn placeholders(template: &str) -> usize {
 /// The first column of `sql`'s first row, `None` for a NULL (no
 /// row is an error), by read-only SPI: pgrx's `Spi::get_one` takes
 /// an XID, which a hot standby cannot, so what a standby may call
-/// asks here. Runs writable once the transaction has an XID.
+/// asks here. Runs writable once the (sub)transaction has an XID.
 pub(crate) fn read_one<T: FromDatum + IntoDatum>(
     sql: &str,
     args: &[DatumWithOid<'_>],

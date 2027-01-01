@@ -562,16 +562,20 @@ pub(crate) fn draw(
     // again as it was.
     let attempt = guard::rolled_back_caught_unless(
         AssertUnwindSafe(|| {
-            fetch(
-                &spec,
-                owner,
-                heap_id,
-                indexed_type,
-                dim,
-                seed,
-                limit,
-                purpose,
-            )
+            // Its lookups only read, which a standby can: they see
+            // no more than the snapshot they run under.
+            crate::pg::with_new_snapshot(|| {
+                fetch(
+                    &spec,
+                    owner,
+                    heap_id,
+                    indexed_type,
+                    dim,
+                    seed,
+                    limit,
+                    purpose,
+                )
+            })
         }),
         is_interruption,
     );
@@ -658,7 +662,7 @@ fn fetch(
     let namespace =
         crate::pg::schema_oid(&spec.schema).ok_or_else(missing)?;
     let may_enter = || {
-        let may_use_schema = Spi::get_one_with_args::<bool>(
+        let may_use_schema = crate::spi::read_one::<bool>(
             "SELECT pg_catalog.has_schema_privilege($1::OID, \
              $2::OID, 'USAGE')",
             &[owner.into(), namespace.into()],
@@ -717,7 +721,7 @@ fn fetch(
              queries.",
         ));
     }
-    let rows = Spi::get_one_with_args::<f32>(
+    let rows = crate::spi::read_one::<f32>(
         r#"
             SELECT (
                 SELECT c.reltuples
@@ -756,7 +760,7 @@ fn fetch(
         quoted,
     )?;
     let may_read = |column: &Column| {
-        let may_select = Spi::get_one_with_args::<bool>(
+        let may_select = crate::spi::read_one::<bool>(
             "SELECT pg_catalog.has_column_privilege($1::OID, \
              $2::OID, $3::SMALLINT, 'SELECT')",
             // By its place, by which a scan reads it.
@@ -782,7 +786,7 @@ fn fetch(
     // rebuild, which holds the indexed table's lock. The
     // subtransaction's rollback gives the lock back, and the timeout
     // with it.
-    Spi::run_with_args(
+    crate::spi::read_one::<String>(
         r#"
             SELECT pg_catalog.set_config('lock_timeout',
                 (CASE WHEN s.setting::INTEGER = 0
@@ -795,6 +799,10 @@ fn fetch(
         &[LOCK_WAIT_MS.into()],
     )
     .expect("pg_cubelet: setting lock_timeout failed");
+    #[cfg(feature = "pg_test")]
+    if let Some(before_lock) = TEST_BEFORE_LOCK.get() {
+        before_lock();
+    }
     if !crate::pg::try_lock_relation(
         relid,
         pg_sys::AccessShareLock as pg_sys::LOCKMODE,
@@ -825,7 +833,7 @@ fn fetch(
     };
     if let Some(index) = scanned_for {
         // Checked again under a snapshot taken after the lock: the
-        // statement's may miss DDL committed before it.
+        // one before it may miss DDL committed since.
         return crate::pg::with_latest_snapshot(|| {
             may_enter()?;
             may_be_scanned(relid, &name, index)?;
@@ -855,13 +863,17 @@ fn fetch(
             enough(name.clone(), &column.name, vectors)
         });
     }
-    // The estimate above is a fast refusal, not a pass: it is stale
-    // after a load or absent for a view.
-    if count_past_cap(spec, &column.name) {
-        return Err(too_big(&format!("more than {MAX_ROWS:.0}")));
-    }
+    // The snapshot above predates the lock: it misses queries loaded
+    // or refreshed since, where a new one sees them.
+    crate::pg::with_new_snapshot(|| {
+        // The estimate above is a fast refusal, not a pass: it is
+        // stale after a load or absent for a view.
+        if count_past_cap(spec, &column.name) {
+            return Err(too_big(&format!("more than {MAX_ROWS:.0}")));
+        }
 
-    read(spec, &column.name, indexed_type, dim, seed, limit)
+        read(spec, &column.name, indexed_type, dim, seed, limit)
+    })
 }
 
 /// The most a table of queries may take for [`scan`] to read it, as
@@ -872,6 +884,11 @@ const MAX_SCANNED_BYTES: i64 = 800_000_000;
 
 #[cfg(feature = "pg_test")]
 thread_local! {
+    /// TEST-ONLY: runs in [`fetch`] once the table is checked,
+    /// before its lock.
+    pub(crate) static TEST_BEFORE_LOCK:
+        std::cell::Cell<Option<fn()>> =
+        const { std::cell::Cell::new(None) };
     /// TEST-ONLY: in place of [`MAX_SCANNED_BYTES`].
     pub(crate) static TEST_MAX_BYTES: std::cell::Cell<Option<i64>> =
         const { std::cell::Cell::new(None) };
@@ -1141,7 +1158,7 @@ fn count_past_cap(
         "#,
         &[&spec.schema, &spec.table, &column],
     );
-    let counted = Spi::get_one_with_args::<i64>(
+    let counted = crate::spi::read_one::<i64>(
         &sql,
         &[(MAX_ROWS as i64 + 1).into()],
     )
