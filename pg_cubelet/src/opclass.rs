@@ -6,7 +6,11 @@
 
 use pgrx::{prelude::*, spi::Spi};
 
-use crate::{catalog, engine::metric::Metric, spi::format_sql};
+use crate::{
+    catalog,
+    engine::metric::Metric,
+    spi::{format_sql, read_one},
+};
 
 /// `CREATE OPERATOR CLASS` on a type in pgvector's schema, ordered
 /// by `$op`. Its args: schema and name of the opclass and of the
@@ -324,7 +328,7 @@ pub(crate) fn vector_opclass(
 
 /// Whether pgvector, installed in `ns`, has `halfvec` (0.7.0 on).
 pub(crate) fn halfvec_type(ns: &str) -> bool {
-    Spi::get_one_with_args::<bool>(
+    read_one::<bool>(
         r#"
             SELECT EXISTS (
                 SELECT 1
@@ -349,7 +353,7 @@ pub(crate) fn opclass_exists(
     schema: &str,
     name: &str,
 ) -> bool {
-    Spi::get_one_with_args::<bool>(
+    read_one::<bool>(
         r#"
             SELECT EXISTS (
                 SELECT 1

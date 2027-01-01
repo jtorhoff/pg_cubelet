@@ -1,6 +1,7 @@
 //! The extension's own SQL: [`format_sql`] builds a statement that
-//! takes a name, and the SQL a message shows; [`col`]/[`opt`] read
-//! the rows of its queries. A column such a query selects is there
+//! takes a name, and the SQL a message shows; [`read_one`] asks for
+//! one value without a write; [`col`]/[`opt`] read the rows of its
+//! queries. A column such a query selects is there
 //! and of its type, so a miss is a can't-happen internal error that
 //! names the column.
 
@@ -8,7 +9,11 @@
 
 use std::fmt::Display;
 
-use pgrx::{FromDatum, IntoDatum, spi::SpiHeapTupleData};
+use pgrx::{
+    FromDatum, IntoDatum,
+    datum::DatumWithOid,
+    spi::{Spi, SpiHeapTupleData, SpiResult},
+};
 
 use crate::pg;
 
@@ -73,6 +78,19 @@ fn placeholders(template: &str) -> usize {
     }
 
     count
+}
+
+/// The first column of `sql`'s first row, `None` for a NULL (no
+/// row is an error), by read-only SPI: pgrx's `Spi::get_one` takes
+/// an XID, which a hot standby cannot, so what a standby may call
+/// asks here. Runs writable once the transaction has an XID.
+pub(crate) fn read_one<T: FromDatum + IntoDatum>(
+    sql: &str,
+    args: &[DatumWithOid<'_>],
+) -> SpiResult<Option<T>> {
+    Spi::connect(|client| {
+        client.select(sql, Some(1), args)?.first().get_one()
+    })
 }
 
 /// Column `name` of `row`; NULL is `None`. A panic names the

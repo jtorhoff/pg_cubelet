@@ -661,3 +661,41 @@ fn doctor_warns_where_the_list_leaves_out_this_database() {
     );
     crate::doctor::TEST_LAUNCHER_RUNS.set(false);
 }
+
+/// A hot standby can assign no transaction id, and its searches
+/// are among those to diagnose: what only reads takes none, in a
+/// session that has none yet. pgrx's `Spi::get_one` takes one.
+#[pg_test]
+fn the_reading_functions_take_no_transaction_id() {
+    let db = "cubelet_reads_no_xid";
+    let conninfo = concurrent_db(db);
+    concurrent_table(&conninfo, "items", 200);
+    dblink_exec(
+        &conninfo,
+        "CREATE INDEX items_idx ON items USING cubelet (embedding \
+         vector_l2_ops)",
+    );
+    dblink_exec(
+        &conninfo,
+        "DO $d$ BEGIN PERFORM \
+         cubelet.schedule_maintenance('items_idx'); END $d$",
+    );
+    for sql in [
+        "DO $d$ BEGIN PERFORM * FROM cubelet.doctor(); IF \
+         pg_catalog.pg_current_xact_id_if_assigned() IS NOT NULL \
+         THEN RAISE EXCEPTION 'cubelet.doctor() took a transaction \
+         id'; END IF; END $d$",
+        "DO $d$ BEGIN PERFORM * FROM cubelet.worker_version(); IF \
+         pg_catalog.pg_current_xact_id_if_assigned() IS NOT NULL \
+         THEN RAISE EXCEPTION 'cubelet.worker_version() took a \
+         transaction id'; END IF; END $d$",
+        "DO $d$ BEGIN PERFORM * FROM cubelet.maintenance_status(); \
+         IF pg_catalog.pg_current_xact_id_if_assigned() IS NOT NULL \
+         THEN RAISE EXCEPTION 'cubelet.maintenance_status() took a \
+         transaction id'; END IF; END $d$",
+    ] {
+        dblink_exec(&conninfo, sql);
+    }
+
+    split_drop_db(db);
+}

@@ -7,9 +7,9 @@
 
 #![forbid(unsafe_code)]
 
-use pgrx::{PgRelation, prelude::*, spi::Spi};
+use pgrx::{PgRelation, prelude::*};
 
-use crate::pg;
+use crate::{pg, spi::read_one};
 
 /// One live (non-dropped) column of a table, as seen by
 /// `pg_attribute`/`pg_type`.
@@ -56,7 +56,7 @@ pub(crate) fn extension_namespace() -> String {
 /// The installed version of extension `name` in this database, `None`
 /// if not installed.
 pub(crate) fn extension_version(name: &str) -> Option<String> {
-    Spi::get_one_with_args::<String>(
+    read_one::<String>(
         r#"
             SELECT (
                 SELECT e.extversion::TEXT
