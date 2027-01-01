@@ -1,8 +1,5 @@
 # pg_cubelet <picture><source media="(prefers-color-scheme: dark)" srcset="assets/icon-dark.svg"><img src="assets/icon.svg" width=40px align="absmiddle" alt="" /></picture>
 
-[![CI](https://github.com/jtorhoff/pg_cubelet/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/jtorhoff/pg_cubelet/actions/workflows/ci.yml)
-[![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
-
 `pg_cubelet` is an open-source PostgreSQL extension that adds a vector index access method, `cubelet`, to the
 database you already run. Existing tables and pgvector queries stay as they are, while the index is built, stored
 and searched inside PostgreSQL, in WAL-logged pages like any other index's. Each vector is stored as a corner of a
