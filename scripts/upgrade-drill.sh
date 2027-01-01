@@ -208,13 +208,13 @@ fixture_schema() {
 # The access method's metapage format word (engine/metapage/layout.rs FORMAT_OFFSET): the last word of the payload,
 # after the 24-byte page header.
 FORMAT_WORD_AT=140
-# What a build by this tree writes there: format 3 in the low byte and the list page layout (4) in the next
-# (engine/metapage/mod.rs Stored::CURRENT), 3 + 4 * 256.
-HEAD_FORMAT_WORD=1027
+# What a build by this tree writes there: format 3 in the low byte and the list page layout (5) in the next
+# (engine/metapage/mod.rs Format::CURRENT), 3 + 5 * 256. scripts/upgrade/tests holds this and the tag to the Rust.
+HEAD_FORMAT_WORD=1283
 # The metapage layout tag (engine/metapage/layout.rs META_TAG): the payload's first word. It changes without the format
 # word: early pg_cubelet builds wrote tag 3 with format word 515.
 LAYOUT_TAG_AT=24
-HEAD_LAYOUT_TAG=8
+HEAD_LAYOUT_TAG=9
 NATIVE_INDEXES="fx.t_nat_idx fx.t_dflt_embedding_cubelet_idx"
 
 # The little-endian word at byte $2 of block 0 of index $1.
