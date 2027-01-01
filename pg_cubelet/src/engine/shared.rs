@@ -99,14 +99,29 @@ struct Slot {
     shared: bool,
 }
 
-/// The slot whose segment holds `key`'s directory.
+/// The slot whose segment holds the latest directory of index file
+/// `file` and dimension `dim`, of generation `since` or a later one.
 fn slot_of(
     slots: &[Slot],
-    key: &Key,
+    file: [u32; 3],
+    dim: u32,
+    since: u32,
 ) -> Option<usize> {
-    slots.iter().position(|slot| {
-        slot.sessions > 0 && slot.shared && slot.key == *key
-    })
+    // Generations wrap.
+    let after = |slot: &Slot| slot.key.generation.wrapping_sub(since);
+
+    slots
+        .iter()
+        .enumerate()
+        .filter(|(_, slot)| {
+            slot.sessions > 0
+                && slot.shared
+                && slot.key.file == file
+                && slot.key.dim == dim
+                && after(slot) < u32::MAX / 2
+        })
+        .max_by_key(|(_, slot)| after(slot))
+        .map(|(at, _)| at)
 }
 
 /// Why a directory is not shared.
@@ -611,6 +626,10 @@ impl Words for Segment {
             });
         }
     }
+
+    fn is_shared(&self) -> bool {
+        true
+    }
 }
 
 /// Whether a directory of `shape` goes into shared memory.
@@ -622,16 +641,18 @@ pub(crate) fn is_worth(
         && shape.bytes().is_some_and(|bytes| bytes >= LEAST_BYTES)
 }
 
-/// The shared directory of `index` at `generation`, if there is one.
+/// The latest shared directory of `index`, of generation `since` or a
+/// later one, if there is one, with its shape and generation. `like`
+/// has the index's dimension.
 pub(crate) fn find(
     index: Index,
-    shape: &Shape,
-    generation: u32,
-) -> Result<Option<Segment>, Refusal> {
+    like: &Shape,
+    since: u32,
+) -> Result<Option<(Segment, Shape, u32)>, Refusal> {
     let table = table_to_share()?;
-    let key = Key::of(index, shape, generation);
+    let file = index.file();
     let found = table.with_slots(|slots| {
-        let at = slot_of(slots, &key)?;
+        let at = slot_of(slots, file, like.dim as u32, since)?;
         let segment = slots[at].segment;
         // One mapping counts once.
         let held = mapped(segment);
@@ -639,15 +660,20 @@ pub(crate) fn find(
             slots[at].sessions += 1;
         }
 
-        Some((at, segment, held))
+        Some((at, slots[at].key, segment, held))
     });
-    let Some((slot, segment, held)) = found else {
+    let Some((slot, key, segment, held)) = found else {
         return Ok(None);
+    };
+    let shape = Shape {
+        lists: key.lists as usize,
+        groups: key.groups as usize,
+        ..*like
     };
     let mapping = match held {
         Some(mapping) => mapping,
         // SAFETY: not attached yet, which Postgres would refuse.
-        None => match map(table, slot, shape, || unsafe {
+        None => match map(table, slot, &shape, || unsafe {
             pg_sys::dsm_attach(segment)
         }) {
             Ok(mapping) => mapping,
@@ -663,10 +689,12 @@ pub(crate) fn find(
         },
     };
 
-    Ok(Some(Segment {
+    let segment = Segment {
         mapping,
         filling: false,
-    }))
+    };
+
+    Ok(Some((segment, shape, key.generation)))
 }
 
 /// Shared memory for the directory of `index` at `generation`, of
@@ -682,7 +710,12 @@ pub(crate) fn create(
     let key = Key::of(index, shape, generation);
     let most = most_bytes();
     let slot = table
-        .with_slots(|slots| claim(slots, key, bytes, most))
+        .with_slots(|slots| {
+            #[cfg(feature = "pg_test")]
+            let most = test_most(slots, &key, most);
+
+            claim(slots, key, bytes, most)
+        })
         .map_err(|why| Refusal {
             why,
             problem: format!(
@@ -773,13 +806,34 @@ thread_local! {
     /// TEST-ONLY: the bytes [`create`] asks Postgres for.
     pub(crate) static TEST_BYTES: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
-    /// TEST-ONLY: [`most_bytes`].
+    /// TEST-ONLY: [`most_bytes`], for the index at hand
+    /// ([`test_most`]).
     pub(crate) static TEST_MOST: std::cell::Cell<Option<u64>> =
         const { std::cell::Cell::new(None) };
     /// TEST-ONLY: whether a directory was refused under one of the
     /// two, which other tests' sessions should not see.
     pub(crate) static TEST_REFUSED: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+}
+
+/// TEST-ONLY: `most`, or with [`TEST_MOST`] set that much for
+/// `key`'s file alone, whatever other tests' sessions hold.
+#[cfg(feature = "pg_test")]
+fn test_most(
+    slots: &[Slot],
+    key: &Key,
+    most: u64,
+) -> u64 {
+    if TEST_MOST.get().is_none() {
+        return most;
+    }
+    let others =
+        |slot: &&Slot| slot.sessions > 0 && slot.key.file != key.file;
+
+    slots
+        .iter()
+        .filter(others)
+        .fold(most, |most, slot| most.saturating_add(slot.bytes))
 }
 
 /// TEST-ONLY: the generation and the sessions of each segment of
@@ -828,24 +882,50 @@ mod tests {
         }
     }
 
+    fn found(
+        slots: &[Slot],
+        file: u32,
+        since: u32,
+    ) -> Option<usize> {
+        let Key { file, dim, .. } = key(file, since);
+
+        slot_of(slots, file, dim, since)
+    }
+
     #[test]
     fn a_directory_is_found_once_whole_until_the_last_leaves() {
         let mut slots = [FREE; 3];
         let at = claim(&mut slots, key(7, 1), 10, 1_000).unwrap();
-        assert_eq!(slot_of(&slots, &key(7, 1)), None, "not whole");
+        assert_eq!(found(&slots, 7, 1), None, "not whole");
 
         slots[at].shared = true;
-        assert_eq!(slot_of(&slots, &key(7, 1)), Some(at));
-        assert_eq!(slot_of(&slots, &key(7, 2)), None);
-        assert_eq!(slot_of(&slots, &key(8, 1)), None);
-        let wider = Key {
-            dim: 4,
-            ..key(7, 1)
-        };
-        assert_eq!(slot_of(&slots, &wider), None, "another shape");
+        assert_eq!(found(&slots, 7, 1), Some(at));
+        assert_eq!(found(&slots, 7, 2), None);
+        assert_eq!(found(&slots, 8, 1), None);
+        let wider = slot_of(&slots, key(7, 1).file, 4, 1);
+        assert_eq!(wider, None, "another dimension");
 
         slots[at].sessions -= 1;
-        assert_eq!(slot_of(&slots, &key(7, 1)), None, "left");
+        assert_eq!(found(&slots, 7, 1), None, "left");
+    }
+
+    /// Any since the one asked for will do, the latest best, across
+    /// the wrap too.
+    #[test]
+    fn the_latest_directory_since_is_found() {
+        let mut slots = [FREE; 4];
+        for generation in [u32::MAX, 1, 0] {
+            let key = key(7, generation);
+            let at = claim(&mut slots, key, 10, 1_000).unwrap();
+            slots[at].shared = true;
+        }
+        for since in [u32::MAX - 1, u32::MAX, 0, 1] {
+            assert_eq!(found(&slots, 7, since), Some(1), "{since}");
+        }
+        assert_eq!(found(&slots, 7, 2), None);
+        slots[1].shared = false;
+        assert_eq!(found(&slots, 7, u32::MAX), Some(2));
+        assert_eq!(found(&slots, 7, 1), None);
     }
 
     #[test]
@@ -875,9 +955,9 @@ mod tests {
 
         forget_file(&mut slots, key(1, 0).file);
 
-        assert_eq!(slot_of(&slots, &key(1, 1)), None);
-        assert_eq!(slot_of(&slots, &key(1, 2)), None);
-        assert_eq!(slot_of(&slots, &key(2, 1)), Some(2));
+        assert_eq!(found(&slots, 1, 1), None);
+        assert_eq!(found(&slots, 1, 2), None);
+        assert_eq!(found(&slots, 2, 1), Some(2));
         assert_eq!(
             claim(&mut slots, key(3, 1), 10, 1_000),
             Err(Refused::NoSlot)

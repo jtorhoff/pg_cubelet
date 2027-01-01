@@ -132,12 +132,13 @@ count), 47 MB for 10,000 (100M rows).
 A directory of 1 MB or more is in dynamic shared memory, once for all sessions that use the index. The first
 session to need it reads it from the index, and those that need it meanwhile wait for that one, up to 10 seconds
 (`Extension` in `pg_stat_activity.wait_event`), then read a copy of their own. The wait is in no lock's queue, so
-`lock_timeout` does not end it; a cancel and `statement_timeout` do. The directory goes with the last session that has
-it, so nothing is left of a dropped index. After a list split or rewrite, new groups or a recalibration the next session reads a
-new one; a scan that is under way, and a session that has not used the index since, keep the old one. No setting is
-needed, nor the preload.
+`lock_timeout` does not end it; a cancel and `statement_timeout` do. The directory goes with the last session that
+has it, so nothing is left of a dropped index. After a list split or rewrite, new groups or a recalibration the
+next session reads a new one, and copies what did not change from its old one if it still has that; a scan that is
+under way, and a session that has not used the index since, keep the old one. No setting is needed, nor the
+preload.
 
-Each session has a copy of its own, as large, of:
+Each session has a copy of its own, as large, and two while it reads a new one, of:
 
 - a directory under 1 MB, and a temporary table's;
 - a directory there is no shared memory for. On Linux Postgres takes it from `/dev/shm`, and the shared directories of

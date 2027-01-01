@@ -53,12 +53,20 @@ impl fmt::Display for Chain {
     }
 }
 
+/// The pages of a [`watching`](Walker::watching) walk from one look
+/// at the generation to the next. At 768 dimensions a page takes some
+/// 55 us to unpack and rotate, a look about 1 us.
+const WATCHED_EVERY: u64 = 16;
+
 /// The walks of one index. The hop ceiling is its block count when
 /// the walker is made; a walk past it reads the count again
 /// ([`Hops::step`]).
 pub(crate) struct Walker<'rel> {
     index: Index<'rel>,
     max_hops: u64,
+    /// A directory walk ends once the generation is no longer this
+    /// one ([`watching`](Self::watching)).
+    watched: Option<u32>,
 }
 
 impl<'rel> Walker<'rel> {
@@ -66,6 +74,20 @@ impl<'rel> Walker<'rel> {
         Walker {
             index,
             max_hops: metapage::max_chain_hops(index),
+            watched: None,
+        }
+    }
+
+    /// Has the walks of the directory end with [`Misread::Moved`]
+    /// soon after the metapage's generation is no longer
+    /// `generation`: what they read is of no use then.
+    pub(crate) fn watching(
+        self,
+        generation: u32,
+    ) -> Self {
+        Walker {
+            watched: Some(generation),
+            ..self
         }
     }
 
@@ -236,6 +258,15 @@ impl<'rel> Walker<'rel> {
         let mut block = chain.head;
         while block != INVALID_BLOCK {
             hops.step();
+            // Under no page's lock: a publish holds the metapage's
+            // and takes a directory page's.
+            if let Some(generation) = self.watched
+                && hops.taken.is_multiple_of(WATCHED_EVERY)
+                && metapage::read_generation_fresh(self.index)
+                    != Some(generation)
+            {
+                return Err(Misread::Moved);
+            }
             let page = self.index.read(block, Lock::Share);
             let found = pages::chain_id_of(page.contents())
                 .unwrap_or(pages::NO_CHAIN);
@@ -407,6 +438,8 @@ fn retired_chain(
 /// it does not name ([`Walker::dir_pages`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Misread {
+    /// The generation is another ([`Walker::watching`]).
+    Moved,
     MoreLists,
     /// A walk that took them for all would pass lists over, or take
     /// their pages for unused.
@@ -439,6 +472,8 @@ impl Misread {
     ) -> ! {
         let (n_lists, n_groups) = (meta.n_lists, meta.n_groups);
         let problem = match self {
+            // internal: the caller found the metapage unmoved.
+            Misread::Moved => "its generation moved".to_string(),
             Misread::MoreLists => format!(
                 "more entries across its pages than the metapage's \
                  n_lists ({n_lists})"

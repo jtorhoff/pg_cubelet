@@ -29,10 +29,13 @@ fn shared_index(table: &str) -> pg_sys::Oid {
     am_format_oid(&format!("{table}_idx"))
 }
 
+/// [`directory_contents`], by entry.
+type DirectoryContents = Vec<(Vec<u32>, Vec<u32>, u32, u32)>;
+
 /// Everything a directory says of its entries, floats by bits.
 fn directory_contents(
     directory: &crate::engine::cache::Directory
-) -> Vec<(Vec<u32>, Vec<u32>, u32, u32)> {
+) -> DirectoryContents {
     let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect();
 
     (0..directory.n_entries())
@@ -206,12 +209,13 @@ fn a_shared_directory_ranks_by_its_groups() {
 }
 
 /// A directory that changes while it is read is read again: others
-/// find the new one only, and the segment begun is given back.
+/// find the new one only, and the segment begun is given back before
+/// the wait for the changes to end.
 #[pg_test]
 fn a_directory_that_changes_while_it_is_read_is_not_shared() {
     use crate::engine::{
         metapage,
-        scan::{TEST_DIRECTORY_READ, cached_directory},
+        scan::{TEST_DIRECTORY_READ, TEST_NAP, cached_directory},
         shared::test_slots,
     };
 
@@ -227,9 +231,17 @@ fn a_directory_that_changes_while_it_is_read_is_not_shared() {
         assert_eq!(filling, [(meta.generation, 1, false)]);
         metapage::test_bump_generation(index);
     })));
+    let napped = std::rc::Rc::new(std::cell::Cell::new(false));
+    let naps = napped.clone();
+    TEST_NAP.set(Some(Box::new(move || {
+        let open = open_index_oid(oid);
+        assert_eq!(test_slots(open.index()), []);
+        naps.set(true);
+    })));
 
     let directory = cached_directory(index, &meta);
 
+    assert!(napped.get());
     assert_eq!(test_slots(index), [(meta.generation + 1, 1, true)]);
     assert_eq!(directory.n_entries(), 200);
 }
@@ -412,6 +424,362 @@ fn a_new_generation_is_shared_beside_the_one_a_scan_holds() {
     assert_eq!(contents, directory_contents(&old));
     drop(old);
     assert_eq!(test_slots(index), [(moved.generation, 1, true)]);
+}
+
+/// [`directory_contents`], the groups, and the order and distances of
+/// a cosine search, which go by the norms.
+fn directory_says(
+    directory: &crate::engine::cache::Directory
+) -> (DirectoryContents, Vec<usize>, Vec<(usize, u32)>) {
+    let ranked = directory
+        .ranked(
+            crate::engine::metric::Metric::Cosine,
+            directory.centroid(0),
+        )
+        .into_iter()
+        .map(|(entry, distance)| (entry, distance.to_bits()))
+        .collect();
+
+    (
+        directory_contents(directory),
+        directory.group_sizes(),
+        ranked,
+    )
+}
+
+/// A session that waits while a VACUUM splits lists and groups them
+/// anew takes the directory shared meanwhile, though outdated since:
+/// whole, of its own shape and generation. It gave its old one's
+/// memory up for that, and copies from what it got the next time.
+#[pg_test]
+fn a_waiting_session_takes_a_directory_outdated_since() {
+    use crate::engine::{
+        metapage,
+        scan::{
+            TEST_LOAD_BUSY, TEST_NAP, TEST_ROTATED, cached_directory,
+        },
+        shared::test_slots,
+    };
+
+    install_am_opclasses();
+    let table = "shared_since";
+    let oid = shared_index(table);
+    split_insert_into(table, oid, 0, 10_000, 200);
+    let open = open_index_oid(oid);
+    let index = open.index();
+    cached_directory(index, &metapage::read(index));
+    metapage::test_bump_generation(index);
+    let asked = metapage::read(index);
+    let held = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let hold = held.clone();
+    TEST_LOAD_BUSY.set(true);
+    TEST_NAP.set(Some(Box::new(move || {
+        let open = open_index_oid(oid);
+        let index = open.index();
+        assert_eq!(test_slots(index), [], "its old one given up");
+        TEST_LOAD_BUSY.set(false);
+        metapage::test_bump_generation(index);
+        let now = metapage::read(index);
+        hold.replace(Some(cached_directory(index, &now)));
+        let done = regroup_from(200, oid, false);
+        assert!(done.splits > 0, "{done:?}");
+        assert!(done.regrouped.is_some(), "{done:?}");
+        // Only the one held is left, as another session's would be.
+        index.invalidate_relcache();
+        crate::pg::command_counter_increment();
+        assert_eq!(test_slots(index).len(), 1);
+        TEST_LOAD_BUSY.set(true);
+    })));
+
+    let got = cached_directory(index, &asked);
+
+    TEST_LOAD_BUSY.set(false);
+    let held = held.take().expect("the session napped");
+    let now = metapage::read(index);
+    let generation = got.chain(0).generation;
+    assert_eq!(generation, held.chain(0).generation);
+    assert_eq!(generation, asked.generation + 1);
+    assert!(now.generation > generation, "outdated");
+    assert_eq!(got.n_entries(), asked.n_lists as usize);
+    assert!(now.n_lists > asked.n_lists, "premise");
+    assert_eq!(got.group_sizes().len(), asked.n_groups as usize);
+    assert_ne!(now.n_groups, asked.n_groups, "premise");
+    assert_eq!(got.centroid(0).as_ptr(), held.centroid(0).as_ptr());
+    assert!(directory_says(&got) == directory_says(&held));
+
+    TEST_ROTATED.set(0);
+    let new = cached_directory(index, &now);
+    assert_eq!(new.chain(0).generation, now.generation);
+    let chains = |directory: &crate::engine::cache::Directory| {
+        (0..directory.n_entries())
+            .map(|i| directory.chain_id(i))
+            .collect::<std::collections::HashSet<u32>>()
+    };
+    let split = chains(&new).difference(&chains(&got)).count();
+    assert!(split > 0, "premise");
+    assert_eq!(TEST_ROTATED.get(), split, "the rest copied");
+}
+
+/// The next generation's directory takes the entries whose lists are
+/// the same from the last one read, and is what a session without
+/// that reads, to the bit. Also where there is shared memory for one
+/// at a time only: then it is read whole.
+#[pg_test]
+fn a_new_generation_copies_what_did_not_change() {
+    use crate::engine::{
+        metapage,
+        scan::{TEST_ROTATED, cached_directory},
+        shared::{TEST_MOST, test_slots},
+    };
+
+    install_am_opclasses();
+    let open = open_index_oid(shared_index("shared_reused"));
+    let index = open.index();
+    let read = || {
+        TEST_ROTATED.set(0);
+        let directory =
+            cached_directory(index, &metapage::read(index));
+
+        (directory_says(&directory), TEST_ROTATED.get())
+    };
+    let (whole, rotated) = read();
+    assert_eq!(rotated, 200);
+    for (room, want) in [(u64::MAX, 0), (2_000_000, 200)] {
+        // One generation goes by unread.
+        metapage::test_bump_generation(index);
+        metapage::read(index);
+        metapage::test_bump_generation(index);
+        TEST_MOST.set(Some(room));
+        let (copied, rotated) = read();
+        TEST_MOST.set(None);
+
+        assert!(copied == whole, "{room}");
+        assert_eq!(rotated, want, "{room}");
+        let now = metapage::read(index).generation;
+        assert_eq!(test_slots(index), [(now, 1, true)], "{room}");
+    }
+}
+
+/// New groups put the lists in another order: each entry is copied
+/// from where it was.
+#[pg_test]
+fn new_groups_have_every_entry_copied_to_its_place() {
+    use crate::engine::{
+        metapage,
+        scan::{TEST_ROTATED, cached_directory},
+    };
+
+    install_am_opclasses();
+    let vectors = gaussian_mixture(457, 1_200, 8, 30, 2.0);
+    let case = SplitCase {
+        built: vectors.len(),
+        options: "n_lists = 60, seed = 7",
+        ..SplitCase::new("shared_regroup")
+    };
+    let oid = case.build(&vectors);
+    // Lists k-means left past the bound.
+    crate::am::test_vacuum_cleanup(oid, false);
+    let open = open_index_oid(oid);
+    let index = open.index();
+    let read = || {
+        TEST_ROTATED.set(0);
+        let directory =
+            cached_directory(index, &metapage::read(index));
+        let chains: Vec<u32> = (0..directory.n_entries())
+            .map(|i| directory.chain_id(i))
+            .collect();
+
+        (directory_says(&directory), chains, TEST_ROTATED.get())
+    };
+    let (_, before, _) = read();
+    assert!(regroup_from(60, oid, false).regrouped.is_some());
+
+    let (copied, after, rotated) = read();
+
+    assert_eq!(rotated, 0);
+    assert_ne!(after, before, "premise: another order");
+    index.invalidate_relcache();
+    crate::pg::command_counter_increment();
+    let (whole, _, rotated) = read();
+    assert_eq!(rotated, after.len(), "nothing to copy from");
+    assert!(copied == whole);
+}
+
+/// A damaged page that gives an entry another list's chain id has the
+/// centroid read from it all the same, not copied from that list's.
+#[pg_test]
+fn a_damaged_chain_id_copies_no_other_centroid() {
+    use crate::engine::{
+        metapage,
+        scan::{TEST_ROTATED, cached_directory},
+    };
+
+    install_am_opclasses();
+    let open = open_index_oid(shared_index("shared_damaged"));
+    let index = open.index();
+    let meta = metapage::read(index);
+    let old = cached_directory(index, &meta);
+    let other = old.chain_id(1);
+    crate::engine::split::test_set_entry_chain_id(
+        index, &meta, 0, other,
+    );
+    metapage::test_bump_generation(index);
+    TEST_ROTATED.set(0);
+
+    let new = cached_directory(index, &metapage::read(index));
+
+    assert_eq!(new.chain_id(0), other, "premise");
+    assert_eq!(new.centroid(0), old.centroid(0));
+    assert_ne!(new.centroid(0), old.centroid(1), "premise");
+    assert_eq!(TEST_ROTATED.get(), 1);
+}
+
+/// A read that a publish outdates stops early, and the next begins
+/// once the generation stays.
+#[pg_test]
+fn an_outdated_read_stops_and_waits_for_the_last_publish() {
+    use crate::engine::{
+        metapage,
+        scan::{
+            TEST_DIRECTORY_READ, TEST_NAP, TEST_ROTATED,
+            cached_directory,
+        },
+    };
+
+    install_am_opclasses();
+    // Not shared, so that the metapage it was given is the one read.
+    Spi::run("SET LOCAL search_path = pg_temp, public").expect("set");
+    let open = open_index_oid(shared_index("shared_stops"));
+    let index = open.index();
+    assert!(index.is_temporary(), "premise");
+    let old = metapage::read(index);
+    metapage::test_bump_generation(index);
+
+    let directory = cached_directory(index, &old);
+
+    let generation = old.generation + 1;
+    assert_eq!(directory.chain(0).generation, generation);
+    let rotated = TEST_ROTATED.replace(0);
+    assert!((200..300).contains(&rotated), "{rotated}");
+
+    index.invalidate_relcache();
+    crate::pg::command_counter_increment();
+    let oid = index.oid();
+    let bump = move || {
+        let open = open_index_oid(oid);
+        metapage::test_bump_generation(open.index());
+    };
+    TEST_DIRECTORY_READ.set(Some(Box::new(bump)));
+    TEST_NAP.set(Some(Box::new(move || {
+        bump();
+        TEST_NAP.set(Some(Box::new(bump)));
+    })));
+
+    let directory = cached_directory(index, &metapage::read(index));
+
+    assert_eq!(directory.chain(0).generation, generation + 3);
+    assert_eq!(TEST_ROTATED.get(), 400, "two reads, not three");
+}
+
+/// A session with a copy of its own, as there is no shared memory,
+/// has its next one copied from that, also once it waited for another
+/// session. Without the memory for both it gives the old one up.
+#[pg_test]
+fn a_private_directory_is_copied_from_the_last_one() {
+    use crate::engine::{
+        cache::TEST_NO_MEMORY,
+        metapage,
+        scan::{
+            TEST_LOAD_BUSY, TEST_NAP, TEST_ROTATED, cached_directory,
+        },
+        shared::{TEST_BYTES, test_slots},
+    };
+
+    install_am_opclasses();
+    let open = open_index_oid(shared_index("shared_private"));
+    let index = open.index();
+    TEST_BYTES.set(Some(1 << 60));
+    let old = directory_contents(&cached_directory(
+        index,
+        &metapage::read(index),
+    ));
+    for (busy, no_memory, want) in
+        [(false, false, 0), (true, false, 0), (false, true, 200)]
+    {
+        let case = format!("busy {busy}, no memory {no_memory}");
+        metapage::test_bump_generation(index);
+        TEST_ROTATED.set(0);
+        TEST_LOAD_BUSY.set(busy);
+        TEST_NAP.set(Some(Box::new(|| TEST_LOAD_BUSY.set(false))));
+        TEST_NO_MEMORY.set(no_memory);
+
+        let new = cached_directory(index, &metapage::read(index));
+
+        assert_eq!(TEST_NAP.take().is_none(), busy, "{case}");
+        assert!(!TEST_NO_MEMORY.get(), "{case}");
+        assert_eq!(TEST_ROTATED.get(), want, "{case}");
+        assert!(directory_contents(&new) == old, "{case}");
+        assert!(!new.is_shared(), "{case}");
+        assert_eq!(test_slots(index), [], "{case}");
+    }
+    TEST_BYTES.set(None);
+}
+
+/// VACUUM's own reads after each split rotate the new halves'
+/// centroids alone.
+#[pg_test]
+fn a_split_has_two_centroids_rotated() {
+    use crate::engine::{
+        metapage,
+        scan::{TEST_ROTATED, cached_directory},
+    };
+
+    install_am_opclasses();
+    let table = "shared_split";
+    let oid = shared_index(table);
+    split_insert_into(table, oid, 0, 10_000, 200);
+    let open = open_index_oid(oid);
+    cached_directory(open.index(), &metapage::read(open.index()));
+    TEST_ROTATED.set(0);
+
+    let done = crate::am::test_vacuum_cleanup(oid, false);
+    cached_directory(open.index(), &metapage::read(open.index()));
+
+    assert!(done.splits > 0, "{done:?}");
+    assert_eq!(TEST_ROTATED.get(), 2 * done.splits as usize);
+}
+
+/// A walk ends soon after a publish, not with the last page; one that
+/// does not watch goes on.
+#[pg_test]
+fn a_walk_ends_once_the_generation_moved() {
+    use crate::engine::{
+        chain::{Misread, Walker},
+        metapage,
+    };
+
+    install_am_opclasses();
+    let open = open_index_oid(shared_index("shared_walk"));
+    let index = open.index();
+    let meta = metapage::read(index);
+    let walk = |walker: Walker<'_>| {
+        let mut pages = 0;
+        let ended = walker.dir_pages(&meta, |_, _, _| pages += 1);
+
+        (ended, pages)
+    };
+    let (ended, all) = walk(Walker::new(index));
+    assert_eq!(ended, Ok(()));
+    assert!(all > 32, "premise: {all} pages");
+    let watching = || Walker::new(index).watching(meta.generation);
+    assert_eq!(walk(watching()), (Ok(()), all));
+
+    metapage::test_bump_generation(index);
+
+    let (ended, pages) = walk(watching());
+    assert_eq!(ended, Err(Misread::Moved));
+    assert!(pages <= 16, "{pages} pages");
+    assert_eq!(walk(Walker::new(index)), (Ok(()), all));
 }
 
 /// A `TRUNCATE` in the transaction that made the table builds in the

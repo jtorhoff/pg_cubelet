@@ -123,8 +123,8 @@ pub(crate) use self::{
 };
 #[cfg(feature = "pg_test")]
 pub(crate) use self::directory::{
-    TEST_DIRECTORY_READ, TEST_PATIENCE,
-    test_corrupt_directory_n_entries,
+    TEST_DIRECTORY_READ, TEST_LOAD_BUSY, TEST_NAP, TEST_PATIENCE,
+    TEST_ROTATED, test_corrupt_directory_n_entries,
 };
 
 use pgrx::prelude::*;
