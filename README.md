@@ -1,4 +1,4 @@
-# pg_cubelet
+# pg_cubelet <picture><source media="(prefers-color-scheme: dark)" srcset="assets/icon-dark.svg"><img src="assets/icon.svg" width=40px align="absmiddle" alt="" /></picture>
 
 [![CI](https://github.com/jtorhoff/pg_cubelet/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/jtorhoff/pg_cubelet/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
