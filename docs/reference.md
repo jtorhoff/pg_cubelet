@@ -57,6 +57,12 @@ An explicit `off`, `relaxed_order` or `strict_order` scan never stops early, and
 
 `cubelet.last_scan_stats()` reports the scan phase of the last scan in the session: `scanned` (records scored: live, and passing a pushed key), `admitted` (those that entered the candidate buffer), `blocks_skipped` (blocks that gave it none), next to `rescored` (heap fetches). The three are zero for a mode-L scan and a flat index's.
 
+### Native engine: read-ahead
+
+A scan has its candidates before it fetches the first row. It asks the operating system for their table pages up to `effective_io_concurrency` rows ahead (the tablespace's, if set; Postgres's default is 16), so the reads overlap. `0` turns it off. The [early stop](#native-engine-blocked-scan-and-error-bound-early-stop) may leave out rows already asked for, at most that many each time its bound tightens. Measured on 10M rows of `halfvec(768)` (3,163 lists, 100 rows rescored, Postgres 19 in Docker on an M1, the caches emptied first): the median query took 10 ms against 20 to 21; 64 instead of 16 gained little. With every page in shared buffers it was no slower (1.3 to 1.4 ms).
+
+It covers neither the index's own pages nor the TOAST table: on 300,000 rows of `vector(768)` stored out of line it made no measurable difference, so such a column gains only with [`STORAGE PLAIN`](#native-engine-probe-count-pool-and-storage-plain). It relies on `posix_fadvise`, which Linux has and macOS has not, and does nothing under `debug_io_direct`.
+
 ### Native engine: calibrated defaults
 
 A clustered native index picks its default probe count and rescore pool when it is built, instead of carrying constants. `CREATE INDEX` and `REINDEX` search a fixed grid for the cheapest `(nprobe, pool)` whose recall@10 reaches `target_recall` (plus a safety offset, below), keep the pair and what it measured in the index, and say what they chose:

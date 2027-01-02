@@ -54,6 +54,23 @@ fn synthetic(
     (cands, rows.iter().map(|r| r.2).collect())
 }
 
+/// [`super::rescore_progressive`] with no read-ahead.
+fn rescore_progressive(
+    cands: &[Candidate],
+    plan: &Plan,
+    prune: bool,
+    exact: &mut impl FnMut(&Candidate) -> Option<f32>,
+) -> Outcome {
+    super::rescore_progressive(
+        cands,
+        plan,
+        prune,
+        0,
+        &mut |_| panic!("no read-ahead"),
+        exact,
+    )
+}
+
 fn top_ids(
     found: &[(usize, f32)],
     k: usize,
@@ -82,6 +99,105 @@ fn the_plan_follows_the_pool_and_never_fetches_more_than_it_holds() {
             (k, floor, RESCORE_BATCH),
             "pool {cap}"
         );
+    }
+}
+
+/// Announcing changes no outcome. A row is announced once, before
+/// its fetch and at most `window` places ahead, and past the floor
+/// only once there is a bound; without pruning every row but the
+/// first is, exactly `window` places ahead.
+#[test]
+fn rows_are_announced_ahead_of_their_fetch() {
+    use std::cell::{Cell, RefCell};
+
+    let mut rng = Rng::new(7);
+    let mut stopped = false;
+    for (n, prune) in
+        [(0, true), (1, true), (150, false), (600, true)]
+    {
+        let (cands, exact) = synthetic(&mut rng, n, 0.05, 0.1);
+        let plan = Plan::for_pool(n.max(1), 100);
+        let plain =
+            rescore_progressive(&cands, &plan, prune, &mut |c| {
+                Some(exact[c.tid.0 as usize])
+            });
+        stopped |= plain.fetched.len() < n;
+        for window in [1, 16, 1_000] {
+            let announced = RefCell::new(Vec::new());
+            let at = Cell::new(None);
+            let out = super::rescore_progressive(
+                &cands,
+                &plan,
+                prune,
+                window,
+                &mut |c| {
+                    let i = c.tid.0 as usize;
+                    assert!(Some(i) > at.get(), "{i} is fetched");
+                    // No bound before the first batch is through.
+                    assert!(
+                        !prune
+                            || i < plan.floor
+                            || at.get() >= Some(plan.batch - 1),
+                        "{i} announced without a bound"
+                    );
+                    announced.borrow_mut().push(i);
+                },
+                &mut |c| {
+                    let i = c.tid.0 as usize;
+                    at.set(Some(i));
+                    let last = announced.borrow().last().copied();
+                    assert!(last.is_none_or(|a| a <= i + window));
+                    if !prune {
+                        let lead = (i + window).min(n - 1);
+                        assert_eq!(last, Some(lead), "at {i}");
+                    }
+
+                    Some(exact[i])
+                },
+            );
+            assert_eq!(out, plain, "{n}, window {window}");
+            let announced = announced.into_inner();
+            assert!(announced.is_sorted_by(|a, b| a < b));
+            if !prune {
+                assert_eq!(announced, (1..n).collect::<Vec<_>>());
+            }
+        }
+    }
+    assert!(stopped, "a walk that stops early was tried");
+}
+
+#[test]
+fn a_plain_fetch_announces_its_rows_a_window_ahead() {
+    use std::cell::RefCell;
+
+    for n in [0, 1, 2, 40] {
+        let rows: Vec<usize> = (0..n).collect();
+        for window in [0, 1, 16, 1_000] {
+            let announced = RefCell::new(Vec::new());
+            let mut fetched = Vec::new();
+            fetch_all(
+                &rows,
+                window,
+                &mut |i| announced.borrow_mut().push(i),
+                &mut |i| {
+                    let lead = (i + window).min(n - 1);
+                    let want = if window == 0 {
+                        0
+                    } else {
+                        lead
+                    };
+                    assert_eq!(announced.borrow().len(), want);
+                    fetched.push(i);
+                },
+            );
+            assert_eq!(fetched, rows);
+            let announced = announced.into_inner();
+            if window > 0 && n > 0 {
+                assert_eq!(announced, rows[1..]);
+            } else {
+                assert!(announced.is_empty());
+            }
+        }
     }
 }
 

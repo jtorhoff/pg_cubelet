@@ -1887,3 +1887,128 @@ fn native_block_wide_codes_use_narrower_blocks() {
         }
     }
 }
+
+/// The rows read-ahead took so far, in this backend
+/// (`heap::TEST_READ_AHEAD`).
+fn read_ahead_rows() -> u64 {
+    crate::engine::heap::TEST_READ_AHEAD
+        .load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Every scan asks for the pages of the rows it will rescore, all
+/// but the first row's, and for none with
+/// `effective_io_concurrency` at 0, the tablespace's before the
+/// session's. The answers are the same.
+#[pg_test]
+fn a_scan_reads_ahead_in_the_table() {
+    install_am_opclasses();
+    let table = "read_ahead";
+    halfvec_table(table, 32, 2_000);
+    // `off` rescores its whole pool: none is asked for in vain.
+    set_iterative_scan("off");
+    for (threshold, mode) in [(10_000, "l"), (100, "h"), (100, "l")] {
+        Spi::run(&format_sql(
+            "CREATE INDEX read_ahead_idx ON %I USING cubelet \
+             (embedding vector_l2_ops, tenant) WITH \
+             (small_n_threshold = %L, seed = 9)",
+            &[&table, &threshold],
+        ))
+        .expect("create index");
+        Spi::run(&format_sql(
+            "SET cubelet.force_scan_mode = %L",
+            &[&mode],
+        ))
+        .expect("force the mode");
+        for filtered in [false, true] {
+            let case = format!("{threshold}, {mode}, {filtered}");
+            let scan = || {
+                let before = read_ahead_rows();
+                let ids = if filtered {
+                    let sql = tenant_nearest_sql(
+                        table,
+                        "embedding",
+                        "<->",
+                        97,
+                    );
+                    on_path(false, || rq_ids(&sql))
+                } else {
+                    nearest_by(
+                        table,
+                        "embedding",
+                        "<->",
+                        97,
+                        10,
+                        false,
+                    )
+                };
+                assert_eq!(ids.len(), 10, "{case}");
+
+                (
+                    ids,
+                    read_ahead_rows() - before,
+                    scan_stats().rescored,
+                )
+            };
+            Spi::run("SET effective_io_concurrency = 0")
+                .expect("no read-ahead");
+            let (plain, none, _) = scan();
+            assert_eq!(none, 0, "{case}");
+            Spi::run("SET effective_io_concurrency = 16")
+                .expect("read ahead");
+            let (ids, ahead, rescored) = scan();
+            assert_eq!(ids, plain, "{case}");
+            assert!(rescored >= 100, "{case}: {rescored}");
+            assert_eq!(ahead, rescored as u64 - 1, "{case}");
+            Spi::run(
+                "ALTER TABLESPACE pg_default SET \
+                 (effective_io_concurrency = 0)",
+            )
+            .expect("none in the tablespace");
+            assert_eq!(scan().1, 0, "{case}: the tablespace's");
+            Spi::run(
+                "ALTER TABLESPACE pg_default RESET \
+                 (effective_io_concurrency)",
+            )
+            .expect("reset the tablespace");
+        }
+        Spi::run("DROP INDEX read_ahead_idx").expect("drop index");
+    }
+}
+
+/// A row past the table's end, as a corrupt index names one, is not
+/// asked for and raises nothing: `PrefetchBuffer` would for a block
+/// in a segment file that is not there.
+#[pg_test]
+fn read_ahead_leaves_out_a_row_past_the_tables_end() {
+    use crate::engine::heap::{OpenTable, tid_of};
+
+    install_am_opclasses();
+    halfvec_table("ahead_end", 32, 500);
+    Spi::run(
+        "CREATE INDEX ahead_end_idx ON ahead_end USING cubelet \
+         (embedding vector_l2_ops)",
+    )
+    .expect("create index");
+    Spi::run("SET effective_io_concurrency = 16")
+        .expect("read ahead");
+    let n_blocks = Spi::get_one::<i64>(
+        "SELECT pg_relation_size('ahead_end') / \
+         current_setting('block_size')::BIGINT",
+    )
+    .expect("size")
+    .expect("a size") as u32;
+    let open =
+        OpenTable::of_index_if_free(am_format_oid("ahead_end_idx"))
+            .expect("the table is free");
+    let mut ahead = open.heap().read_ahead();
+    for (block, want) in [
+        (n_blocks - 1, 1),
+        (n_blocks, 0),
+        (u32::MAX - 1, 0),
+        (pg_sys::InvalidBlockNumber, 0),
+    ] {
+        let before = read_ahead_rows();
+        ahead.prefetch(tid_of((block, 1)));
+        assert_eq!(read_ahead_rows() - before, want, "{block}");
+    }
+}
