@@ -969,6 +969,15 @@ pub(crate) fn try_lock_relation(
     unsafe { pg_sys::ConditionalLockRelationOid(relid, lock) }
 }
 
+/// Gives back `lock` on `relid`, which [`try_lock_relation`] took.
+pub(crate) fn unlock_relation(
+    relid: pg_sys::Oid,
+    lock: pg_sys::LOCKMODE,
+) {
+    // SAFETY: a lock-manager call by OID.
+    unsafe { pg_sys::UnlockRelationOid(relid, lock) }
+}
+
 /// Takes `lock` on `relid`, waiting for it (to the end of the
 /// transaction).
 pub(crate) fn lock_relation(

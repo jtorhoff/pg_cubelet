@@ -54,6 +54,16 @@ impl OpenTable {
         index: pg_sys::Oid
     ) -> Option<Self> {
         let table = crate::pg::find_index_table(index)?;
+
+        Self::open_if_free(table, index)
+    }
+
+    /// Opens `table`, of index `index`, which may have been dropped
+    /// since it was looked up.
+    pub(crate) fn open_if_free(
+        table: pg_sys::Oid,
+        index: pg_sys::Oid,
+    ) -> Option<Self> {
         if !crate::pg::try_lock_relation(table, ACCESS_SHARE) {
             return None;
         }
@@ -66,7 +76,14 @@ impl OpenTable {
             )
         };
 
-        (!rel.is_null()).then_some(OpenTable { rel, index })
+        if rel.is_null() {
+            crate::pg::unlock_relation(table, ACCESS_SHARE);
+
+            return None;
+        }
+
+        // Made only now: its drop closes `rel`.
+        Some(OpenTable { rel, index })
     }
 
     pub(crate) fn owner(&self) -> pg_sys::Oid {
