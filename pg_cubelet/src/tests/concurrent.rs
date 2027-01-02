@@ -3981,6 +3981,42 @@ fn a_rebuild_drops_the_copy_the_last_one_left_first() {
     drop_scratch(db);
 }
 
+/// The drop before a rebuild waits for a build on the table without
+/// a snapshot: a client's `REINDEX CONCURRENTLY`, which would wait
+/// that out, could end with a deadlock.
+#[pg_test]
+fn a_drop_before_a_rebuild_waits_without_a_snapshot() {
+    let db = "cubelet_worker_bare_wait";
+    let conninfo = new_schedule(db);
+    dblink_exec(&conninfo, &owe_sql("ric_idx"));
+    invalid_index(&conninfo, "ric_idx_ccnew", RIC_IDX);
+    hold(
+        &conninfo,
+        &["BEGIN", "LOCK TABLE ric IN SHARE UPDATE EXCLUSIVE MODE"],
+    );
+    let (worker, pid) = start_round(db);
+    wait_until(&conninfo, WAITING_FOR_A_LOCK, &[&pid]);
+    let snapshots = dblink_i64(
+        &conninfo,
+        &format_sql(
+            r#"
+                SELECT COUNT(*)
+                FROM pg_stat_activity
+                WHERE
+                    pid = %L
+                    AND backend_xmin IS NOT NULL
+            "#,
+            &[&pid],
+        ),
+    );
+    release();
+    worker.wait_for_shutdown().expect("the round ended");
+    assert_eq!(snapshots, 0, "it waits with a snapshot");
+    assert_eq!(invalid_indexes(&conninfo), 0, "dropped");
+    assert_eq!(rebuilt_schedule(&conninfo), 1, "then rebuilt");
+    drop_scratch(db);
+}
+
 /// The drop of a failed rebuild's copy waits for every transaction
 /// on the table, but 5 s at most, however long the database's
 /// `lock_timeout` lets the rebuild wait: one left open does not hold

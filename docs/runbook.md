@@ -377,11 +377,12 @@ rebuild, room for two copies of the index while it runs, and waits for other tra
 ([below](#how-long-a-rebuild-waits)). It
 swaps in an index with a new oid and moves the schedule to it. A failed rebuild drops the invalid
 copy it left (`<index>_ccnew`, or `<index>_ccold` if it failed after its swap) and counts as a failed
-attempt; while another session builds, vacuums or analyzes the table, the copy is left to a later round. An index
+attempt; while another session builds, vacuums, analyzes or alters the table, or waits to, the copy is left to a
+later round. An index
 renamed, or whose schema is, between its check and its rebuild is not rebuilt, a failed attempt that waits as one
 that gave up on a lock does. A shutdown or `pg_terminate_backend` ends a rebuild at its next interrupt check, leaving its
 copy. With `auto_maintain` on, each round then drops any invalid `_ccnew` or `_ccold` of a scheduled
-index's definition, unless another session builds, vacuums or analyzes its table; the next rebuild of an index drops
+index's definition, unless the table is locked in that way (the server log says so); the next rebuild of an index drops
 its copy first in any case. A drop waits at most 5 s for a
 transaction on the table to end and is otherwise retried the next round, which stops dropping after
 three failures. A manual `REINDEX INDEX CONCURRENTLY` also moves the schedule, except when the table

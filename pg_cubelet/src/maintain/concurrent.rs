@@ -8,8 +8,8 @@
 //!
 //! A failed rebuild leaves its copy behind, invalid but still
 //! written to: [`rebuild_all`] drops it, or every retry would add
-//! one; while another session builds, vacuums or analyzes the table
-//! it is left to a later round.
+//! one; while another session has a lock on the table in its way
+//! (a build, a VACUUM) it is left to a later round.
 //! [`drop_copies`] drops any other dead copy of a scheduled index (a
 //! shutdown's, a client's) after each round's rebuilds.
 
@@ -27,11 +27,8 @@ use super::{
 };
 use crate::{
     guard::{self, Caught},
-    pg::DbText,
-    worker::{
-        limit_lock_waits,
-        top_level::{run_top_level, run_top_level_if},
-    },
+    pg::{self, DbText},
+    worker::{limit_lock_waits, top_level::run_top_level_if},
 };
 
 /// Rebuilds the indexes of `due`, those that failed before last, up
@@ -124,10 +121,9 @@ pub(crate) fn all_dead() -> Vec<DeadCopy> {
 
 /// Drops the copies `dead`, each waiting at most
 /// [`DROP_LOCK_WAIT_MS`] for a lock. A failed drop is a WARNING,
-/// retried next round, and skips its table's other copies. One whose
-/// table another session builds, vacuums or analyzes is left to a
-/// later round: see [`leftovers::may_be_building`]. Call it outside
-/// a transaction.
+/// retried next round, and skips its table's other copies. One that
+/// [`drop_if_free`] passes over is left to a later round. Call it
+/// outside a transaction.
 pub(crate) fn drop_copies(dead: Vec<DeadCopy>) {
     if dead.is_empty() {
         return;
@@ -145,23 +141,50 @@ fn drop_each(dead: Vec<DeadCopy>) {
             continue;
         }
         let drop = copy.statement();
-        // The drop's own lock, which it must not wait for.
-        let dropped = run_top_level_if(drop, copy.owner(), || {
-            crate::pg::try_lock_relation(
-                copy.table(),
-                pg_sys::ShareUpdateExclusiveLock as pg_sys::LOCKMODE,
-            )
-        });
-        if let Err(e) = dropped {
-            warning!(
-                "pg_cubelet: dropping a dead index copy failed: {}; \
-                 the next round retries, or {}",
-                e.message,
+        match drop_if_free(drop, copy.owner(), copy.table()) {
+            Ok(true) => {}
+            Ok(false) => log!(
+                "pg_cubelet: a dead index copy is left to the next \
+                 round, as {LOCKED}; or {}",
                 by_hand(drop)
-            );
-            failed.push(copy.table());
+            ),
+            Err(e) => {
+                warning!(
+                    "pg_cubelet: dropping a dead index copy failed: \
+                     {}; the next round retries, or {}",
+                    e.message,
+                    by_hand(drop)
+                );
+                failed.push(copy.table());
+            }
         }
     }
+}
+
+/// The lock of a `DROP INDEX CONCURRENTLY` on its table, which a
+/// build, a VACUUM and an ANALYZE take too. The statement would wait
+/// for it with a snapshot, which a client's `REINDEX CONCURRENTLY`
+/// that has the lock waits out in turn: a deadlock, which may end
+/// the client's. So each drop here takes it first.
+const DROP_LOCK: pg_sys::LOCKMODE =
+    pg_sys::ShareUpdateExclusiveLock as pg_sys::LOCKMODE;
+
+/// Why [`drop_if_free`] did not run.
+const LOCKED: &str = "another session has, or waits for, a lock on \
+                      the table that is in the way of the drop (a \
+                      build's, a VACUUM's or an ALTER TABLE's, say)";
+
+/// Runs `drop`, of a copy on `table`, as `owner`, if no other
+/// session has, or waits for, a lock that conflicts with its
+/// [`DROP_LOCK`]. Whether it ran.
+fn drop_if_free(
+    drop: &DbText,
+    owner: pg_sys::Oid,
+    table: pg_sys::Oid,
+) -> Result<bool, Caught> {
+    run_top_level_if(drop, owner, || {
+        pg::try_lock_relation(table, DROP_LOCK)
+    })
 }
 
 /// How to run `drop`: with a name that is not UTF-8 it would show
@@ -267,7 +290,7 @@ fn rebuild(due: Due) -> Ended {
 /// Drops the `copies` an earlier rebuild of an index left before the
 /// next one: what keeps one from its drop is likely in the way of
 /// the rebuild too, and each that fails would leave another copy as
-/// large as the index.
+/// large as the index. So it waits for the [`DROP_LOCK`].
 fn drop_first(copies: &[DeadCopy]) -> Result<(), Failure> {
     if copies.is_empty() {
         return Ok(());
@@ -275,7 +298,12 @@ fn drop_first(copies: &[DeadCopy]) -> Result<(), Failure> {
 
     with_lock_timeout(DROP_LOCK_WAIT_MS, true, || {
         copies.iter().try_for_each(|copy| {
-            run_top_level(copy.statement(), copy.owner())
+            run_top_level_if(copy.statement(), copy.owner(), || {
+                pg::lock_relation(copy.table(), DROP_LOCK);
+
+                true
+            })
+            .map(|_| ())
         })
     })
     .map_err(|caught| Failure {
@@ -349,23 +377,8 @@ fn drop_leftovers(
     due: &Due,
     message: &mut String,
 ) {
-    let drops = match bookkeeping(due, || {
-        let drops = leftovers::leftovers(due);
-        let wait = !drops.is_empty()
-            && leftovers::may_be_building(due.table_relid);
-
-        (drops, wait)
-    }) {
-        Ok((_, true)) => {
-            message.push_str(
-                "; its leftover copy is for a later round to drop, \
-                 as a build, a VACUUM or an ANALYZE runs on the \
-                 table",
-            );
-
-            return;
-        }
-        Ok((drops, false)) => drops,
+    let drops = match bookkeeping(due, || leftovers::leftovers(due)) {
+        Ok(drops) => drops,
         Err(e) => {
             message.push_str(&format!(
                 "; looking up its leftover copy failed: {}",
@@ -376,17 +389,28 @@ fn drop_leftovers(
         }
     };
     for drop in drops {
-        if let Err(e) = run_top_level(&drop, due.owner()) {
-            warning!(
-                "pg_cubelet: the failed rebuild's copy is left: {}; \
-                 a later round drops it, or {}",
-                e.message,
-                by_hand(&drop)
-            );
-            message.push_str(&format!(
-                "; dropping its leftover copy failed: {}",
-                e.message
-            ));
+        match drop_if_free(&drop, due.owner(), due.table_relid) {
+            Ok(true) => {}
+            Ok(false) => {
+                message.push_str(&format!(
+                    "; its leftover copy is for a later round to \
+                     drop, as {LOCKED}"
+                ));
+
+                return;
+            }
+            Err(e) => {
+                warning!(
+                    "pg_cubelet: the failed rebuild's copy is left: \
+                     {}; a later round drops it, or {}",
+                    e.message,
+                    by_hand(&drop)
+                );
+                message.push_str(&format!(
+                    "; dropping its leftover copy failed: {}",
+                    e.message
+                ));
+            }
         }
     }
 }

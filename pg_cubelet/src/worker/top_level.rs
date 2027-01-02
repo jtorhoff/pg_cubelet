@@ -16,14 +16,8 @@ use crate::{
 /// outside a transaction block, so `CONCURRENTLY` works and event
 /// triggers fire. Call it outside a transaction. An ERROR comes
 /// back as `Err`, its transaction aborted.
-pub(crate) fn run_top_level(
-    sql: &DbText,
-    role: pg_sys::Oid,
-) -> Result<(), Caught> {
-    run_top_level_if(sql, role, || true).map(|_| ())
-}
-
-/// [`run_top_level`] if `ready`, which runs as the worker in the
+///
+/// It runs if `ready` says so, which runs as the worker in the
 /// statement's first transaction: what it locks, the statement finds
 /// so. It has no snapshot yet. Whether the statement ran.
 pub(crate) fn run_top_level_if(
