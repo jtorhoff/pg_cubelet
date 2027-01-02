@@ -11,6 +11,9 @@ pg_pinecone's history.
 - **`cubelet.maintenance_status()` shows an index's row counts only to a role that may `SELECT` from its table**, as
   `cubelet.index_drift()` does; to others they are `NULL`. `cubelet.doctor()` no longer tells such a role that the
   table's flat index outgrew its threshold.
+- **`cubelet.schedule_maintenance()` and `cubelet.maintenance_status()` use no operator or type from the caller's
+  `search_path`**, where another role could have planted one to run as the caller; nor do `cubelet.index_overread()` and
+  `cubelet.recalibrate()` when they refuse a caller who does not own the table.
 - **Fixed: one index that could not be read made `cubelet.maintenance_status()` fail for all.** Its counts are now
   `NULL`, with a WARNING.
 - **Fixed: an unexpected error in the check of one index ended the maintenance worker**, and the next one began with the

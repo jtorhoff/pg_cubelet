@@ -754,11 +754,11 @@ fn a_sweep_stops_at_a_page_of_another_chain() {
     assert_sql_error(&error, "XX002", &["not of chain"]);
 }
 
-/// The maintenance functions run no operator on the caller's
+/// The maintenance functions use no operator or type on the caller's
 /// `search_path` either, though it names `pg_catalog` last; nor does
 /// the refusal of a caller who does not own the table.
 #[pg_test]
-fn maintenance_runs_no_operator_on_the_callers_search_path() {
+fn maintenance_uses_nothing_on_the_callers_search_path() {
     am_format_native("maint_path", false);
     plant_operators();
     run_sql(
@@ -777,6 +777,17 @@ fn maintenance_runs_no_operator_on_the_callers_search_path() {
                 FUNCTION = planted_equal
             );
 
+            CREATE FUNCTION planted_check() RETURNS BOOLEAN
+                LANGUAGE plpgsql
+                AS $$
+            BEGIN
+                RAISE EXCEPTION 'a planted type was used';
+            END
+            $$;
+
+            CREATE DOMAIN regrole AS pg_catalog.REGROLE
+                CHECK (planted_check());
+
             CREATE ROLE maint_path_other;
 
             GRANT USAGE ON SCHEMA cubelet TO maint_path_other;
@@ -784,8 +795,13 @@ fn maintenance_runs_no_operator_on_the_callers_search_path() {
             SET LOCAL search_path = public, pg_catalog
         "#,
     );
-    let planted = sql_error("SELECT 1::OID = 1::OID");
-    assert!(planted.message.contains("planted"), "premise");
+    for sql in ["SELECT 1::OID = 1::OID", "SELECT 10::OID::REGROLE"] {
+        let planted = sql_error(sql);
+        assert!(
+            planted.message.contains("planted"),
+            "premise: {sql}"
+        );
+    }
 
     run_sql("SELECT cubelet.schedule_maintenance('maint_path_idx')");
     run_sql("SELECT * FROM cubelet.maintenance_status()");
