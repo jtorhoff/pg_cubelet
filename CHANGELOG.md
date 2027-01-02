@@ -10,11 +10,6 @@ pg_pinecone's history.
   `halfvec(768)` with empty caches the median query took 10 ms, not 20 to 21 (M1, Docker); with the pages cached it is
   no slower. Vectors in the TOAST table gain nothing measurable. See
   [Read-ahead](docs/reference.md#native-engine-read-ahead).
-- **Fixed: a query without a `LIMIT` could silently lose rows.** An `ORDER BY` distance that reads every row got the
-  index scan, which ends at `cubelet.max_scan_tuples` rows: 20,000 of 60,000 came back from `SELECT .. ORDER BY` and
-  from `rank() OVER (ORDER BY ..)`. The planner now sorts for such a query, and for one with a `LIMIT` that something
-  reads every row for, such as `count(*) OVER ()` or a sort by another column above a window. A `LIMIT` otherwise, a
-  cursor and `enable_seqscan = off` keep the index. See [Iterative scan](docs/reference.md#iterative-scan).
 - **Fixed: a table's owner could hang the maintenance worker.** It rebuilt an index by its name, so an index on a
   function of the owner's, given that name while the rebuild waited for a lock, ran the function in the worker, without
   a time limit. The worker now checks the name under locks that keep it. An index renamed meanwhile is not rebuilt: that
@@ -29,7 +24,8 @@ pg_pinecone's history.
 - **A cancel stops a build during k-means' first batch**, at the next of its 10 iterations. It waited for all of
   them, minutes with tens of thousands of lists.
 - **Fixed: the worker, dropping the copy of its failed rebuild, could end a client's `REINDEX CONCURRENTLY` that had
-  waited for it with a deadlock.** It leaves the copy to a later round while another session builds on the table.
+  waited for it with a deadlock.** It leaves the copy to a later round while another session builds, vacuums
+  or analyzes the table.
 - **Fixed: a build with `calibration_queries` showed no progress once it had read the queries**, so the worker took
   a client's running `REINDEX CONCURRENTLY` of such an index for one that had died: each round tried to drop its
   copy, waited for its lock and warned. Reading the queries ended the build's report in
@@ -366,9 +362,9 @@ pg_pinecone's history.
   the sample. The draw takes at most a quarter of the setting, 24 bytes a sample row (700,000 rows at 64
   MB, 2.8M at 256 MB), and a NOTICE names the setting that draws the whole sample, or that holds a least
   batch of 10 rows a list where that is over it. A table of up to 160,000 rows whose sample fit the memory
-  builds the index it did. A cancel is taken between batches, and between the first one's iterations. A table counted from random blocks that hold
-  fewer live rows than the sample asks (wide rows a block holds few of, as a `STORAGE PLAIN` column's)
-  trains on the rows counted, and a NOTICE says how many. No reindex: a rebuilt index of a larger table
+  builds the index it did. A cancel is taken between batches. A table counted from random blocks that hold fewer
+  live rows than the sample asks (wide rows a block holds few of, as a `STORAGE PLAIN` column's) trains on the rows
+  counted, and a NOTICE says how many. No reindex: a rebuilt index of a larger table
   gets the new centroids.
 - **A cosine index normalizes rows, queries and centroids on the SIMD paths**, and leaves a vector that is
   a unit vector already (its squared norm within 1e-6 of 1) as it is: pre-normalized embeddings are encoded
@@ -518,8 +514,8 @@ pg_pinecone's history.
 - **A shutdown or `pg_terminate_backend` ends the worker's REINDEX** at its next interrupt check, aborting
   it; it used to wait until the rebuild finished. With `auto_maintain` on, the next round drops the invalid
   `<index>_ccnew` or `<index>_ccold` an interrupted or failed `REINDEX CONCURRENTLY` of a scheduled index
-  left, whoever ran it, unless an index build is running on the table. A drop waits at most 5 s for a
-  lock, then is retried the next round.
+  left, whoever ran it, unless another session builds, vacuums or analyzes the table. A drop waits at
+  most 5 s for a lock, then is retried the next round.
 - **The k-means sample is drawn in memory proportional to its size** (24 bytes a sample row), not 8 bytes a
   table row (800 MB at 100M rows). A given `seed` now trains on different rows than pg_pinecone's.
 - **`halfvec` columns.** `halfvec_cosine_ops`, `halfvec_l2_ops` and `halfvec_ip_ops` index pgvector's
