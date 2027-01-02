@@ -264,10 +264,11 @@ pub(super) fn is_building(index: pg_sys::Oid) -> bool {
 
 /// Whether another session holds, or waits for, the lock on `table`
 /// of a `REINDEX CONCURRENTLY` or `CREATE INDEX CONCURRENTLY` (a
-/// VACUUM's too). A `DROP INDEX CONCURRENTLY` would wait for it with
-/// a snapshot that the build waits out in turn: a deadlock, which
-/// may end the build. Unlike [`is_building`], it finds one that only
-/// waited for the worker's lock and reports no progress yet.
+/// VACUUM's and an ANALYZE's too). A `DROP INDEX CONCURRENTLY` would
+/// wait for it with a snapshot that the build waits out in turn: a
+/// deadlock, which may end the build. Unlike [`is_building`], it
+/// finds one that only waited for the worker's lock and reports no
+/// progress yet.
 pub(super) fn may_be_building(table: pg_sys::Oid) -> bool {
     Spi::get_one_with_args::<bool>(
         r#"

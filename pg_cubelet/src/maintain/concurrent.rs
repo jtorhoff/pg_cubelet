@@ -8,7 +8,8 @@
 //!
 //! A failed rebuild leaves its copy behind, invalid but still
 //! written to: [`rebuild_all`] drops it, or every retry would add
-//! one; beside another build on the table a later round does.
+//! one; while another session builds, vacuums or analyzes the table
+//! it is left to a later round.
 //! [`drop_copies`] drops any other dead copy of a scheduled index (a
 //! shutdown's, a client's) after each round's rebuilds.
 
@@ -123,8 +124,10 @@ pub(crate) fn all_dead() -> Vec<DeadCopy> {
 
 /// Drops the copies `dead`, each waiting at most
 /// [`DROP_LOCK_WAIT_MS`] for a lock. A failed drop is a WARNING,
-/// retried next round, and skips its table's other copies. Call it
-/// outside a transaction.
+/// retried next round, and skips its table's other copies. One whose
+/// table another session builds, vacuums or analyzes is left to a
+/// later round: see [`leftovers::may_be_building`]. Call it outside
+/// a transaction.
 pub(crate) fn drop_copies(dead: Vec<DeadCopy>) {
     if dead.is_empty() {
         return;
@@ -142,7 +145,14 @@ fn drop_each(dead: Vec<DeadCopy>) {
             continue;
         }
         let drop = copy.statement();
-        if let Err(e) = run_top_level(drop, copy.owner()) {
+        // The drop's own lock, which it must not wait for.
+        let dropped = run_top_level_if(drop, copy.owner(), || {
+            crate::pg::try_lock_relation(
+                copy.table(),
+                pg_sys::ShareUpdateExclusiveLock as pg_sys::LOCKMODE,
+            )
+        });
+        if let Err(e) = dropped {
             warning!(
                 "pg_cubelet: dropping a dead index copy failed: {}; \
                  the next round retries, or {}",
@@ -349,7 +359,8 @@ fn drop_leftovers(
         Ok((_, true)) => {
             message.push_str(
                 "; its leftover copy is for a later round to drop, \
-                 as a build or a VACUUM runs on the table",
+                 as a build, a VACUUM or an ANALYZE runs on the \
+                 table",
             );
 
             return;

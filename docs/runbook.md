@@ -96,51 +96,6 @@ SELECT * FROM cubelet.worker_version();   -- compiled | installed | idle
 `cubelet.doctor()` reports it as a `version` warning, so check one of them after every upgrade. Only the worker has this guard; every other `cubelet.*` call runs the library its session
 loaded against whatever catalog is installed.
 
-## A search sorts the table instead of using the index
-
-`EXPLAIN` shows a `Sort` over a `Seq Scan` for a query that orders by distance. Most often Postgres cannot tell that
-the query stops early: it has no `LIMIT`, or one that does not reach the part that orders by distance.
-
-```sql
-SELECT id FROM items ORDER BY embedding <-> $1;            -- sorts the table
-SELECT id FROM items ORDER BY embedding <-> $1 LIMIT 10;   -- uses the index
-```
-
-That is on purpose. A scan of the index ends after `cubelet.max_scan_tuples` rows (20,000 by default), so without a
-`LIMIT` it would leave rows out and not say so. The sort returns every row, in exact order, but it reads every row the
-`WHERE` passes, so it gets slower as the table grows.
-
-**Put the `LIMIT` where the distance is ordered.** Postgres hands none down into a CTE it materializes, nor through a
-join, a sort or an aggregate:
-
-```sql
--- Sorts the table: the LIMIT is outside.
-WITH near AS MATERIALIZED (
-    SELECT id, embedding <-> $1 AS d FROM items ORDER BY d
-)
-SELECT * FROM near WHERE d < 0.5 LIMIT 10;
-
--- Uses the index.
-WITH near AS MATERIALIZED (
-    SELECT id, embedding <-> $1 AS d FROM items ORDER BY d LIMIT 100
-)
-SELECT * FROM near WHERE d < 0.5 LIMIT 10;
-```
-
-The two are not the same query: a filter outside sees only the rows the inner `LIMIT` lets through, so leave it some
-room, as the 100 does here. For a join, take the nearest rows in a subquery with its own `LIMIT` and join those.
-
-**A total beside the page** (`count(*) OVER ()` with a `LIMIT`) needs every row too, so it sorts the table. Run the
-count as a query of its own, and the page uses the index.
-
-**If every row is what you want**, the sort is the right plan. `SET enable_seqscan = off` forces the index, but the
-scan is cut at the cap as before, and past its first batch the rows are in order only batch by batch. Setting
-`cubelet.max_scan_tuples` to at least the table's rows lifts the cap, but the sort will rarely be slower. A cursor uses the index, as it may stop at any row, and is cut the same way if you read it to
-its end. The [reference](reference.md#iterative-scan) lists which queries count as stopping early.
-
-If a plain `ORDER BY .. LIMIT 10` does not use the index either, this is not the reason: run `cubelet.doctor()`, and
-see that the operator matches the index's operator class. On a small table the sort is simply cheaper.
-
 ## Index maintenance
 
 A pg_cubelet index (`CREATE INDEX ... USING cubelet (col vector_l2_ops)`, or `cubelet.create_index`)
@@ -422,11 +377,12 @@ rebuild, room for two copies of the index while it runs, and waits for other tra
 ([below](#how-long-a-rebuild-waits)). It
 swaps in an index with a new oid and moves the schedule to it. A failed rebuild drops the invalid
 copy it left (`<index>_ccnew`, or `<index>_ccold` if it failed after its swap) and counts as a failed
-attempt; while another session builds or vacuums on the table, the copy is left to a later round. An index
+attempt; while another session builds, vacuums or analyzes the table, the copy is left to a later round. An index
 renamed, or whose schema is, between its check and its rebuild is not rebuilt, a failed attempt that waits as one
 that gave up on a lock does. A shutdown or `pg_terminate_backend` ends a rebuild at its next interrupt check, leaving its
 copy. With `auto_maintain` on, each round then drops any invalid `_ccnew` or `_ccold` of a scheduled
-index's definition, unless an index build is running on the table. A drop waits at most 5 s for a
+index's definition, unless another session builds, vacuums or analyzes its table; the next rebuild of an index drops
+its copy first in any case. A drop waits at most 5 s for a
 transaction on the table to end and is otherwise retried the next round, which stops dropping after
 three failures. A manual `REINDEX INDEX CONCURRENTLY` also moves the schedule, except when the table
 has two pg_cubelet indexes of the same definition (access method, columns, operator classes,

@@ -5248,6 +5248,44 @@ fn a_round_drops_only_dead_copies_of_scheduled_indexes() {
     drop_scratch(db);
 }
 
+/// A dead copy stays while another session has the lock of a build
+/// on its table: the round does not wait for it, as a drop's wait
+/// could end a client's `REINDEX CONCURRENTLY` with a deadlock.
+#[pg_test]
+fn a_round_leaves_a_dead_copy_beside_a_builds_lock() {
+    let db = "cubelet_worker_dead_lock";
+    let conninfo = idle_schedule(db);
+    invalid_index(&conninfo, "ric_idx_ccnew", RIC_IDX);
+    hold(
+        &conninfo,
+        &["BEGIN", "LOCK TABLE ric IN SHARE UPDATE EXCLUSIVE MODE"],
+    );
+    let (worker, pid) = start_round(db);
+    let waits = format_sql(
+        r#"
+            SELECT COUNT(*)
+            FROM pg_locks
+            WHERE
+                NOT granted
+                AND pid = %L
+        "#,
+        &[&pid],
+    );
+    let mut waited = 0;
+    while worker.pid().is_ok() {
+        waited += dblink_i64(&conninfo, &waits);
+        Spi::run("SELECT pg_sleep(0.01)").expect("sleep");
+    }
+    release();
+    worker.wait_for_shutdown().expect("the round ended");
+    assert_eq!(waited, 0, "the round waited for the lock");
+    assert_eq!(invalid_indexes(&conninfo), 1, "left");
+
+    a_round(db);
+    assert_eq!(invalid_indexes(&conninfo), 0, "dropped");
+    drop_scratch(db);
+}
+
 /// A `REINDEX TABLE CONCURRENTLY` reports its TOAST table once past
 /// the table's own indexes, with their copies still invalid.
 #[pg_test]
