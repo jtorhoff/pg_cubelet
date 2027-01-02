@@ -398,6 +398,25 @@ pub(crate) struct Outcome {
     pub(crate) found: Vec<(usize, f32)>,
 }
 
+/// Hands each of `rows` to `fetch`, in order, and each but the first
+/// to `ahead` before, `window` places ahead of the one fetched.
+pub(crate) fn fetch_all<T: Copy>(
+    rows: &[T],
+    window: usize,
+    ahead: &mut impl FnMut(T),
+    fetch: &mut impl FnMut(T),
+) {
+    let mut next = 0;
+    for (i, &row) in rows.iter().enumerate() {
+        next = next.max(i + 1);
+        while next < rows.len() && next - i <= window {
+            ahead(rows[next]);
+            next += 1;
+        }
+        fetch(row);
+    }
+}
+
 /// Fetches the candidates of `cands` (sorted ascending by `est`) best
 /// estimate first, in batches of `plan.batch`, `exact` giving a
 /// candidate's exact key (`None`: the row is gone). With `prune` off
@@ -409,10 +428,12 @@ pub(crate) struct Outcome {
 /// nothing, whatever its sign.
 ///
 /// `ahead` gets candidates before their fetch, each once, up to
-/// `window` places ahead of the one fetched: those `tau` does not
-/// rule out yet, so at most `window` of them are not fetched after
-/// all. The first one fetched is not announced, nor one behind more
-/// than `window` ruled-out ones.
+/// `window` places ahead of the one fetched: those within the floor,
+/// and past it, once `tau` is finite, those it does not rule out.
+/// Each time `tau` falls it can rule out up to `window` announced
+/// ones. Not every one fetched is announced: not the first, one
+/// behind `window` ruled-out ones, nor one the floor takes in
+/// because earlier rows were gone.
 pub(crate) fn rescore_progressive(
     cands: &[Candidate],
     plan: &Plan,
@@ -454,12 +475,15 @@ pub(crate) fn rescore_progressive(
             {
                 next = next.max(i + 1);
                 while next < n && next - i <= window {
-                    let c = &cands[next];
-                    if !prune
-                        || out.found.len() + (next - i) < plan.floor
-                        || lo_of(c) < tau
-                    {
-                        ahead(c);
+                    let later = &cands[next];
+                    let sure = !prune
+                        || out.found.len() + (next - i) < plan.floor;
+                    // Nothing is ruled out yet: wait for a bound.
+                    if !sure && tau == f32::INFINITY {
+                        break;
+                    }
+                    if sure || lo_of(later) < tau {
+                        ahead(later);
                     }
                     next += 1;
                 }

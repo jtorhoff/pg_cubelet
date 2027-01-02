@@ -279,6 +279,7 @@ impl<'scan> Heap<'scan> {
             heap: self,
             window: usize::try_from(window).unwrap_or(0),
             n_blocks,
+            last: pg_sys::InvalidBlockNumber,
         }
     }
 
@@ -373,7 +374,7 @@ pub(crate) enum SplitRead {
     Gone,
 }
 
-/// Test-only: the rows [`ReadAhead::prefetch`] asked for, in this
+/// Test-only: the rows [`ReadAhead::prefetch`] took, in this
 /// backend. The rows a scan returns do not tell.
 #[cfg(feature = "pg_test")]
 pub(crate) static TEST_READ_AHEAD: AtomicU64 = AtomicU64::new(0);
@@ -386,6 +387,8 @@ pub(crate) struct ReadAhead<'scan> {
     heap: Heap<'scan>,
     window: usize,
     n_blocks: pg_sys::BlockNumber,
+    /// The page last asked for.
+    last: pg_sys::BlockNumber,
 }
 
 impl ReadAhead<'_> {
@@ -395,19 +398,23 @@ impl ReadAhead<'_> {
         self.window
     }
 
-    /// Asks for the page of the row at `tid`. Not one past the
-    /// table's end, which only a corrupt index names: the fetch
-    /// raises for it ([`Heap::checked`]).
+    /// Asks for the page of the row at `tid`, once for a run of rows
+    /// on it. Not one past the table's end, which only a corrupt
+    /// index names: that is the fetch's error to raise.
     pub(crate) fn prefetch(
-        &self,
+        &mut self,
         tid: pg_sys::ItemPointerData,
     ) {
         let (block, _) = pgrx::itemptr::item_pointer_get_both(tid);
-        if block >= self.n_blocks {
+        if self.window == 0 || block >= self.n_blocks {
             return;
         }
         #[cfg(feature = "pg_test")]
         TEST_READ_AHEAD.fetch_add(1, Ordering::Relaxed);
+        if block == self.last {
+            return;
+        }
+        self.last = block;
         // SAFETY: an open table (`from_raw`) and a block it has.
         unsafe {
             pg_sys::PrefetchBuffer(
