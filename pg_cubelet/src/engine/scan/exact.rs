@@ -36,7 +36,7 @@ pub(super) fn mode_l_scan(
     let geometry = walker.geometry(meta);
     let matches = matching_tids(&walker, &geometry, pred, &directory);
 
-    rescore_and_sort(heap, meta, query, matches.into_iter())
+    rescore_and_sort(heap, meta, query, &matches)
 }
 
 /// The TIDs of `directory`'s lists whose stored filter value `pred`

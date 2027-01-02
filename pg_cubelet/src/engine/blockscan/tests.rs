@@ -54,6 +54,23 @@ fn synthetic(
     (cands, rows.iter().map(|r| r.2).collect())
 }
 
+/// [`super::rescore_progressive`] with no read-ahead.
+fn rescore_progressive(
+    cands: &[Candidate],
+    plan: &Plan,
+    prune: bool,
+    exact: &mut impl FnMut(&Candidate) -> Option<f32>,
+) -> Outcome {
+    super::rescore_progressive(
+        cands,
+        plan,
+        prune,
+        0,
+        &mut |_| panic!("no read-ahead"),
+        exact,
+    )
+}
+
 fn top_ids(
     found: &[(usize, f32)],
     k: usize,
@@ -83,6 +100,67 @@ fn the_plan_follows_the_pool_and_never_fetches_more_than_it_holds() {
             "pool {cap}"
         );
     }
+}
+
+/// Announcing changes no outcome. A row is announced once, at most
+/// `window` places ahead, and no more than `window` in vain; without
+/// pruning every row but the first is.
+#[test]
+fn rows_are_announced_ahead_of_their_fetch() {
+    use std::cell::{Cell, RefCell};
+
+    let mut rng = Rng::new(7);
+    let mut stopped = false;
+    for (n, prune) in
+        [(0, true), (1, true), (150, false), (600, true)]
+    {
+        let (cands, exact) = synthetic(&mut rng, n, 0.05, 0.1);
+        let plan = Plan::for_pool(n.max(1), 100);
+        let plain =
+            rescore_progressive(&cands, &plan, prune, &mut |c| {
+                Some(exact[c.tid.0 as usize])
+            });
+        stopped |= plain.fetched.len() < n;
+        for window in [1, 16, 1_000] {
+            let announced = RefCell::new(Vec::new());
+            let at = Cell::new(None);
+            let out = super::rescore_progressive(
+                &cands,
+                &plan,
+                prune,
+                window,
+                &mut |c| {
+                    let i = c.tid.0 as usize;
+                    assert!(Some(i) > at.get(), "{i} is fetched");
+                    announced.borrow_mut().push(i);
+                },
+                &mut |c| {
+                    let i = c.tid.0 as usize;
+                    at.set(Some(i));
+                    assert!(
+                        announced
+                            .borrow()
+                            .iter()
+                            .all(|a| *a <= i + window)
+                    );
+
+                    Some(exact[i])
+                },
+            );
+            assert_eq!(out, plain, "{n}, window {window}");
+            let announced = announced.into_inner();
+            assert!(announced.is_sorted_by(|a, b| a < b));
+            if !prune {
+                assert_eq!(announced, (1..n).collect::<Vec<_>>());
+            }
+            let vain = announced
+                .iter()
+                .filter(|a| !out.fetched.contains(*a))
+                .count();
+            assert!(vain <= window, "{vain} in vain of {window}");
+        }
+    }
+    assert!(stopped, "a walk that stops early was tried");
 }
 
 #[test]

@@ -5,6 +5,11 @@
 pg_cubelet's first release. Entries are relative to pg_pinecone 0.13.0; the ones below this section are
 pg_pinecone's history.
 
+- **Searches that read the table from disk are faster.** A scan asks for the pages of the rows it will rescore ahead
+  of time, up to `effective_io_concurrency` rows, instead of waiting for one read after another. On 10M rows of
+  `halfvec(768)` with empty caches the median query took 10 ms, not 20 to 21 (M1, Docker); with the pages cached it is
+  no slower. Vectors in the TOAST table gain nothing measurable. See
+  [Read-ahead](docs/reference.md#native-engine-read-ahead).
 - **Fixed: a query without a `LIMIT` could silently lose rows.** An `ORDER BY` distance that reads every row got the
   index scan, which ends at `cubelet.max_scan_tuples` rows: 20,000 of 60,000 came back from `SELECT .. ORDER BY` and
   from `rank() OVER (ORDER BY ..)`. The planner now sorts for such a query, and for one with a `LIMIT` that something

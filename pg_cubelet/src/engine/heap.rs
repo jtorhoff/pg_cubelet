@@ -262,6 +262,26 @@ impl<'scan> Heap<'scan> {
         format_sql("%I.%I", &[&rel.namespace(), &rel.name()])
     }
 
+    /// Read-ahead for a [`fetch`](Self::fetch) of several rows.
+    pub(crate) fn read_ahead(self) -> ReadAhead<'scan> {
+        // SAFETY: an open table (`from_raw`).
+        let (window, n_blocks) = unsafe {
+            let space = (*(*self.rel).rd_rel).reltablespace;
+            let window = pg_sys::get_tablespace_io_concurrency(space);
+            let n_blocks = pg_sys::RelationGetNumberOfBlocksInFork(
+                self.rel,
+                pg_sys::ForkNumber::MAIN_FORKNUM,
+            );
+            (window, n_blocks)
+        };
+
+        ReadAhead {
+            heap: self,
+            window: usize::try_from(window).unwrap_or(0),
+            n_blocks,
+        }
+    }
+
     /// A fetch of rows by TID.
     pub(crate) fn fetch(self) -> Fetch<'scan> {
         // SAFETY: an open table (`from_raw`); `Fetch` ends both.
@@ -351,6 +371,52 @@ pub(crate) enum SplitRead {
     /// No version with a vector is left: the record is dead to
     /// everyone.
     Gone,
+}
+
+/// Test-only: the rows [`ReadAhead::prefetch`] asked for, in this
+/// backend. The rows a scan returns do not tell.
+#[cfg(feature = "pg_test")]
+pub(crate) static TEST_READ_AHEAD: AtomicU64 = AtomicU64::new(0);
+
+/// Has the operating system read the pages of rows to be fetched
+/// soon, so that the fetches do not wait for one disk read after
+/// another. A hint: it pins nothing and reports nothing. A vector in
+/// the TOAST table is still read as its row is.
+pub(crate) struct ReadAhead<'scan> {
+    heap: Heap<'scan>,
+    window: usize,
+    n_blocks: pg_sys::BlockNumber,
+}
+
+impl ReadAhead<'_> {
+    /// How many rows ahead to ask for: `effective_io_concurrency`,
+    /// the tablespace's if it has one; 0 for none.
+    pub(crate) fn window(&self) -> usize {
+        self.window
+    }
+
+    /// Asks for the page of the row at `tid`. Not one past the
+    /// table's end, which only a corrupt index names: the fetch
+    /// raises for it ([`Heap::checked`]).
+    pub(crate) fn prefetch(
+        &self,
+        tid: pg_sys::ItemPointerData,
+    ) {
+        let (block, _) = pgrx::itemptr::item_pointer_get_both(tid);
+        if block >= self.n_blocks {
+            return;
+        }
+        #[cfg(feature = "pg_test")]
+        TEST_READ_AHEAD.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: an open table (`from_raw`) and a block it has.
+        unsafe {
+            pg_sys::PrefetchBuffer(
+                self.heap.rel,
+                pg_sys::ForkNumber::MAIN_FORKNUM,
+                block,
+            );
+        }
+    }
 }
 
 /// Rows of a [`Heap`] by TID: an index fetch and its slot.

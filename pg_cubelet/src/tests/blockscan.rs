@@ -1887,3 +1887,72 @@ fn native_block_wide_codes_use_narrower_blocks() {
         }
     }
 }
+
+/// Every scan asks for the pages of the rows it will rescore, all
+/// but the first row's, and for none with
+/// `effective_io_concurrency` at 0. The answers are the same.
+#[pg_test]
+fn a_scan_reads_ahead_in_the_table() {
+    use std::sync::atomic::Ordering;
+
+    let asked = || {
+        crate::engine::heap::TEST_READ_AHEAD.load(Ordering::Relaxed)
+    };
+    install_am_opclasses();
+    let table = "read_ahead";
+    halfvec_table(table, 32, 2_000);
+    // `off` rescores its whole pool: none is asked for in vain.
+    set_iterative_scan("off");
+    for (threshold, mode) in [(10_000, "l"), (100, "h"), (100, "l")] {
+        Spi::run(&format_sql(
+            "CREATE INDEX read_ahead_idx ON %I USING cubelet \
+             (embedding vector_l2_ops, tenant) WITH \
+             (small_n_threshold = %L, seed = 9)",
+            &[&table, &threshold],
+        ))
+        .expect("create index");
+        Spi::run(&format_sql(
+            "SET cubelet.force_scan_mode = %L",
+            &[&mode],
+        ))
+        .expect("force the mode");
+        for filtered in [false, true] {
+            let case = format!("{threshold}, {mode}, {filtered}");
+            let scan = || {
+                let before = asked();
+                let ids = if filtered {
+                    let sql = tenant_nearest_sql(
+                        table,
+                        "embedding",
+                        "<->",
+                        97,
+                    );
+                    on_path(false, || rq_ids(&sql))
+                } else {
+                    nearest_by(
+                        table,
+                        "embedding",
+                        "<->",
+                        97,
+                        10,
+                        false,
+                    )
+                };
+                assert_eq!(ids.len(), 10, "{case}");
+
+                (ids, asked() - before, scan_stats().rescored)
+            };
+            Spi::run("SET effective_io_concurrency = 0")
+                .expect("no read-ahead");
+            let (plain, none, _) = scan();
+            assert_eq!(none, 0, "{case}");
+            Spi::run("SET effective_io_concurrency = 16")
+                .expect("read ahead");
+            let (ids, ahead, rescored) = scan();
+            assert_eq!(ids, plain, "{case}");
+            assert!(rescored >= 100, "{case}: {rescored}");
+            assert_eq!(ahead, rescored as u64 - 1, "{case}");
+        }
+        Spi::run("DROP INDEX read_ahead_idx").expect("drop index");
+    }
+}

@@ -93,14 +93,19 @@ pub(super) fn rescore_and_sort(
     heap: Heap,
     meta: &MetaPage,
     query: &[f32],
-    tids: impl Iterator<Item = pg_sys::ItemPointerData>,
+    tids: &[pg_sys::ItemPointerData],
 ) -> Vec<(pg_sys::ItemPointerData, f32)> {
     let mut fetch = heap.fetch();
+    let ahead = heap.read_ahead();
+    let mut coming = tids.iter().skip(1);
+    for &tid in coming.by_ref().take(ahead.window()) {
+        ahead.prefetch(tid);
+    }
     // One scratch for the whole rescore: a fetch allocates nothing
     // (`heap::Fetch::exact_key`).
     let mut scratch = vec![0f32; meta.dim as usize];
     let mut rescored = Vec::new();
-    for tid in tids {
+    for &tid in tids {
         // A batch is up to a pool of heap fetches, and an iterative
         // scan runs several per `amgettuple`: stay cancellable.
         check_for_interrupts();
@@ -112,6 +117,11 @@ pub(super) fn rescore_and_sort(
             &mut scratch,
         ) {
             rescored.push((tid, key_to_distance(meta.metric, key)));
+        }
+        if ahead.window() > 0
+            && let Some(&tid) = coming.next()
+        {
+            ahead.prefetch(tid);
         }
     }
     drop(fetch);
@@ -137,12 +147,15 @@ fn rescore_candidates(
     prune: bool,
 ) -> (blockscan::Outcome, Vec<(pg_sys::ItemPointerData, f32)>) {
     let mut fetch = heap.fetch();
+    let ahead = heap.read_ahead();
     // One scratch for the whole rescore (`heap::Fetch::exact_key`).
     let mut scratch = vec![0f32; meta.dim as usize];
     let outcome = blockscan::rescore_progressive(
         cands,
         plan,
         prune,
+        ahead.window(),
+        &mut |c| ahead.prefetch(tid_of(c.tid)),
         &mut |c| {
             // A batch is up to a pool of heap fetches, and an
             // iterative scan runs several per `amgettuple`: stay

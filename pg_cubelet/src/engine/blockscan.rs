@@ -407,10 +407,18 @@ pub(crate) struct Outcome {
 /// found), and the walk ends when no remaining candidate has a `lo`
 /// below it. A NaN `lo` is never pruned and a NaN exact key bounds
 /// nothing, whatever its sign.
+///
+/// `ahead` gets candidates before their fetch, each once, up to
+/// `window` places ahead of the one fetched: those `tau` does not
+/// rule out yet, so at most `window` of them are not fetched after
+/// all. The first one fetched is not announced, nor one behind more
+/// than `window` ruled-out ones.
 pub(crate) fn rescore_progressive(
     cands: &[Candidate],
     plan: &Plan,
     prune: bool,
+    window: usize,
+    ahead: &mut impl FnMut(&Candidate),
     exact: &mut impl FnMut(&Candidate) -> Option<f32>,
 ) -> Outcome {
     let n = cands.len();
@@ -430,6 +438,8 @@ pub(crate) fn rescore_progressive(
     let mut tau = f32::INFINITY;
     let mut out = Outcome::default();
     let mut i = 0;
+    // The first candidate not yet announced or ruled out.
+    let mut next = 0;
     while i < n {
         if prune && out.found.len() >= plan.floor && tail_lo[i] >= tau
         {
@@ -442,6 +452,17 @@ pub(crate) fn rescore_progressive(
                 || out.found.len() < plan.floor
                 || lo_of(c) < tau
             {
+                next = next.max(i + 1);
+                while next < n && next - i <= window {
+                    let c = &cands[next];
+                    if !prune
+                        || out.found.len() + (next - i) < plan.floor
+                        || lo_of(c) < tau
+                    {
+                        ahead(c);
+                    }
+                    next += 1;
+                }
                 out.fetched.push(i);
                 taken += 1;
                 if let Some(key) = exact(c) {
