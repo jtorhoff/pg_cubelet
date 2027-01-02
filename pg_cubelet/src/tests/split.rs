@@ -2753,10 +2753,10 @@ fn an_error_in_the_maintenance_leaves_the_vacuum() {
     let vectors = gaussian_mixture(173, 1_000, 8, 10, 2.0);
     let case = SplitCase::new("split_stopped");
     let oid = case.build(&vectors);
-    split_with(oid, |index, meta| {
-        crate::engine::split::test_set_entry_chain_id(
-            index, meta, 0, 999_999,
-        )
+    // `next_chain_id`, in the payload, which the sweep before the
+    // maintenance does not read.
+    split_with(oid, |index, _| {
+        crate::engine::metapage::test_write_u32(index, 88, 1)
     });
 
     let ((), said) = capture_reports(|| {
@@ -4619,4 +4619,29 @@ fn a_seal_inside_a_retired_chain_is_not_its_stamp() {
         assert_eq!(past.freed as usize, pages, "no new stamp");
         assert_eq!(split_state(oid).recycle, None);
     }
+}
+
+/// A crash or a failover can lose the free space map, which is not
+/// WAL-logged, and with it pages freed before: the next VACUUM finds
+/// them.
+#[pg_test]
+fn a_vacuum_sees_by_itself_that_the_map_is_lost() {
+    install_am_opclasses();
+    let vectors = deterministic_clustered_vectors(10, 6_000, 8, 40);
+    let case = SplitCase::new("split_lost_map");
+    let oid = case.build(&vectors[..4_000]);
+    assert!(crate::am::test_vacuum_cleanup(oid, false).splits > 0);
+    assert!(crate::am::test_vacuum_cleanup(oid, true).freed > 0);
+    let open = open_index_oid(oid);
+    let index = open.index();
+    assert!(index.has_free_page(), "premise");
+    index.test_lose_free_pages();
+    assert!(!index.has_free_page(), "premise: lost");
+
+    crate::am::test_vacuum_cleanup(oid, true);
+
+    assert!(index.has_free_page(), "found again");
+    let size = index.n_blocks();
+    case.insert(&vectors, 4_000, 4_400);
+    assert_eq!(index.n_blocks(), size, "the inserts took them");
 }

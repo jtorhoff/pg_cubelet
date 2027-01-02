@@ -306,7 +306,9 @@ impl<'rel> Index<'rel> {
     }
 
     /// The right to read the centroid directory for the others too
-    /// (`scan::directory`); `None` while another session has it. The
+    /// (`scan::directory`); `None` while another session has it, but
+    /// for the workers of one parallel query, whose locks do not
+    /// conflict (`shared::create` turns the second away). The
     /// heavyweight lock of block 0, which nothing else takes and an
     /// error gives back. Nobody may queue for it: Postgres cancels
     /// an autovacuum others wait for, and `lock_timeout` would fail
@@ -534,6 +536,30 @@ impl<'rel> Index<'rel> {
     ) {
         // SAFETY: an open relation (`from_raw`).
         unsafe { pg_sys::RecordFreeIndexPage(self.rel, block) }
+    }
+
+    /// Whether the free space map names a page, which stays in it.
+    pub(crate) fn has_free_page(self) -> bool {
+        // SAFETY: an open relation (`from_raw`). Half a page is what
+        // `RecordFreeIndexPage` and `GetFreeIndexPage` go by.
+        let block = unsafe {
+            pg_sys::GetPageWithFreeSpace(
+                self.rel,
+                pg_sys::BLCKSZ as usize / 2,
+            )
+        };
+
+        block != pg_sys::InvalidBlockNumber
+    }
+
+    /// TEST-ONLY: takes every page out of the free space map, which
+    /// a crash or a failover can lose.
+    #[cfg(feature = "pg_test")]
+    pub(crate) fn test_lose_free_pages(self) {
+        // SAFETY: an open relation (`from_raw`).
+        while unsafe { pg_sys::GetFreeIndexPage(self.rel) }
+            != pg_sys::InvalidBlockNumber
+        {}
     }
 
     /// Updates the free space map's upper levels after

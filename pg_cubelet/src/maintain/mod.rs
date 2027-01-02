@@ -104,7 +104,10 @@ pub(crate) use self::{
         index_calibration, index_drift, index_format, index_overread,
     },
     recalibrate::recalibrate,
-    round::{Checked, begin_round, check, unless_held},
+    round::{
+        Checked, begin_round, check, contained, record_broken,
+        unless_held,
+    },
 };
 #[cfg(feature = "pg_test")]
 pub(crate) use self::{
@@ -127,14 +130,44 @@ use crate::{
     pg,
 };
 
-/// 42809: `idx` is not a pg_cubelet access-method index.
-fn not_am_index(message: String) -> ! {
-    errors::SqlError::new(
-        PgSqlErrorCode::ERRCODE_WRONG_OBJECT_TYPE,
-        message,
-    )
-    .hint("CREATE INDEX ... USING cubelet first")
-    .raise()
+/// 42809: `idx` is no pg_cubelet access-method index, or one of a
+/// partitioned table, which has no pages: those are its partitions'.
+fn not_am_index(
+    idx: &PgRelation,
+    func: &str,
+) -> ! {
+    let name = crate::spi::format_sql(
+        "%I.%I",
+        &[&idx.namespace(), &idx.name()],
+    );
+    let wrong = |what: &str| {
+        errors::SqlError::new(
+            PgSqlErrorCode::ERRCODE_WRONG_OBJECT_TYPE,
+            format!("{func}: {name} {what}"),
+        )
+    };
+    if pg::relation_kind(idx.oid()) == 'I' {
+        wrong(
+            "is the index of a partitioned table, which holds no \
+             rows itself",
+        )
+        .hint(crate::spi::format_sql(
+            "name the index of a partition: SELECT \
+             inhrelid::pg_catalog.regclass FROM \
+             pg_catalog.pg_inherits WHERE inhparent = \
+             %L::pg_catalog.regclass",
+            &[&name],
+        ))
+        .raise()
+    }
+
+    wrong("is not a pg_cubelet access-method index")
+        .hint(
+            "name one of: SELECT c.oid::pg_catalog.regclass FROM \
+             pg_catalog.pg_class AS c JOIN pg_catalog.pg_am AS a ON \
+             a.oid = c.relam WHERE a.amname = 'cubelet'",
+        )
+        .raise()
 }
 
 /// Rebuilds that give up on a lock after which a round starts no
@@ -147,22 +180,14 @@ pub(super) const ACCESS_SHARE: pg_sys::LOCKMODE =
 
 /// `idx` under `AccessShareLock`; errors naming `func` unless it is a
 /// pg_cubelet index, rather than silently doing nothing.
-pub(super) fn open_native(
+pub(crate) fn open_native(
     idx: &PgRelation,
     func: &str,
 ) -> OpenIndex {
     idx.is_index()
         .then(|| OpenIndex::open(idx.oid(), ACCESS_SHARE))
         .flatten()
-        .unwrap_or_else(|| {
-            not_am_index(format!(
-                "{func}: {} is not a pg_cubelet access-method index",
-                crate::spi::format_sql(
-                    "%I.%I",
-                    &[&idx.namespace(), &idx.name()]
-                )
-            ))
-        })
+        .unwrap_or_else(|| not_am_index(idx, func))
 }
 
 /// [`open_native`] and the metapage; 55000 for an index this build
@@ -345,19 +370,23 @@ fn list_growth(
 /// that grew past a size, which takes a large table.
 #[cfg(feature = "pg_test")]
 fn test_marked(index: Index) -> bool {
-    Spi::get_one_with_args::<bool>(
-        r#"
-            SELECT EXISTS (
-                SELECT 1
-                FROM cubelet.index_maintenance
-                WHERE
-                    index_relid::OID = $1
-                    AND ledger_file = $2
-                    AND debt = 1E18
-            )
-        "#,
-        &[index.oid().into(), index.relfilenode().into()],
-    )
+    // Read-only, as a round of nothing takes no transaction id; with
+    // a snapshot that sees what the test wrote.
+    pg::with_new_snapshot(|| {
+        crate::spi::read_one::<bool>(
+            r#"
+                SELECT EXISTS (
+                    SELECT 1
+                    FROM cubelet.index_maintenance
+                    WHERE
+                        index_relid::OID = $1
+                        AND ledger_file = $2
+                        AND debt = 1E18
+                )
+            "#,
+            &[index.oid().into(), index.relfilenode().into()],
+        )
+    })
     .expect("the test's mark")
     .unwrap()
 }

@@ -258,7 +258,7 @@ ALTER DATABASE app SET cubelet.auto_rebuild_at = '100000';   -- no automatic reb
 ALTER DATABASE app SET cubelet.auto_rebuild_at = '';         -- none at all: warn only
 ```
 
-The worker takes the setting at its next start (`pg_terminate_backend` it, and the launcher starts another), or
+Both take a superuser: the worker serves every role's indexes. It takes the setting at its next start (`pg_terminate_backend` it, and the launcher starts another), or
 at a reload if you set it with `ALTER SYSTEM`.
 
 Why at few sizes: measured on an index made on an empty table that took 500,000 rows of wiki_dpr (384d, in
@@ -272,7 +272,7 @@ rows only, it took 0.45 ms at 500,000, and 0.56 where the topics changed as it g
 rebuilt, or warned of if too large, once it has outgrown its `small_n_threshold`). To stop all of it:
 
 ```sql
-ALTER SYSTEM SET cubelet.auto_maintain = off;   -- or per database: ALTER DATABASE .. SET
+ALTER SYSTEM SET cubelet.auto_maintain = off;   -- or per database: ALTER DATABASE .. SET, as a superuser
 SELECT pg_reload_conf();
 ```
 
@@ -302,7 +302,7 @@ report, and the first round after charges the searches made meanwhile. What the 
   With `track_counts` off, for the server, a database or a role, those searches are not counted and prompt no
   warning: `cubelet.doctor()` warns, and so does the worker unless only another role has it off.
 - **It counts every search alike**, also those a selective filter on the index's filter column has read every
-  list for ([`cubelet.last_scan_mode()`](reference.md) says `L`), which a rebuild does not speed up. Of an
+  list for ([`cubelet.last_scan_mode()`](reference.md) says `l`), which a rebuild does not speed up. Of an
   index searched mostly like that it warns too early: schedule it with a higher threshold.
 - **A round tests and recalibrates for a minute at most**, or for one index if that takes longer: the indexes left wait for the
   next round and come first there.
@@ -385,7 +385,7 @@ copy. With `auto_maintain` on, each round then drops any invalid `_ccnew` or `_c
 index's definition, unless the table is locked in that way (the server log says so); the next rebuild of an index drops
 its copy first in any case. A drop waits at most 5 s for a
 transaction on the table to end and is otherwise retried the next round, which stops dropping after
-three failures. A manual `REINDEX INDEX CONCURRENTLY` also moves the schedule, except when the table
+three failures. A table whose drop waited that long is left alone for 10 minutes. A manual `REINDEX INDEX CONCURRENTLY` also moves the schedule, except when the table
 has two pg_cubelet indexes of the same definition (access method, columns, operator classes,
 collations, ordering, options): which one the copy replaced is ambiguous, so the REINDEX says so in a
 NOTICE, the worker drops the old schedule as gone, and `cubelet.schedule_maintenance` sets it again.

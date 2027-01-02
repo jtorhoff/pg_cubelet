@@ -1,6 +1,8 @@
 //! The `sample` and `kmeans` phases: the k-means sample drawn by
 //! place among the live rows, then trained a batch at a time.
 
+#![forbid(unsafe_code)]
+
 use pgrx::prelude::*;
 
 use crate::engine::{

@@ -773,8 +773,8 @@ impl Directory {
     /// bound, is within the best key plus twice its own, and any
     /// non-finite one, is ranked by the exact distance. Usually
     /// that is one entry. The bounds assume no underflow: a cosine
-    /// key of a norm below [`TINY_NORM`] filters nothing, and an L2
-    /// bound has a floor above any sum of subnormal terms.
+    /// key of a norm below [`distance::TINY_NORM`] filters nothing,
+    /// and an L2 bound has a floor above any sum of subnormal terms.
     fn nearest_of(
         &self,
         live: Vec<usize>,
@@ -785,7 +785,7 @@ impl Directory {
         let centroids = self.centroids();
         let per_scale = distance::key_error_per_scale(centroids.dim);
         let xn = l2_norm(vector);
-        let cosine_err = if xn >= TINY_NORM {
+        let cosine_err = if xn >= distance::TINY_NORM {
             per_scale * xn
         } else {
             f32::INFINITY
@@ -802,7 +802,7 @@ impl Directory {
             for (&i, dot) in four.iter().zip(dots) {
                 let n = centroids.norms[i];
                 keys.push(match metric {
-                    Metric::Cosine if n >= TINY_NORM => {
+                    Metric::Cosine if n >= distance::TINY_NORM => {
                         (-dot / n, cosine_err)
                     }
                     // Always a candidate.
@@ -845,10 +845,6 @@ impl Directory {
         best.map(|(i, _)| i)
     }
 }
-
-/// A norm below this has a square near the subnormals, where a
-/// dot product's rounding is no longer a share of its scale.
-const TINY_NORM: f32 = 1e-15;
 
 struct Entry {
     relfilenode: pg_sys::RelFileNumber,

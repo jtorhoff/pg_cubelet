@@ -19,7 +19,14 @@
 
 #![forbid(unsafe_code)]
 
-use std::thread;
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, RecvTimeoutError},
+    },
+    thread,
+    time::Duration,
+};
 
 use super::{
     distance::{self, BLOCK_ROWS},
@@ -30,6 +37,18 @@ use super::{
 /// Rows put in the order of their reach at a time: enough that
 /// those of a block reach about as far, and little memory a worker.
 const SORTED_ROWS: usize = 8_192;
+
+/// How often the thread that waits for the others `tick`s.
+const TICK_EVERY: Duration = Duration::from_millis(50);
+
+/// Has the workers stop once dropped, by a `tick` that unwinds too.
+struct StopOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
 
 /// More than what underflow in a sum of squares takes off a
 /// distance.
@@ -210,7 +229,8 @@ impl Bounds {
     /// to the lower list ([`Keyed::nearest_rows`]). Whether any row
     /// moved. A row's list and bound depend on no other row, so any
     /// split across threads gives the same. `tick` runs before each
-    /// [`SORTED_ROWS`] rows, once with threads: they may not call it.
+    /// block of rows; with threads, which may not call it, every
+    /// [`TICK_EVERY`] on this one. They stop where it unwinds.
     pub(super) fn assign<S: Sample + ?Sized>(
         &mut self,
         sample: &S,
@@ -245,32 +265,50 @@ impl Bounds {
                 sample,
                 0,
                 dim,
-                tick,
+                || {
+                    tick();
+
+                    true
+                },
             );
         }
         tick();
+        let stop = AtomicBool::new(false);
         let share = self.lists.len().div_ceil(parallelism).max(1);
 
         thread::scope(|scope| {
+            let stops = StopOnDrop(&stop);
+            // Nothing is sent: it closes once every worker is done.
+            let (running, done) = mpsc::channel::<()>();
             let workers: Vec<_> = self
                 .lists
                 .chunks_mut(share)
                 .zip(self.least.chunks_mut(share))
                 .enumerate()
                 .map(|(w, (lists, least))| {
-                    let moved = &moved;
+                    let (moved, stop) = (&moved, &stop);
+                    let running = running.clone();
                     scope.spawn(move || {
+                        let _running = running;
                         moved.assign(
                             lists,
                             least,
                             sample,
                             w * share,
                             dim,
-                            || (),
+                            || !stop.load(Ordering::Relaxed),
                         )
                     })
                 })
                 .collect();
+            drop(running);
+            while done.recv_timeout(TICK_EVERY)
+                == Err(RecvTimeoutError::Timeout)
+            {
+                tick();
+            }
+            // Before the drop: nothing was stopped.
+            std::mem::forget(stops);
 
             // Every worker is joined: no short circuit.
             workers.into_iter().fold(false, |any, worker| {
@@ -319,7 +357,8 @@ impl Moved<'_> {
         }
     }
 
-    /// [`Bounds::assign`] for the rows from `first` on.
+    /// [`Bounds::assign`] for the rows from `first` on, as long as
+    /// `goes_on` says so, asked before each block.
     fn assign<S: Sample + ?Sized>(
         &self,
         assignment: &mut [usize],
@@ -327,7 +366,7 @@ impl Moved<'_> {
         sample: &S,
         first: usize,
         dim: usize,
-        mut tick: impl FnMut(),
+        mut goes_on: impl FnMut() -> bool,
     ) -> bool {
         let mut any_moved = false;
         let mut bufs: [Vec<f32>; BLOCK_ROWS] =
@@ -339,7 +378,9 @@ impl Moved<'_> {
             .zip(least.chunks_mut(SORTED_ROWS))
             .enumerate()
         {
-            tick();
+            if !goes_on() {
+                break;
+            }
             let first = first + w * SORTED_ROWS;
             unsettled.clear();
             for (at, (&list, least)) in
@@ -363,6 +404,9 @@ impl Moved<'_> {
             }
             unsettled.sort_by_key(|r| std::cmp::Reverse(r.reach));
             for block in unsettled.chunks(BLOCK_ROWS) {
+                if !goes_on() {
+                    break;
+                }
                 let rows: Vec<&[f32]> = block
                     .iter()
                     .zip(&mut bufs)
@@ -646,6 +690,36 @@ pub(super) mod tests {
             }
             assert!(any > 5 && none > 2, "premise: {any} {none}");
         }
+    }
+
+    /// A `tick` that unwinds while the workers compare is not held
+    /// up until they are done, which here takes many seconds.
+    #[test]
+    fn a_tick_stops_the_workers() {
+        let mut rng = SplitMix64::new(11);
+        let rows = random_rows_from(&mut rng, 20_000, 64, 0.0);
+        let centroids = rows.clone();
+        let sample = refs(&rows);
+        let mut bounds =
+            Bounds::new(Metric::L2, 64, rows.len(), rows.len());
+        let (mut ticks, began) = (0, std::time::Instant::now());
+        let assigned = std::panic::catch_unwind(
+            std::panic::AssertUnwindSafe(|| {
+                bounds.assign(
+                    sample.as_slice(),
+                    &centroids,
+                    2,
+                    || {
+                        ticks += 1;
+                        // The first is before they start.
+                        assert!(ticks < 2, "cancelled");
+                    },
+                )
+            }),
+        );
+        let took = began.elapsed();
+        assert!(assigned.is_err(), "premise: done before a tick");
+        assert!(took < TICK_EVERY * 20, "{took:?}");
     }
 
     /// Rows past the first [`SORTED_ROWS`], of a worker and of the

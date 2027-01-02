@@ -3,6 +3,8 @@
 //! beside it where the value needs resolving
 //! (`options::build_parallelism`).
 
+#![forbid(unsafe_code)]
+
 use std::ffi::CString;
 
 use pgrx::{
@@ -11,6 +13,11 @@ use pgrx::{
 };
 
 // ---- maintenance and the background worker ----
+//
+// What the worker, a superuser that serves every role's indexes,
+// takes from its database's settings is `Suset`: a database's owner
+// could otherwise stop the maintenance of other roles' indexes, or
+// have it rebuild them at any size (`ALTER DATABASE .. SET`).
 
 /// Consecutive failed maintenance attempts an index's schedule
 /// tolerates before it parks (`maintain::table::record_failure`).
@@ -238,7 +245,7 @@ pub(crate) fn init() {
         &MAINTENANCE_MAX_ATTEMPTS,
         1,
         i32::MAX,
-        GucContext::Userset,
+        GucContext::Suset,
         GucFlags::default(),
     );
 
@@ -287,7 +294,7 @@ pub(crate) fn init() {
           still report.",
         c"",
         &AUTO_MAINTAIN,
-        GucContext::Userset,
+        GucContext::Suset,
         GucFlags::default(),
     );
     crate::pg::define_rebuild_sizes_guc(
@@ -311,8 +318,6 @@ pub(crate) fn init() {
           faster and with half the extra disk, that blocks writes.",
         c"",
         &MAINTAIN_CONCURRENTLY,
-        // Superuser only: a database owner could otherwise make the
-        // worker block writes to other roles' tables.
         GucContext::Suset,
         GucFlags::default(),
     );
@@ -390,9 +395,8 @@ pub(crate) fn init() {
         c"Whether the first batch of an auto native scan stops \
           rescoring once the estimator's error bound shows that no \
           remaining candidate can enter the top rows of the pool \
-          (on); off rescores the whole pool (rescore_multiplier x \
-          100 rows). An explicit iterative_scan = off always \
-          rescores the whole pool.",
+          (on); off rescores the whole pool. An explicit \
+          iterative_scan = off always rescores the whole pool.",
         c"",
         &SCAN_PRUNE,
         GucContext::Userset,

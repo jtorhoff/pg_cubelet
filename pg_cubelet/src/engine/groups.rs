@@ -514,8 +514,9 @@ mod tests {
         clusters(&refs(&centroids), 12, Metric::L2, 3, 0, || {
             ticks += 1
         });
-        // An iteration at least, and the last assignment.
-        assert!((2..=MAX_ITERATIONS + 1).contains(&ticks), "{ticks}");
+        // An iteration at least, and the last assignment; an
+        // iteration ticks on its way too.
+        assert!(ticks >= 2, "{ticks}");
     }
 
     /// A pass over many centroids asks for a cancel on its way too,
@@ -528,8 +529,8 @@ mod tests {
         let (centers, lists) =
             clusters(&refs, 3, Metric::L2, 3, 0, || ticks += 1);
 
-        // Three a pass, of two passes at least.
-        assert!(ticks >= 6 && ticks % 3 == 0, "{ticks}");
+        // Three a pass at least, of two passes at least.
+        assert!(ticks >= 6, "{ticks}");
         let km = KMeans { centroids: centers };
         for (group, lists) in lists.iter().enumerate() {
             for &list in lists.iter().step_by(97) {

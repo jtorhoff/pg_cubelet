@@ -28,7 +28,11 @@ done
 # `cargo pgrx ...` invocation on this machine.
 LOCK=/tmp/pg_cubelet-pgrx.lock
 if [ "$LOCKED" -eq 0 ]; then
-    exec lockf -t 1800 "$LOCK" "$0" --locked "$@"
+    if command -v lockf >/dev/null; then
+        exec lockf -t 1800 "$LOCK" "$0" --locked "$@"
+    fi
+    # Linux has no lockf.
+    exec flock -w 1800 "$LOCK" "$0" --locked "$@"
 fi
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"

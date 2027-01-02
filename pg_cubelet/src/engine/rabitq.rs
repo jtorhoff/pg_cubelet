@@ -53,7 +53,7 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    kernel::Kernel,
+    kernel::{BLOCK_MAX_LANES, Kernel},
     metric::Metric,
     rng::{SplitMix64, domain},
     rotation::Rotation,
@@ -859,17 +859,17 @@ pub(crate) struct BlockInput<'a> {
 /// ([`estimate_bits`], [`key_from_parts`]), operation for operation,
 /// so the results are the same bits.
 pub(crate) struct BlockScores {
-    pub(crate) est: [f32; 64],
-    e: [f32; 64],
-    inv_dot: [f32; 64],
+    pub(crate) est: [f32; BLOCK_MAX_LANES],
+    e: [f32; BLOCK_MAX_LANES],
+    inv_dot: [f32; BLOCK_MAX_LANES],
 }
 
 impl BlockScores {
     pub(crate) fn new() -> BlockScores {
         BlockScores {
-            est: [0.0; 64],
-            e: [0.0; 64],
-            inv_dot: [0.0; 64],
+            est: [0.0; BLOCK_MAX_LANES],
+            e: [0.0; BLOCK_MAX_LANES],
+            inv_dot: [0.0; BLOCK_MAX_LANES],
         }
     }
 }
@@ -924,7 +924,7 @@ pub(crate) fn score_block_bounds(
         &mut lo[..n],
     );
     let (e, inv_dot) = (&scores.e[..n], &scores.inv_dot[..n]);
-    let mut err = [0f32; 64];
+    let mut err = [0f32; BLOCK_MAX_LANES];
     let err = &mut err[..n];
     for i in 0..n {
         err[i] = error_of(prep, dot[i], inv_dot[i]);

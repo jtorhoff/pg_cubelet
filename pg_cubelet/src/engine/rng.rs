@@ -22,8 +22,8 @@
 /// `SplitMix64::new` doesn't hash its seed, so two consumers seeded
 /// from the same `seed` would draw lock-step correlated sequences.
 pub(crate) mod domain {
-    /// The k-means sample (`kmeans.rs`): not on-disk format. ASCII
-    /// "KMEANS__".
+    /// The k-means sample (`kmeans.rs`), the shadow test's too
+    /// (`shadow.rs`): not on-disk format. ASCII "KMEANS__".
     pub(crate) const KMEANS: u64 = 0x4B_4D_45_41_4E_53_5F_5F;
     /// The RaBitQ rotation's stream (`rotation.rs`): on-disk format,
     /// like `fnv1a64` — an index's codes are only meaningful
@@ -35,8 +35,9 @@ pub(crate) mod domain {
     /// 4-bit levels a query coordinate rounds to), so ranks can
     /// differ between builds that change it. ASCII "ROUNDING".
     pub(crate) const ROUNDING: u64 = 0x52_4F_55_4E_44_49_4E_47;
-    /// The sample queries of the build-time calibration
-    /// (`calibrate.rs`): not on-disk format, they decide which
+    /// The sample queries of the calibration, a build's
+    /// (`calibrate.rs`) and a later one (`recalibrate.rs`): not
+    /// on-disk format, they decide which
     /// rows stand in for queries. ASCII "CALIBRAT".
     pub(crate) const CALIBRATION: u64 = 0x43_41_4C_49_42_52_41_54;
     /// The rows that stand in for sample queries a cosine index

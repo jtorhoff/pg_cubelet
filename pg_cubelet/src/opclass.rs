@@ -9,6 +9,7 @@ use pgrx::{prelude::*, spi::Spi};
 use crate::{
     catalog,
     engine::metric::Metric,
+    errors::Notice,
     spi::{format_sql, read_one},
 };
 
@@ -83,13 +84,16 @@ fn install_opclasses() {
 fn install_missing_opclasses() {
     let mut made: Vec<&str> = Vec::new();
     let Ok(ns) = catalog::pgvector_namespace() else {
-        warning!(
-            "pg_cubelet: pgvector is not installed — the pg_cubelet \
-             access method's opclasses were not created; once it \
-             is, run CREATE EXTENSION vector; SELECT \
-             cubelet._install_opclasses(); before CREATE INDEX ... \
-             USING cubelet"
-        );
+        Notice::new(
+            "pg_cubelet: pgvector is not installed, so the \
+             pg_cubelet access method's opclasses were not created",
+        )
+        .hint(
+            "CREATE EXTENSION vector; SELECT \
+             cubelet._install_opclasses(); then SELECT * FROM \
+             cubelet.doctor() checks the setup",
+        )
+        .warning();
 
         return;
     };

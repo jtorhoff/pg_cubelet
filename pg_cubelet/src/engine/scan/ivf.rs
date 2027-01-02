@@ -1,6 +1,8 @@
 //! The IVF probe: scoring list pages by RaBitQ codes, the rescore,
 //! and an iterative scan's continuation.
 
+#![forbid(unsafe_code)]
+
 use std::rc::Rc;
 
 use pgrx::prelude::*;

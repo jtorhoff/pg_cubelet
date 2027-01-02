@@ -2,7 +2,7 @@
 //! fallback, a short sample or lists far from the origin,
 //! calibration's result, and the hints that name the SQL to run next.
 
-use pgrx::prelude::*;
+#![forbid(unsafe_code)]
 
 use crate::engine::{
     buffer::Index,
@@ -307,14 +307,13 @@ pub(super) fn report_calibration(
     };
 
     if outcome.reached {
-        notice!(
+        Notice::new(format!(
             "pg_cubelet: calibrated for recall@10 {target}: probing \
              {} of {n_lists} lists and rescoring {} rows reached \
              {:.3} on {sample} ({seconds:.2} s)",
-            outcome.nprobe,
-            outcome.pool,
-            outcome.recall
-        );
+            outcome.nprobe, outcome.pool, outcome.recall
+        ))
+        .notice();
     } else {
         let hint = if pinned {
             "rescore_multiplier pins the pool: unset it to let the \

@@ -1,11 +1,15 @@
 //! Whether the build calibrates, on which queries, and the
 //! `calibrate` phase on the written lists.
 
+#![forbid(unsafe_code)]
+
 // `pg_test`-only: the torn-page hook below reads it.
 #[cfg(feature = "pg_test")]
 use std::cell::Cell;
 
 use pgrx::prelude::*;
+
+use crate::errors::Notice;
 
 use crate::engine::{
     buffer::{self, Index},
@@ -112,10 +116,11 @@ pub(super) fn plan_calibration(
                 opts.small_n_threshold
             )
         };
-        notice!(
+        Notice::new(format!(
             "pg_cubelet: calibration_queries is not used: the index \
              is flat ({why})"
-        );
+        ))
+        .notice();
     }
     let calibrating = !is_flat && live >= calibrate::MIN_ROWS as u64;
     let (drawn, queries_source) = if !calibrating {
@@ -123,12 +128,13 @@ pub(super) fn plan_calibration(
             && opts.calibration_queries.is_some()
             && !ctx.rebuild
         {
-            notice!(
+            Notice::new(format!(
                 "pg_cubelet: calibration_queries is not used: \
                  calibrating needs at least {} live rows, the table \
                  has {live}",
                 calibrate::MIN_ROWS
-            );
+            ))
+            .notice();
         }
         (None, QueriesSource::Rows)
     } else {
@@ -249,8 +255,7 @@ fn fallback(
     if trained.is_flat || rows < calibrate::MIN_ROWS as u64 {
         return Fallback::None;
     }
-    // SAFETY: plain backend state.
-    let block = unsafe { pg_sys::IsTransactionBlock() };
+    let block = crate::pg::is_transaction_block();
     let mut hint = vacuum_hint(
         block,
         &ctx.idx.table_sql_name(),

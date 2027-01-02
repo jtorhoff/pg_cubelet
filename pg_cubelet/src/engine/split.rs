@@ -141,7 +141,9 @@ use pgrx::prelude::*;
 use super::{
     buffer::{self, Image, Index, Lock, PageBuf, PageImage, corrupt},
     cache::Directory,
-    chain::{Chain, ChainRef, DirBlock, Walker, place_of},
+    chain::{
+        Chain, ChainRef, DirBlock, Walker, place_of, read_chain_page,
+    },
     heap::{Heap, SplitRead, tid_of},
     metapage::{self, INVALID_BLOCK, MetaPage, SplitFields},
     metric::{Metric, exact_key, in_index_space},
@@ -422,12 +424,13 @@ pub(crate) fn flat_split_bound(
 }
 
 /// `amvacuumcleanup`'s list maintenance (module docs): walks every
-/// list; past the oldest stamp, or after an interrupted VACUUM,
-/// reuses dead pages; then splits each list past its bound
-/// ([`split_bound`], [`flat_split_bound`]), largest first; then
-/// rewrites the sparse lists left; then groups the lists anew if they
-/// have outgrown their groups (`engine::regroup`). What it did goes
-/// to `outcome`, which outlives an error.
+/// list; past the oldest stamp, after an interrupted VACUUM, or once
+/// the free space map has lost the free pages, reuses dead pages;
+/// then splits each list past its bound ([`split_bound`],
+/// [`flat_split_bound`]), largest first; then rewrites the sparse
+/// lists left; then groups the lists anew if they have outgrown their
+/// groups (`engine::regroup`). What it did goes to `outcome`, which
+/// outlives an error.
 pub(crate) fn maintain(
     index: Index,
     heap: Heap,
@@ -454,10 +457,23 @@ pub(crate) fn maintain_with(
     // Before the survey: a row that comes meanwhile is one the count
     // of the filter values missed, not one it has.
     let inserted = metapage::read_inserted_count_fresh(index);
+    // Before it too: a page an insert adds meanwhile is no lost one.
+    let blocks = index.n_blocks() as usize;
     // First: `recycle` trusts the chain ids this checks.
-    let Survey { lists, sparse } = survey(index, &meta);
+    let Survey {
+        lists,
+        sparse,
+        pages,
+    } = survey(index, &meta);
     let past = state.recycle.is_some_and(|x| removable(x.get()));
-    if past || state.interrupted {
+    // Block 0 and the statistics' page aside, every page is a list's
+    // or the directory's, or free. The free space map is not WAL-
+    // logged: a crash or a failover can lose it, and with it them.
+    let others = 1 + usize::from(meta.has_filter());
+    let lost = state.recycle.is_none()
+        && pages + others < blocks
+        && !index.has_free_page();
+    if past || state.interrupted || lost {
         let (freed, oldest) = recycle(index, &meta, &removable);
         outcome.freed = freed;
         edit_meta(index, |fields| fields.wait_for(oldest));
@@ -820,6 +836,8 @@ struct Survey {
     lists: Vec<Pending>,
     /// The chain ids of those that are [`sparse`].
     sparse: Vec<u32>,
+    /// The pages of the lists and of the directory.
+    pages: usize,
 }
 
 /// Whether a list of `rows` rows on `pages` pages of `capacity`
@@ -846,7 +864,8 @@ fn survey(
     let walker = Walker::new(index);
     let geometry = walker.geometry(meta);
     let next = metapage::read_split_state(index).next_chain_id;
-    let own = directory_chains(meta, &walker.dir_blocks(meta));
+    let blocks = walker.dir_blocks(meta);
+    let own = directory_chains(meta, &blocks);
     let top = (0..directory.n_entries())
         .map(|i| directory.chain_id(i))
         .chain(own.iter().copied())
@@ -878,6 +897,10 @@ fn survey(
     let mut found = Survey {
         lists: Vec::new(),
         sparse: Vec::new(),
+        pages: blocks.len()
+            + (meta.n_groups as usize).div_ceil(
+                pages::dir_entries_per_page(meta.dim as usize),
+            ),
     };
     for entry in 0..directory.n_entries() {
         if directory.list_head(entry) == INVALID_BLOCK {
@@ -890,7 +913,7 @@ fn survey(
         while block != INVALID_BLOCK {
             hops.step();
             let page =
-                read_chain_page(index, chain, block, Lock::Share);
+                read_chain_page(index, chain.id, block, Lock::Share);
             let (page, (n, waits, next)) =
                 parsed(index, page, &geometry, |page| {
                     (page.n, page.tried, page.next_block)
@@ -905,6 +928,7 @@ fn survey(
             block = next;
             crate::pg::vacuum_delay();
         }
+        found.pages += pages;
         if sparse(rows, pages, geometry.capacity) {
             found.sparse.push(chain.id);
         }
@@ -1616,29 +1640,6 @@ fn encoded(
     }
 }
 
-/// Page `block` of `chain`, locked; corrupt unless it carries the
-/// chain's id and its whole header lies below `pd_lower` (an edit in
-/// place reaches no further).
-fn read_chain_page(
-    index: Index,
-    chain: ChainRef,
-    block: pg_sys::BlockNumber,
-    lock: Lock,
-) -> PageBuf {
-    let page = index.read(block, lock);
-    if pages::chain_id_of(page.used_contents()) != Some(chain.id) {
-        drop(page);
-        corrupt!(
-            index,
-            "pg_cubelet: corrupt list page at block {block} — \
-             not of chain {}",
-            chain.id
-        );
-    }
-
-    page
-}
-
 /// How far a list's records were read: `read` of page `block`, and
 /// every page before it.
 #[derive(Clone, Copy)]
@@ -1670,7 +1671,14 @@ impl Cursor {
         Walker::new(index)
             .chain_pages(rest, geometry, |_, page| rows += page.n);
 
-        rows - self.read
+        rows.checked_sub(self.read).unwrap_or_else(|| {
+            corrupt!(
+                index,
+                "pg_cubelet: corrupt list page at block {} — it \
+                 holds fewer records than were read",
+                self.block
+            )
+        })
     }
 
     /// `chain`'s tail, locked exclusively, if every record was read:
@@ -1683,7 +1691,7 @@ impl Cursor {
     ) -> Option<PageBuf> {
         let page = read_chain_page(
             index,
-            chain,
+            chain.id,
             self.block,
             Lock::Exclusive,
         );
@@ -1717,7 +1725,7 @@ fn walk_records(
     while at.block != INVALID_BLOCK {
         hops.step();
         let page =
-            read_chain_page(index, chain, at.block, Lock::Share);
+            read_chain_page(index, chain.id, at.block, Lock::Share);
         let (page, (records, n, next)) =
             parsed(index, page, geometry, |list_page| {
                 let records: Vec<_> = (at.read..list_page.n)
@@ -1891,14 +1899,9 @@ impl<'a> ChainWriter<'a> {
     /// Takes the last page's records up again, for more to follow.
     fn resume(&mut self) {
         let taken = self.pages.expect("pg_cubelet: a chain saved");
-        let chain = ChainRef {
-            head: taken.head,
-            id: self.id,
-            generation: 0,
-        };
         let page = read_chain_page(
             self.index,
-            chain,
+            self.id,
             taken.current,
             Lock::Share,
         );
@@ -1940,7 +1943,7 @@ fn set_tried(
     let chain =
         directory.chain(entry_of(index, &directory, list.chain));
     let mut head =
-        read_chain_page(index, chain, chain.head, Lock::Exclusive);
+        read_chain_page(index, chain.id, chain.head, Lock::Exclusive);
     let rows = u32::try_from(list.rows).unwrap_or(u32::MAX).max(1);
     buffer::write(index, [(&mut head, Image::Delta)], |[image]| {
         pages::set_tried_in_place(image.contents_mut(), rows)
@@ -2591,7 +2594,7 @@ pub(crate) fn test_seal(
 ) {
     let chain = cached_directory(index, meta).chain(entry);
     let mut page =
-        read_chain_page(index, chain, chain.head, Lock::Exclusive);
+        read_chain_page(index, chain.id, chain.head, Lock::Exclusive);
     buffer::write(index, [(&mut page, Image::Delta)], |[image]| {
         pages::seal_in_place(image.contents_mut())
     });
@@ -2632,7 +2635,8 @@ pub(crate) fn test_tried(
     let directory = cached_directory(index, meta);
     let geometry = Walker::new(index).geometry(meta);
     let chain = directory.chain(entry);
-    let head = read_chain_page(index, chain, chain.head, Lock::Share);
+    let head =
+        read_chain_page(index, chain.id, chain.head, Lock::Share);
 
     parsed(index, head, &geometry, |page| page.tried).1
 }

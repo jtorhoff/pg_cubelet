@@ -122,6 +122,18 @@ fn capture_warnings<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
     capture_level(pg_sys::WARNING, f)
 }
 
+/// [`capture_warnings`], each with its HINT after it.
+fn capture_hinted<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+    let (result, reports) = capture_reports(f);
+    let messages = reports
+        .into_iter()
+        .filter(|r| r.elevel == pg_sys::WARNING as i32)
+        .map(|r| format!("{} HINT: {}", r.message, r.hint))
+        .collect();
+
+    (result, messages)
+}
+
 /// Like [`capture_warnings`], for `NOTICE`s: reads a value back out
 /// of a `plpgsql` `EXCEPTION` block whose subtransaction rolls back
 /// (a NOTICE already fired isn't undone). `Spi::run` rejects

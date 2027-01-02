@@ -1,8 +1,8 @@
-// =========================================================================
+// ===================================================================
 // RaBitQ quantiser: recall, on-disk codes and format refusal. The
 // math these pin lives in `engine::{rotation, rabitq,
 // kernel}`, the f64 oracle in `engine::testkit`.
-// =========================================================================
+// ===================================================================
 
 /// Recall of the index at pool 200 and 1,000 against the exact
 /// seqscan, and against the exact-estimator ceiling: the same

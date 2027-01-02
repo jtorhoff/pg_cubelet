@@ -5,6 +5,32 @@
 pg_cubelet's first release. Entries are relative to pg_pinecone 0.13.0; the ones below this section are
 pg_pinecone's history.
 
+- **`cubelet.auto_maintain`, `cubelet.auto_rebuild_at` and `cubelet.maintenance_max_attempts` are superuser
+  settings**, as `cubelet.maintain_concurrently` is. The worker takes them from its database, whose owner could stop
+  the maintenance of other roles' indexes there, or have it rebuild them at any size.
+- **`cubelet.maintenance_status()` shows an index's row counts only to a role that may `SELECT` from its table**, as
+  `cubelet.index_drift()` does; to others they are `NULL`. `cubelet.doctor()` no longer tells such a role that the
+  table's flat index outgrew its threshold.
+- **Fixed: one index that could not be read made `cubelet.maintenance_status()` fail for all.** Its counts are now
+  `NULL`, with a WARNING.
+- **Fixed: an unexpected error in the check of one index ended the maintenance worker**, and the next one began with the
+  same index, so those after it were never checked. It is now that index's failed attempt, and the round goes on.
+- **The maintenance worker writes nothing when it finds nothing to do.** Each round took two transaction ids and
+  updated the schedule of every index, every other second on an idle server.
+- **A dead index copy whose drop waits for a long transaction holds up one round in 10 minutes, not each**, nor does
+  the server log say so each round.
+- **A cancel, a timeout or a shutdown stops a parallel build in the middle of a k-means iteration.** It waited for the
+  iteration's end, which with 100,000 lists is minutes.
+- **`cubelet.doctor()` warns of more**: of an index whose last check or rebuild failed and is tried again, and, with the
+  launcher running, of a database whose worker finds no free slot or ended in the middle of a round.
+- **Fixed: the workers of a parallel query could each put a copy of an index's centroids in shared memory.** One now
+  reads them and the others wait for it.
+- **Fixed: pages `VACUUM` had freed were not reused after a failover, or a crash that lost the free space map**, until it
+  split or rewrote another list. The next `VACUUM` now finds them.
+- **`VACUUM` stops with an error at a damaged link from a list into another's pages**, as a scan does. It could rewrite
+  such a page as the list's own.
+- **The HINT of more errors is the SQL to run**: the `GRANT` or `SET ROLE` a maintenance function needs, the `ALTER
+  INDEX` that lowers `n_lists`, the query that lists the pg_cubelet indexes, or a partitioned table's.
 - **Searches that read the table from disk are faster.** A scan asks for the pages of the rows it will rescore ahead
   of time, up to `effective_io_concurrency` rows, instead of waiting for one read after another. On 10M rows of
   `halfvec(768)` with empty caches the median query took 10 ms, not 20 to 21 (M1, Docker); with the pages cached it is

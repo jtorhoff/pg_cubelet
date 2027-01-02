@@ -7,8 +7,8 @@
 //!
 //! The read-only walks are here whole and check the chain id of
 //! every page. VACUUM's sweep and an insert's tail append rewrite the
-//! page they hold, so they read it themselves and take only the
-//! [`Hops`] guard.
+//! page they hold, so they read it themselves, check its id too and
+//! take only the [`Hops`] guard.
 
 #![forbid(unsafe_code)]
 
@@ -17,7 +17,7 @@ use std::{collections::HashSet, fmt};
 use pgrx::pg_sys;
 
 use super::{
-    buffer::{Index, Lock, corrupt},
+    buffer::{Index, Lock, PageBuf, corrupt},
     metapage::{self, INVALID_BLOCK, MetaPage},
     pages::{self, DirPage, Geometry, ListPage},
 };
@@ -334,21 +334,32 @@ impl<'rel> Walker<'rel> {
         Ok(())
     }
 
-    /// Each directory entry's `list_head`, in list order, without the
+    /// Each directory entry's chain, in list order, without the
     /// centroids: for the walks that visit every list.
+    pub(crate) fn list_chains(
+        &self,
+        meta: &MetaPage,
+    ) -> Vec<ChainRef> {
+        let mut chains = Vec::with_capacity(meta.n_lists as usize);
+        self.dir_pages(meta, |_, _, page| {
+            chains.extend((0..page.n_entries).map(|i| ChainRef {
+                head: page.list_head(i),
+                id: page.chain_id(i),
+                generation: meta.generation,
+            }));
+        })
+        .unwrap_or_else(|misread| misread.raise(self.index, meta));
+
+        chains
+    }
+
+    /// TEST-ONLY: the heads of [`list_chains`](Self::list_chains).
+    #[cfg(feature = "pg_test")]
     pub(crate) fn list_heads(
         &self,
         meta: &MetaPage,
     ) -> Vec<pg_sys::BlockNumber> {
-        let mut heads = Vec::with_capacity(meta.n_lists as usize);
-        self.dir_pages(meta, |_, _, page| {
-            heads.extend(
-                (0..page.n_entries).map(|i| page.list_head(i)),
-            );
-        })
-        .unwrap_or_else(|misread| misread.raise(self.index, meta));
-
-        heads
+        self.list_chains(meta).iter().map(|c| c.head).collect()
     }
 
     /// The pages [`dir_pages`](Self::dir_pages) visits. For VACUUM,
@@ -369,6 +380,29 @@ impl<'rel> Walker<'rel> {
 
         blocks
     }
+}
+
+/// Page `block` of the chain of id `chain`, locked, for VACUUM, under
+/// which no list is retired; corrupt unless it carries the chain's id
+/// and its whole header lies below `pd_lower` (an edit in place
+/// reaches no further).
+pub(super) fn read_chain_page(
+    index: Index,
+    chain: u32,
+    block: pg_sys::BlockNumber,
+    lock: Lock,
+) -> PageBuf {
+    let page = index.read(block, lock);
+    if pages::chain_id_of(page.used_contents()) != Some(chain) {
+        drop(page);
+        corrupt!(
+            index,
+            "pg_cubelet: corrupt list page at block {block} — \
+             not of chain {chain}"
+        );
+    }
+
+    page
 }
 
 /// A page of a group's directory chain.

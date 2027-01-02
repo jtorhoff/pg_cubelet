@@ -31,7 +31,7 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    kernel::Kernel,
+    kernel::{BLOCK_MAX_LANES, Kernel},
     metric::Metric,
     pages::{BlockScalars, ListPage},
     rabitq::{self, BlockInput, BlockScores, QueryPrep},
@@ -208,7 +208,7 @@ fn score_page_block<'s>(
     page: &ListPage<'_>,
     b: usize,
     scoring: &Scoring<'_>,
-    acc: &'s mut [u32; 64],
+    acc: &'s mut [u32; BLOCK_MAX_LANES],
     scalars: &'s mut BlockScalars,
     scores: &mut BlockScores,
 ) -> BlockInput<'s> {
@@ -247,7 +247,7 @@ pub(crate) fn page_keys(
     out: &mut Vec<f32>,
 ) {
     out.clear();
-    let mut acc = [0u32; 64];
+    let mut acc = [0u32; BLOCK_MAX_LANES];
     let mut scalars = BlockScalars::new();
     let mut scores = BlockScores::new();
 
@@ -276,10 +276,10 @@ pub(crate) fn scan_page(
     counters: &mut ScanCounters,
 ) {
     let lanes = page.lanes();
-    let mut acc = [0u32; 64];
+    let mut acc = [0u32; BLOCK_MAX_LANES];
     let mut scalars = BlockScalars::new();
     let mut scores = BlockScores::new();
-    let mut lo = [0f32; 64];
+    let mut lo = [0f32; BLOCK_MAX_LANES];
 
     for b in 0..page.n_blocks() {
         let live = page.block_live(b);

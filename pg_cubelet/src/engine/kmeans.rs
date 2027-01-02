@@ -947,10 +947,30 @@ impl RowKeys<'_> {
         &self,
         c: usize,
     ) -> f32 {
-        2.0 * match self.metric {
-            Metric::Cosine => self.per_scale * self.norm,
-            _ => self.per_scale * (self.norm + self.norms[c]).powi(2),
+        match self.metric {
+            Metric::Cosine => self.cosine_slack(),
+            _ => self.l2_slack(self.norms[c]),
         }
+    }
+
+    /// [`slack`](Self::slack) by cosine, for any centroid: a row
+    /// whose squares underflow has no bound.
+    fn cosine_slack(&self) -> f32 {
+        if self.norm < distance::TINY_NORM {
+            return f32::INFINITY;
+        }
+
+        2.0 * self.per_scale * self.norm
+    }
+
+    /// [`slack`](Self::slack) by L2, for a centroid of `norm`: at
+    /// least above any sum of terms that underflow.
+    fn l2_slack(
+        &self,
+        norm: f32,
+    ) -> f32 {
+        2.0 * (self.per_scale * (self.norm + norm).powi(2)
+            + f32::MIN_POSITIVE)
     }
 
     /// The most centroid `c`'s exact key can be; infinite where the
@@ -994,12 +1014,8 @@ impl RowKeys<'_> {
         };
         let slack = |norms: &Lanes| -> Lanes {
             match self.metric {
-                Metric::Cosine => {
-                    [2.0 * self.per_scale * self.norm; LANES]
-                }
-                _ => norms.map(|n| {
-                    2.0 * (self.per_scale * (self.norm + n).powi(2))
-                }),
+                Metric::Cosine => [self.cosine_slack(); LANES],
+                _ => norms.map(|n| self.l2_slack(n)),
             }
         };
 
@@ -1252,6 +1268,40 @@ mod tests {
     use crate::engine::bounds::tests::COMPARED;
     use crate::engine::distance::{TILE_COLS, TILE_ROWS};
     use crate::engine::testkit::random_rows;
+
+    /// Vectors whose squares underflow: the keys say nothing, and
+    /// the exact distance decides.
+    #[test]
+    fn tiny_vectors_go_to_their_nearest_centroid() {
+        for metric in [Metric::L2, Metric::Cosine] {
+            for scale in [1.0, 1e-15, 1e-19, 1e-21, 1e-22] {
+                let scaled = |seed: u64, n: usize| {
+                    let mut rows = random_rows(seed, n, 16, 0.0);
+                    rows.iter_mut()
+                        .flatten()
+                        .for_each(|x| *x *= scale);
+                    rows
+                };
+                let centroids = scaled(3, 40);
+                let rows = scaled(4, 64);
+                let keyed = Keyed::new(centroids.clone(), metric);
+                let refs: Vec<&[f32]> =
+                    rows.iter().map(Vec::as_slice).collect();
+                let mut got = vec![0; rows.len()];
+                keyed.nearest_rows(&refs, &mut got);
+                for (row, &got) in rows.iter().zip(&got) {
+                    let want = (0..centroids.len())
+                        .min_by(|&a, &b| {
+                            keyed
+                                .exact(row, a)
+                                .total_cmp(&keyed.exact(row, b))
+                        })
+                        .unwrap();
+                    assert_eq!(got, want, "{metric:?}, {scale}");
+                }
+            }
+        }
+    }
 
     /// As a build trains.
     fn config(

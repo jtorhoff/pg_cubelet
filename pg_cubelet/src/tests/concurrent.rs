@@ -1267,7 +1267,7 @@ fn a_growing_flat_index_warns_to_reindex() {
         "#,
     )
     .expect("an empty flat index");
-    let (_, warnings) = capture_level(pg_sys::WARNING, || {
+    let (_, warnings) = capture_hinted(|| {
         Spi::run(
             r#"
                 INSERT INTO flat_grow
@@ -1285,7 +1285,7 @@ fn a_growing_flat_index_warns_to_reindex() {
         .collect();
     assert_eq!(flat.len(), 2, "{warnings:?}");
     // What stops the worker's rebuild, and what to do without it.
-    for said in ["cubelet.auto_maintain", "REINDEX it"] {
+    for said in ["cubelet.auto_maintain", "REINDEX INDEX"] {
         assert!(flat[0].contains(said), "{warnings:?}");
     }
 
@@ -1302,7 +1302,7 @@ fn a_growing_flat_index_warns_to_reindex() {
         ),
     ] {
         run_sql(setting);
-        let (_, warnings) = capture_warnings(|| {
+        let (_, warnings) = capture_hinted(|| {
             Spi::run_with_args(
                 r#"
                     INSERT INTO flat_grow
@@ -5445,6 +5445,8 @@ fn a_round_retries_a_drop_that_waits_too_long() {
     worker.wait_for_shutdown().expect("the round ended");
     assert_eq!(kept, "ric_idx_ccnew", "the drop gave up");
 
+    crate::worker::test_end_pauses();
+
     // A longer lock_timeout is capped too.
     dblink_exec(
         &conninfo,
@@ -5462,6 +5464,7 @@ fn a_round_retries_a_drop_that_waits_too_long() {
     release();
     assert!(ended, "the round waited out the reader, 10min");
     worker.wait_for_shutdown().expect("the round ended");
+    crate::worker::test_end_pauses();
 
     let (worker, _) = start_round(db);
     worker.wait_for_shutdown().expect("the next round ended");
@@ -6715,4 +6718,149 @@ fn a_calibration_during_a_load_is_repeated_after_it() {
         &dblink_conninfo(),
         &format_sql("DROP DATABASE %I WITH (FORCE)", &[&db]),
     );
+}
+
+/// TEST-ONLY: runs a round's checks in this session, and says whether
+/// that took a transaction id: 1, or 0.
+#[pg_extern]
+fn round_takes_an_xid() -> i64 {
+    crate::maintain::due_round();
+
+    // SAFETY: reads backend state.
+    let xid = unsafe { pg_sys::GetTopTransactionIdIfAny() };
+
+    i64::from(xid != pg_sys::InvalidTransactionId)
+}
+
+/// Nor does a round take a transaction id for an index that is due
+/// and left to its owner, once it has warned of it.
+#[pg_test]
+fn an_idle_round_takes_no_transaction_id() {
+    let db = "cubelet_worker_idle_xid";
+    let (conninfo, _) = drifted_schedule(db);
+    for _ in 0..3 {
+        a_round(db);
+    }
+    let takes =
+        || dblink_i64(&conninfo, "SELECT tests.round_takes_an_xid()");
+    assert_eq!(takes(), 0, "nothing to do");
+
+    dblink_exec(
+        &conninfo,
+        "UPDATE cubelet.index_maintenance SET debt = 10",
+    );
+    assert_eq!(takes(), 1, "premise: it warns");
+    assert_eq!(takes(), 0, "warned of");
+    drop_scratch(db);
+}
+
+/// A round that finds nothing to do writes nothing, and locks no
+/// schedule's row: on an idle server each would take a transaction
+/// id and WAL, every other second.
+#[pg_test]
+fn an_idle_round_writes_no_schedule() {
+    let db = "cubelet_worker_idle";
+    let (conninfo, _) = drifted_schedule(db);
+    // Rebuilds it, then opens the new file's ledger and tests it.
+    for _ in 0..3 {
+        a_round(db);
+    }
+    let row = || {
+        dblink_i64(
+            &conninfo,
+            r#"
+                SELECT
+                    xmin::TEXT::BIGINT * 1000000000
+                    + xmax::TEXT::BIGINT
+                FROM cubelet.index_maintenance
+            "#,
+        )
+    };
+    let before = row();
+    a_round(db);
+    assert_eq!(row(), before, "the row was written or locked");
+    drop_scratch(db);
+}
+
+/// An ERROR no step of a check expects is that index's failure, and
+/// counts: it ended the worker, whose successor began with the same
+/// index and never came to the next.
+#[pg_test]
+fn a_check_that_raises_fails_its_index_alone() {
+    let db = "cubelet_worker_broken";
+    let conninfo = idle_schedule(db);
+    dblink_exec(
+        &conninfo,
+        &format_sql(
+            "CREATE INDEX zzz_idx ON ric USING cubelet %s; DO $d$ \
+             BEGIN PERFORM cubelet.schedule_maintenance('zzz_idx', \
+             'infinity'); END $d$; UPDATE cubelet.index_maintenance \
+             SET last_checked_at = NULL",
+            &[&RIC_IDX],
+        ),
+    );
+    // Recording a check of the first index raises, a failure not.
+    dblink_exec(
+        &conninfo,
+        r#"
+            CREATE FUNCTION broken() RETURNS TRIGGER
+                LANGUAGE plpgsql
+                AS $f$
+            BEGIN
+                RAISE EXCEPTION 'broken on purpose';
+            END
+            $f$;
+
+            CREATE TRIGGER broken
+                BEFORE UPDATE ON cubelet.index_maintenance
+                FOR EACH ROW
+                WHEN (NEW.index_relid = 'ric_idx'::REGCLASS
+                    AND NEW.last_error IS NULL)
+                EXECUTE FUNCTION broken()
+        "#,
+    );
+    a_round(db);
+    assert_eq!(
+        scheduled_where(
+            &conninfo,
+            "index_relid = 'ric_idx'::REGCLASS AND attempts = 1 AND \
+             last_error = 'broken on purpose'",
+        ),
+        1,
+        "counted"
+    );
+    assert_eq!(
+        scheduled_where(
+            &conninfo,
+            "index_relid = 'zzz_idx'::REGCLASS AND attempts = 0 AND \
+             last_checked_at IS NOT NULL",
+        ),
+        1,
+        "the next was checked"
+    );
+    drop_scratch(db);
+}
+
+/// A drop whose wait ran out is not tried again by the next rounds,
+/// nor by the worker that follows one that exits idle: each try holds
+/// them up for the whole wait.
+#[pg_test]
+fn a_blocked_drop_holds_up_one_round_only() {
+    let db = "cubelet_worker_drop_pause";
+    let conninfo = idle_schedule(db);
+    invalid_index(&conninfo, "ric_idx_ccnew", RIC_IDX);
+    hold(
+        &conninfo,
+        &["BEGIN", "LOCK TABLE ric IN ACCESS SHARE MODE"],
+    );
+    let began = std::time::Instant::now();
+    for _ in 0..2 {
+        let (worker, _) = start_rounds(db, 2);
+        worker.wait_for_shutdown().expect("the rounds ended");
+    }
+    let took = began.elapsed().as_secs();
+    release();
+    assert_eq!(invalid_indexes(&conninfo), 1, "premise: blocked");
+    assert!((4..10).contains(&took), "one wait of 5 s: {took} s");
+    drop_scratch(db);
 }

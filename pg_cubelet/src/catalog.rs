@@ -1,8 +1,8 @@
 //! Catalog lookups shared by the access method,
 //! `cubelet.create_index` and the maintenance surface, through
-//! `pg.rs`'s syscache wrappers; only [`extension_version`] uses SPI
-//! (no `pg_extension` wrapper yet). Identifiers returned come from
-//! `pg_catalog`; SQL takes them as `%I` args of
+//! `pg.rs`'s syscache wrappers; only [`extension_version`] and
+//! [`owner_name`] use SPI (no wrapper yet). Identifiers returned
+//! come from `pg_catalog`; SQL takes them as `%I` args of
 //! `spi::format_sql`.
 
 #![forbid(unsafe_code)]
@@ -78,6 +78,23 @@ pub(crate) fn extension_version(name: &str) -> Option<String> {
         &[name.into()],
     )
     .expect("pg_cubelet: extension version query failed")
+}
+
+/// The name of the role that owns `relid`, `None` for a relation
+/// dropped meanwhile.
+pub(crate) fn owner_name(relid: pg_sys::Oid) -> Option<String> {
+    read_one::<String>(
+        r#"
+            SELECT (
+                SELECT pg_catalog.pg_get_userbyid(c.relowner)::TEXT
+                FROM pg_catalog.pg_class AS c
+                WHERE
+                    c.oid = $1
+            )
+        "#,
+        &[relid.into()],
+    )
+    .expect("pg_cubelet: the relation owner lookup failed")
 }
 
 /// Every live column of `relid`, in `attnum` order.

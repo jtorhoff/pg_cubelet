@@ -1,9 +1,9 @@
-// =========================================================================
+// ===================================================================
 // `cubelet.iterative_scan = auto` (the default): a native index's
 // first batch is exactly what `off` returns, and a `LIMIT`
 // the first batch cannot fill is served by a `relaxed_order`
 // continuation that leaves the rows already handed out aside.
-// =========================================================================
+// ===================================================================
 
 /// `vectors` behind a native index at its calibrated defaults
 /// (`index_with`: more reloptions).

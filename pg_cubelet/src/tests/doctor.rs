@@ -699,3 +699,77 @@ fn the_reading_functions_take_no_transaction_id() {
 
     split_drop_db(db);
 }
+
+/// Where pgvector is not installed, the install `doctor` is there to
+/// diagnose, it still returns every row, and
+/// `_install_opclasses()` warns and does nothing.
+#[pg_test]
+fn doctor_reports_a_database_without_pgvector() {
+    let db = "cubelet_no_pgvector";
+    let conninfo = concurrent_db(db);
+    for sql in [
+        "DROP EXTENSION pg_cubelet",
+        "DROP EXTENSION vector",
+        "CREATE EXTENSION pg_cubelet",
+        "DO $d$ BEGIN PERFORM cubelet._install_opclasses(); END $d$",
+    ] {
+        dblink_exec(&conninfo, sql);
+    }
+    let failing = dblink_i64(
+        &conninfo,
+        r#"
+            SELECT COUNT(*)
+            FROM cubelet.doctor()
+            WHERE
+                check_name IN ('pgvector', 'operator_classes')
+                AND status = 'fail'
+                AND hint LIKE '%CREATE EXTENSION vector%'
+        "#,
+    );
+    let rows = dblink_i64(
+        &conninfo,
+        "SELECT COUNT(*) FROM cubelet.doctor()",
+    );
+    split_drop_db(db);
+    assert_eq!((failing, rows), (2, 10));
+}
+
+/// Of a table the caller may not read, `doctor` does not say that its
+/// index outgrew its threshold: that tells of the rows.
+#[pg_test]
+fn doctor_does_not_tell_of_an_unreadable_tables_growth() {
+    install_am_opclasses();
+    run_sql(
+        r#"
+            CREATE TABLE doctor_hidden (
+                id BIGINT,
+                embedding VECTOR(8)
+            );
+
+            CREATE INDEX doctor_hidden_idx ON doctor_hidden
+                USING cubelet (embedding vector_l2_ops) WITH
+                (small_n_threshold = 10);
+
+            INSERT INTO doctor_hidden
+            SELECT
+                g,
+                array_fill(g::REAL, ARRAY[8])::VECTOR(8)
+            FROM GENERATE_SERIES(1, 30) AS g;
+
+            ANALYZE doctor_hidden;
+
+            SET cubelet.auto_maintain = on;
+
+            CREATE ROLE doctor_stranger;
+
+            GRANT USAGE ON SCHEMA cubelet TO doctor_stranger
+        "#,
+    );
+    let (_, detail, _) = doctor_check(&doctor_rows(), "worker");
+    assert!(detail.contains("doctor_hidden_idx"), "{detail}");
+
+    run_sql("SET ROLE doctor_stranger");
+    let (_, detail, _) = doctor_check(&doctor_rows(), "worker");
+    run_sql("RESET ROLE");
+    assert!(!detail.contains("doctor_hidden_idx"), "{detail}");
+}

@@ -4,7 +4,10 @@
 
 #![forbid(unsafe_code)]
 
-use pgrx::{pg_sys, spi::Spi};
+use pgrx::{
+    pg_sys,
+    spi::{Spi, SpiResult, SpiTupleTable},
+};
 
 use crate::{
     catalog::extension_version,
@@ -17,7 +20,7 @@ use crate::{
     opclass::{VectorType, opclass_names},
     maintain::{FlatGrowth, Grown, flat_growth},
     spi::read_one,
-    worker::{self, LeftOut},
+    worker::{self, LeftOut, Trouble},
 };
 
 /// `(check_name, status, detail, hint)`.
@@ -127,6 +130,9 @@ fn checks() -> Vec<DoctorRow> {
             outgrown,
             &serve_hint(&left_out),
         ),
+        None if running && let Some(trouble) = worker::trouble() => {
+            trouble_check(trouble, wants_worker, outgrown)
+        }
         _ => worker_check(
             running,
             WORKER_ENABLED.get(),
@@ -881,15 +887,8 @@ impl Seen {
             .flatten()
             .filter(|growth| growth.schedules())
             .and_then(FlatGrowth::grown)
-            // Whether it is too large goes by the caller's own
-            // setting, which would tell them its rows.
-            .map(|grown| {
-                if may_read {
-                    grown
-                } else {
-                    Grown::Rebuild
-                }
-            });
+            // It tells of the table's rows.
+            .filter(|_| may_read);
 
         Seen::Read {
             readable,
@@ -1058,6 +1057,34 @@ fn worker_check(
     }
 }
 
+/// [`worker_check`] where a launcher runs, but this database's worker
+/// has not started or has died ([`Trouble`]).
+fn trouble_check(
+    trouble: Trouble,
+    wants_worker: bool,
+    outgrown: &[String],
+) -> DoctorRow {
+    let (detail, hint) = match trouble {
+        Trouble::NoSlot => (
+            "launcher running, but no background worker slot has \
+             been free for this database's worker",
+            "raise max_worker_processes and restart, or set \
+             cubelet.databases to the databases that have pg_cubelet",
+        ),
+        Trouble::CutOff => (
+            "launcher running, but this database's last worker ended \
+             in the middle of a round",
+            "the server log says why; the launcher starts another, \
+             so run SELECT * FROM cubelet.doctor() again in a minute",
+        ),
+    };
+    if !wants_worker {
+        return ok("worker", format!("{detail} ({NOT_NEEDED})"));
+    }
+
+    warn("worker", format!("{detail}; {}", stalled(outgrown)), hint)
+}
+
 const NOT_NEEDED: &str = "nothing needs it: no scheduled maintenance \
                           is due to run";
 
@@ -1126,9 +1153,14 @@ fn serve_hint(left_out: &LeftOut) -> String {
 /// `cubelet.index_maintenance`, as far as this role may read it.
 #[derive(Default)]
 struct Schedules {
+    /// Reading the table failed: nothing else is known.
+    error: Option<String>,
     /// `None`: the role cannot read the table.
     count: Option<i64>,
     parked: Vec<String>,
+    /// Those whose last check or rebuild failed, and that the worker
+    /// tries again: quoted `schema.index`.
+    failing: Vec<String>,
     /// Those the worker warned are due and that were not rebuilt
     /// since: quoted `schema.index`.
     due: Vec<String>,
@@ -1139,16 +1171,21 @@ struct Schedules {
 
 impl Schedules {
     fn read() -> Self {
+        Self::try_read().unwrap_or_else(|e| Schedules {
+            error: Some(e.to_string()),
+            ..Schedules::default()
+        })
+    }
+
+    fn try_read() -> SpiResult<Self> {
         let readable = read_one::<bool>(
             "SELECT pg_catalog.has_table_privilege('cubelet.\
              index_maintenance', 'SELECT')",
             &[],
-        )
-        .ok()
-        .flatten()
+        )?
         .unwrap_or(false);
         if !readable {
-            return Schedules::default();
+            return Ok(Schedules::default());
         }
         let count = read_one::<i64>(
             r#"
@@ -1156,9 +1193,7 @@ impl Schedules {
                 FROM cubelet.index_maintenance
             "#,
             &[],
-        )
-        .ok()
-        .flatten();
+        )?;
         let parked = Spi::connect(|client| {
             client
                 .select(
@@ -1180,12 +1215,35 @@ impl Schedules {
                     None,
                     &[],
                 )
-                .map(|rows| {
-                    rows.map(|row| crate::spi::col(&row, "name"))
-                        .collect()
-                })
-                .unwrap_or_default()
-        });
+                .map(names)
+        })?;
+
+        let failing = Spi::connect(|client| {
+            client
+                .select(
+                    r#"
+                        SELECT
+                            pg_catalog.format(
+                                '%I.%I', n.nspname, c.relname
+                            ) AS name
+                        FROM
+                            cubelet.index_maintenance AS m
+                        JOIN
+                            pg_catalog.pg_class AS c
+                            ON c.oid = m.index_relid::OID
+                        JOIN
+                            pg_catalog.pg_namespace AS n
+                            ON n.oid = c.relnamespace
+                        WHERE
+                            m.last_error IS NOT NULL
+                            AND NOT m.queue_parked
+                        ORDER BY 1
+                    "#,
+                    None,
+                    &[],
+                )
+                .map(names)
+        })?;
 
         let due = Spi::connect(|client| {
             client
@@ -1210,12 +1268,8 @@ impl Schedules {
                     None,
                     &[],
                 )
-                .map(|rows| {
-                    rows.map(|row| crate::spi::col(&row, "name"))
-                        .collect()
-                })
-                .unwrap_or_default()
-        });
+                .map(names)
+        })?;
 
         // A setting is stored as it was typed: `off`, `0`, `no`.
         let uncounted = read_one::<bool>(
@@ -1257,18 +1311,23 @@ impl Schedules {
                     )
             "#,
             &[],
-        )
-        .ok()
-        .flatten()
+        )?
         .unwrap_or(false);
 
-        Schedules {
+        Ok(Schedules {
+            error: None,
             count,
             parked,
+            failing,
             due,
             uncounted,
-        }
+        })
     }
+}
+
+/// The `name` column of `rows`.
+fn names(rows: SpiTupleTable<'_>) -> Vec<String> {
+    rows.map(|row| crate::spi::col(&row, "name")).collect()
 }
 
 /// The indexes whose rebuild the worker leaves to the owners: the
@@ -1318,6 +1377,14 @@ fn schedules_check(
     schedules: &Schedules,
     auto_maintain: bool,
 ) -> DoctorRow {
+    if let Some(error) = &schedules.error {
+        return warn(
+            "maintenance",
+            format!("not checked: {error}"),
+            "run SELECT * FROM cubelet.doctor() again; if the error \
+             stays, see the server log",
+        );
+    }
     let Some(count) = schedules.count else {
         return warn(
             "maintenance",
@@ -1336,6 +1403,18 @@ fn schedules_check(
             "cubelet.maintenance_status() shows last_error; fix the \
              cause, then run cubelet.schedule_maintenance(idx) \
              again to clear the park",
+        );
+    }
+    if !schedules.failing.is_empty() {
+        return warn(
+            "maintenance",
+            format!(
+                "failed last, and tried again: {}",
+                schedules.failing.join(", ")
+            ),
+            "SELECT * FROM cubelet.maintenance_status() shows \
+             last_error and retry_after; a schedule that keeps \
+             failing parks",
         );
     }
     if schedules.uncounted && count > 0 {
@@ -2179,6 +2258,41 @@ mod tests {
                 .2
                 .contains("auto_maintain is off")
         );
+    }
+
+    #[test]
+    fn a_failing_schedule_and_a_failed_read_warn() {
+        let failing = Schedules {
+            count: Some(2),
+            failing: vec!["public.idx".into()],
+            ..Schedules::default()
+        };
+        let row = maintenance_check(&failing, true, &[]);
+        assert_eq!(status_of(&row), "warn");
+        assert!(row.2.contains("public.idx"), "{row:?}");
+        assert!(row.3.unwrap().contains("maintenance_status()"));
+
+        let failed = Schedules {
+            error: Some("no such thing".into()),
+            ..Schedules::default()
+        };
+        let row = maintenance_check(&failed, true, &[]);
+        assert_eq!(status_of(&row), "warn");
+        assert!(row.2.contains("no such thing"), "{row:?}");
+    }
+
+    #[test]
+    fn a_worker_that_does_not_run_warns_beside_its_launcher() {
+        for (trouble, said) in [
+            (Trouble::NoSlot, "max_worker_processes"),
+            (Trouble::CutOff, "server log"),
+        ] {
+            let row = trouble_check(trouble, true, &[]);
+            assert_eq!(status_of(&row), "warn");
+            assert!(hint_of(&row).contains(said), "{row:?}");
+            let row = trouble_check(trouble, false, &[]);
+            assert_eq!(status_of(&row), "ok");
+        }
     }
 
     #[test]

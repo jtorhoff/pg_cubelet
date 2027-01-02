@@ -3,12 +3,15 @@
 
 #![forbid(unsafe_code)]
 
+use std::panic::AssertUnwindSafe;
+
 use pgrx::{PgRelation, prelude::*, spi::Spi};
 
 use super::{ACCESS_SHARE, Drift, compute_drift, open_native};
 use crate::{
+    catalog,
     engine::{buffer::OpenIndex, metapage},
-    errors, pg,
+    errors, guard, pg,
     spi::{format_sql, read_one},
 };
 
@@ -24,11 +27,18 @@ pub(super) fn require_table_owner(
     let table_relid = pg::index_table(idx.oid());
 
     if !pg::owns_relation(table_relid, pg::current_user()) {
-        errors::no_privilege(format!(
+        let error = errors::no_privilege(format!(
             "{func}: must own the table of {} (or be superuser)",
             format_sql("%I.%I", &[&idx.namespace(), &idx.name()])
-        ))
-        .hint("run it as the table's owner or a superuser")
+        ));
+        match catalog::owner_name(table_relid) {
+            Some(owner) => error.hint(format_sql(
+                "run it as the table's owner or a superuser: SET \
+                 ROLE %I",
+                &[&owner],
+            )),
+            None => error,
+        }
         .raise();
     }
 }
@@ -39,6 +49,13 @@ pub(super) fn require_table_owner(
 /// ownership (see [`require_table_owner`]); `scheduled_by` records
 /// the caller. A new threshold keeps the debt run up so far.
 pub(crate) fn schedule_maintenance(
+    idx: PgRelation,
+    debt_threshold: f64,
+) {
+    pg::with_safe_search_path(|| schedule(idx, debt_threshold));
+}
+
+fn schedule(
     idx: PgRelation,
     debt_threshold: f64,
 ) {
@@ -133,6 +150,10 @@ struct ScheduleRow {
 /// has another file, which no round has seen yet. A dropped index
 /// shows `'<dropped:OID>'` and `NULL` drift, never an error.
 pub(crate) fn maintenance_status() -> Vec<MaintenanceStatusRow> {
+    pg::with_safe_search_path(status_rows)
+}
+
+fn status_rows() -> Vec<MaintenanceStatusRow> {
     let rows: Vec<ScheduleRow> = Spi::connect(|client| {
         client
             .select(
@@ -207,9 +228,11 @@ pub(crate) fn maintenance_status() -> Vec<MaintenanceStatusRow> {
 
 /// `(index_name, drift)` for `index_relid` — `drift = None` (and a
 /// `'<dropped:OID>'` name) if it no longer resolves, and `None` for
-/// an index this build cannot read or a temporary one, which only its
-/// session can, so one such index leaves the other rows and its own
-/// `last_error` readable.
+/// an index this build cannot read, a temporary one, which only its
+/// session can, or one whose table the caller may not `SELECT` from
+/// (`index_drift` refuses those). A read that raises is a WARNING, so
+/// one such index leaves the other rows and its own `last_error`
+/// readable.
 fn live_drift(index_relid: pg_sys::Oid) -> (String, Option<Drift>) {
     let exists = read_one::<bool>(
         r#"
@@ -239,10 +262,32 @@ fn live_drift(index_relid: pg_sys::Oid) -> (String, Option<Drift>) {
         return (name, None);
     };
     let index = open.index();
-    if index.is_temporary() || !metapage::peek(index).1 {
+    let may_read = catalog::has_select_privilege(index.table_oid())
+        == Some(true);
+    if !may_read || index.is_temporary() {
         return (index.name(), None);
     }
-    let meta = metapage::read(index);
+    // A block 0 that cannot be read (a checksum, the disk) raises.
+    let drift = guard::rolled_back_caught_unless(
+        AssertUnwindSafe(|| {
+            metapage::peek(index)
+                .1
+                .then(|| compute_drift(index, &metapage::read(index)))
+        }),
+        guard::Caught::ends_the_call,
+    )
+    .unwrap_or_else(|caught| {
+        errors::Notice::new(format!(
+            "pg_cubelet: reading index {} failed: {} (SQLSTATE {})",
+            index.qualified_name(),
+            caught.message,
+            guard::sqlstate(caught.code)
+        ))
+        .hint(format!("if the error stays: {}", index.reindex_hint()))
+        .warning();
 
-    (index.name(), Some(compute_drift(index, &meta)))
+        None
+    });
+
+    (index.name(), drift)
 }

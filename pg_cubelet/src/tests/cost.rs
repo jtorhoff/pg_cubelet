@@ -1,7 +1,7 @@
-// =========================================================================
+// ===================================================================
 // amcostestimate (`engine/cost.rs`): a realistic clustered index wins
 // at enable_seqscan = on, and a tiny (flat) table still seqscans.
-// =========================================================================
+// ===================================================================
 
 /// On a realistic clustered table the planner picks the index at
 /// `enable_seqscan = on`. 50k x 16d with pool 200 (rescore_multiplier

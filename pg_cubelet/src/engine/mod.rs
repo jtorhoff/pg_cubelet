@@ -39,12 +39,16 @@
 //!   and list pages (used by `build`, `scan`, and `vacuum`).
 //! - [`stats`]: the per-index filter-value sketch feeding the
 //!   two-mode filtered scan's cardinality estimate.
+//! - [`filter`]: the filter column's kinds and stored values.
 //! - [`build`]: `ambuild`'s body, a module per phase.
+//! - [`vacuum`]: `ambulkdelete`'s sweep of dead TIDs.
 //! - [`rebuild`]: the SQL that rebuilds an index, for HINTs.
 //! - [`calibration_queries`]: the `calibration_queries` reloption:
 //!   its table spec parsed, and the query rows drawn from it.
 //! - [`calibrate`]: the build-time sample that picks the default
 //!   probe count and rescore pool for a recall target.
+//! - [`recalibrate`]: the probe count measured anew, without a
+//!   rebuild.
 //! - [`blockscan`]: the block scan of a list page and the error-bound
 //!   early stop of the rescore (pure functions: no Postgres).
 //! - [`scan`]: `amgettuple`'s body (mode-H IVF probe scored by RaBitQ

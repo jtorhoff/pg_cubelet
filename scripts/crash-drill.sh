@@ -91,7 +91,7 @@ echo "== crash-drill: dedicated instance PGDATA=$PGDATA (own port/socket) ==" >&
 # bash 3.2, no associative arrays -- per-leg RESULT_<LEG>/NOTE_<LEG> scalars
 # via printf -v / indirect expansion).
 # ---------------------------------------------------------------------------
-LEG_ORDER=(SETUP D1_AMBUILD D2_POST_BUILD D3_MIDSCAN D4_UNLOGGED D5_VACUUM D6_REPLICA D7_INSERT D8_CONCURRENT TEARDOWN)
+LEG_ORDER=(SETUP D1_AMBUILD D2_POST_BUILD D3_MIDSCAN D4_UNLOGGED D5_VACUUM D6_REPLICA D7_INSERT D8_CONCURRENT D9_SPLIT TEARDOWN)
 
 record() {
     printf -v "RESULT_$1" '%s' "$2"
@@ -1252,7 +1252,100 @@ drill_concurrent_inserts() {
 }
 
 # ---------------------------------------------------------------------------
-# Run all eight legs. Each is independent (its own table/index), so one
+# D9: kill while VACUUM splits lists -- a split writes its new chains, seals the old one and only then names
+# the new ones in the directory. Wherever the kill lands, each row must be in the lists once after the replay,
+# and the next VACUUM must finish the work.
+# ---------------------------------------------------------------------------
+# How many entries the lists' TIDs and the heap's differ by, duplicates counted.
+tid_diff() {
+    db -tAc "WITH chain AS (SELECT unnest(tids) AS t FROM cubelet._debug_list_pages('$1_idx')),
+                  heap AS (SELECT ctid::text AS t FROM $1)
+             SELECT (SELECT count(*) FROM (SELECT t FROM chain EXCEPT ALL SELECT t FROM heap) x)
+                  + (SELECT count(*) FROM (SELECT t FROM heap EXCEPT ALL SELECT t FROM chain) y)" | tail -n1
+}
+
+list_count() { db -tAc "SELECT max(list_idx) + 1 FROM cubelet._debug_list_pages('$1_idx')" 2>/dev/null | tail -n1; }
+
+drill_split() {
+    record D9_SPLIT RUNNING "kill -9 while VACUUM splits lists"
+    leg_precheck D9_SPLIT || return
+    local table=crash9 n=50000 dim=64 nclust=400
+
+    db -c "DROP TABLE IF EXISTS $table, ${table}_centers CASCADE" >/dev/null
+    gen_clustered_table "$table" "$n" "$dim" "$nclust"
+    if ! db -c "CREATE INDEX ${table}_idx ON $table USING cubelet (embedding vector_l2_ops) WITH (seed = 19, n_lists = 990)" \
+        || ! db -c "INSERT INTO $table (id, embedding)
+                    SELECT gs, (ARRAY(SELECT (e + (random() - 0.5) * 0.5)::real
+                                      FROM unnest(c.v::real[]) WITH ORDINALITY AS u(e, ord) ORDER BY ord))::vector
+                    FROM generate_series($((n + 1)), $((n + 20000))) gs JOIN ${table}_centers c ON c.c = 1 + (gs % 20)" \
+        || ! db -c "CHECKPOINT"
+    then
+        record D9_SPLIT FAIL "the index to split could not be made"
+        return
+    fi
+
+    # The cost delay makes the splits last, as in D5: 5 ms after every page written.
+    local before; before="$(list_count "$table")"
+    local outfile; outfile="$(mktemp)"
+    PGOPTIONS='-c vacuum_cost_delay=5 -c vacuum_cost_page_dirty=200 -c vacuum_cost_limit=200' \
+        "$PSQL" -h "$SOCKDIR" -p "$PORT" -U "$PGUSER" -v ON_ERROR_STOP=1 -d "$DBNAME" -c "VACUUM $table" >"$outfile" 2>&1 &
+    local bgpid=$! lists="$before"
+    while kill -0 "$bgpid" 2>/dev/null; do
+        lists="$(list_count "$table")"
+        [ "${lists:-0}" -gt "$before" ] && break
+        sleep 0.02
+    done
+    local mark; mark="$(log_mark)"
+    crash_kill
+    wait "$bgpid" 2>/dev/null
+    local finished; finished="$(grep -c '^VACUUM' "$outfile")"
+    rm -f "$outfile"
+
+    if ! restart_instance; then
+        record D9_SPLIT FAIL "instance did not come back up after the kill"
+        return
+    fi
+    if ! log_since_clean "$mark"; then
+        record D9_SPLIT FAIL "PANIC/ERROR replaying the splits"
+        return
+    fi
+    if [ "$finished" != 0 ] || [ "${lists:-0}" -le "$before" ]; then
+        record D9_SPLIT MISSED "$before lists before, ${lists:-none} at the kill, VACUUM finished: $finished"
+        return
+    fi
+    local diff; diff="$(tid_diff "$table")"
+    if [ "$diff" != 0 ]; then
+        record D9_SPLIT FAIL "after the replay the lists and the heap differ by ${diff:-an error} entries"
+        return
+    fi
+    local replayed after
+    replayed="$(list_count "$table")"
+    if ! db -c "VACUUM $table"; then
+        record D9_SPLIT FAIL "the next VACUUM did not complete"
+        return
+    fi
+    after="$(list_count "$table")"
+    diff="$(tid_diff "$table")"
+    if [ "$diff" != 0 ] || [ "$after" -le "$replayed" ]; then
+        record D9_SPLIT FAIL "the next VACUUM left $after lists of $replayed, and ${diff:-an error} entries that differ"
+        return
+    fi
+    # Rows of the lists that were split, each found by its own vector over every list: that its code and its
+    # list's centroid belong together. Not recall at the calibrated probe count, which the splits outgrew.
+    local sid got
+    for sid in $((n + 1)) $((n + 5000)) $((n + 10007)) $((n + 15013)) $((n + 20000)); do
+        got="$(db -tAc "SET enable_seqscan = off; SET cubelet.am_enabled = on; SET cubelet.scan_fraction = 1.0; \
+            SELECT id FROM $table ORDER BY embedding <-> (SELECT embedding FROM $table WHERE id = $sid) LIMIT 1" | tail -n1)"
+        if [ "$got" != "$sid" ]; then
+            record D9_SPLIT FAIL "row $sid, of a split list, does not find itself (top-1 was '$got')"
+            return
+        fi
+    done
+    record D9_SPLIT PASS "killed at $lists lists of $before: every row was in the lists once after the replay, and the next VACUUM split on to $after; 5/5 sampled rows find themselves"
+}
+
+# ---------------------------------------------------------------------------
+# Run all nine legs. Each is independent (its own table/index), so one
 # leg's failure never blocks the rest -- the report is the deliverable.
 # ---------------------------------------------------------------------------
 run_leg D1_AMBUILD drill_ambuild
@@ -1263,5 +1356,6 @@ run_leg D5_VACUUM drill_vacuum_sweep
 run_leg D6_REPLICA drill_replica
 run_leg D7_INSERT drill_insert_batch
 run_leg D8_CONCURRENT drill_concurrent_inserts
+run_leg D9_SPLIT drill_split
 
 echo "== all legs complete; handing off to teardown (EXIT trap) ==" >&2

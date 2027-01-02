@@ -44,12 +44,19 @@ fn require_readable(
     };
 
     if !readable {
+        let role = pg::role_name(pg::current_user());
         errors::no_privilege(format!(
-            "{func}: insufficient privilege — SELECT on the table \
-             of {} is required",
+            "{func}: insufficient privilege: SELECT on the table of \
+             {} is required",
             format_sql("%I.%I", &[&idx.namespace(), &idx.name()])
         ))
-        .hint("GRANT SELECT on the underlying table to this role")
+        .hint(format_sql(
+            "as the table's owner: GRANT SELECT ON %s TO %I",
+            &[
+                &crate::catalog::display_name_of(table_relid),
+                &role.unwrap_or_default(),
+            ],
+        ))
         .raise();
     }
 }

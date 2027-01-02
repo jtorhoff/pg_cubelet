@@ -27,7 +27,7 @@ use pgrx::prelude::*;
 
 use super::{
     buffer::{self, Image, Index, Lock},
-    chain::{Chain, Walker},
+    chain::{Chain, Walker, read_chain_page},
     heap::tid_of,
     metapage::{INVALID_BLOCK, MetaPage},
     pages::{Geometry, ListBody, ListPage},
@@ -57,9 +57,9 @@ pub(crate) fn bulk_delete(
 
     let mut live = 0u64;
     let mut dead = 0u64;
-    for head in walker.list_heads(meta) {
+    for chain in walker.list_chains(meta) {
         let mut hops = walker.hops(Chain::List);
-        let mut block = head;
+        let mut block = chain.head;
         while block != INVALID_BLOCK {
             hops.step();
             // Between pages, with no buffer held: honour
@@ -67,7 +67,7 @@ pub(crate) fn bulk_delete(
             crate::pg::vacuum_delay();
             block = sweep_page(
                 index,
-                block,
+                (chain.id, block),
                 &geometry,
                 &mut is_dead,
                 &mut live,
@@ -79,13 +79,15 @@ pub(crate) fn bulk_delete(
     SweepStats { live, dead }
 }
 
-/// Sweeps one list page: rewrites it in place (same `next_block`,
-/// fewer records) only if a record died, and returns `next_block`.
+/// Sweeps page `block` of the list of chain id `chain`: rewrites it
+/// in place (same `next_block`, fewer records) only if a record
+/// died, and returns `next_block`. A page of another chain, which a
+/// damaged link leads to, is corruption: rewritten, it would spread.
 /// Filter values/null flags are compacted with the codes, or filtered
 /// scans would misfilter the survivors.
 fn sweep_page(
     index: Index,
-    block: pg_sys::BlockNumber,
+    (chain, block): (u32, pg_sys::BlockNumber),
     geometry: &Geometry,
     is_dead: &mut impl FnMut(pg_sys::ItemPointerData) -> bool,
     live: &mut u64,
@@ -95,7 +97,8 @@ fn sweep_page(
     // lock serializes it with `aminsert` (VACUUM doesn't block
     // inserts); chains are append-only, so a record appended behind
     // the sweep is live and left for the next VACUUM.
-    let mut page = index.read(block, Lock::Exclusive);
+    let mut page =
+        read_chain_page(index, chain, block, Lock::Exclusive);
     let list_page = match ListPage::parse_with(
         page.contents(),
         geometry,

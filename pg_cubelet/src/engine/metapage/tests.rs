@@ -217,7 +217,7 @@ fn calibration_words_round_trip() {
 fn the_queries_source_rides_in_two_bits_above_the_sample_count() {
     let base = pack_calibration(100, 200, true, 0.97, 0.95);
     assert_eq!(base[0], 100 | 200 << 16, "no source reads as rows");
-    assert_eq!(queries_source_in(base), QueriesSource::Rows);
+    assert_eq!(queries_source_in(base), Some(QueriesSource::Rows));
     for (source, bits) in [
         (QueriesSource::Rows, 0),
         (QueriesSource::Table, 1),
@@ -226,7 +226,7 @@ fn the_queries_source_rides_in_two_bits_above_the_sample_count() {
         let words = with_queries_source(base, source);
         assert_eq!(words[0], base[0] | bits << 29, "{source:?}");
         assert_eq!(words[1..], base[1..]);
-        assert_eq!(queries_source_in(words), source);
+        assert_eq!(queries_source_in(words), Some(source));
         assert_eq!(
             unpack_calibration(words),
             (100, 200, true, 0.97, 0.95)
@@ -244,11 +244,14 @@ fn the_queries_source_rides_in_two_bits_above_the_sample_count() {
         unpack_calibration(not_reached),
         (2000, 2_047, false, 0.9, 0.95)
     );
-    assert_eq!(queries_source_in(not_reached), QueriesSource::Table);
+    assert_eq!(
+        queries_source_in(not_reached),
+        Some(QueriesSource::Table)
+    );
     assert_eq!(
         queries_source_in([0b11 << 29, 0, 0]),
-        QueriesSource::Rows,
-        "an unknown source reads as rows"
+        None,
+        "no build writes it: corrupt"
     );
     assert_eq!(
         [
@@ -757,8 +760,11 @@ fn a_fallback_is_stored_and_reported() {
             raw.calib_recall_bits,
             raw.target_recall_bits,
         ];
-        assert_eq!(fallback_in(words), page.calib_fallback);
-        assert_eq!(queries_source_in(words), page.calib_queries);
+        assert_eq!(fallback_in(words), Some(page.calib_fallback));
+        assert_eq!(
+            queries_source_in(words),
+            Some(page.calib_queries)
+        );
         let (pool, samples, reached, ..) = unpack_calibration(words);
         assert_eq!(
             (pool, samples, reached),
@@ -772,8 +778,8 @@ fn a_fallback_is_stored_and_reported() {
         ..calibrated
     };
     assert!(untrusted_field_problem(&bad).is_some(), "{bad:?}");
-    // Bits 2, a value no build writes now, read as none.
-    assert_eq!(Fallback::from_bits(2), Fallback::None);
+    // Values no build writes: corrupt.
+    assert_eq!([2, 3].map(Fallback::from_bits), [None; 2]);
 }
 
 /// The doctor's peek: only an index of this format whose build did

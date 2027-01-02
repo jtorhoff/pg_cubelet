@@ -1,8 +1,8 @@
-// =========================================================================
+// ===================================================================
 // Composite filter key + two-mode filtered scan. Ground truth is
 // brute-force SQL over pgvector's operator (a forced seqscan), never
 // a second Rust distance implementation.
-// =========================================================================
+// ===================================================================
 
 /// DDL-shape validation: each unsupported layout must
 /// fail at `CREATE INDEX` time with an explicit, remedy-naming
@@ -49,7 +49,7 @@ fn am_filtered_ddl_validation_errors() {
              vector_l2_ops, (tenant + 1))",
             &[&format!("{table}_i3"), &table],
         ),
-        "not an expression",
+        "filter column must be a plain",
     );
     // Unsupported filter type: bool has no pg_cubelet opclass at
     // all, so Postgres's own opclass resolution produces

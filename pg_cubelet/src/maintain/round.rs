@@ -23,16 +23,22 @@ use super::{
     table::{
         Attempt, Failure, Outcome, Pause, Why, attempt, candidates,
         count_failure, held_by_another, is_exempt, is_put_off,
-        log_failure, move_to_copy, note_rebuild, purge_gone,
-        record_failure, record_success, warn_due,
+        log_failure, move_to_copy, note_rebuild, note_transient,
+        purge_gone, record_failure, record_success, warn_due,
     },
 };
-use crate::{guard, pg::DbText, spi::format_sql, worker::wake};
+use crate::{
+    guard::{self, Caught},
+    pg::DbText,
+    spi::format_sql,
+    worker::wake,
+};
 
 thread_local! {
-    /// The indexes (`None`: the round itself) passed over because
-    /// another transaction held what they need, each with when it
-    /// last was, counted by [`TIMES`]: said once.
+    /// The indexes (`None`: the round itself), and the tables of
+    /// dead copies, passed over because another transaction held
+    /// what they need, each with when it last was, counted by
+    /// [`TIMES`]: said once.
     static HELD: RefCell<HashMap<Option<pg_sys::Oid>, u64>> =
         RefCell::new(HashMap::new());
     static TIMES: Cell<u64> = const { Cell::new(0) };
@@ -78,15 +84,59 @@ pub(crate) fn unless_held<T>(
     done.ok()
 }
 
+/// Runs `body`, a step on `index` alone, whose ERROR must not end
+/// the worker: that would leave it unrecorded, and the next worker
+/// would begin with the same index, never reaching the later ones.
+/// Rolled back and `Ok(None)` if another transaction is in the way
+/// ([`is_contention`]); any other ERROR is `Err`, for
+/// [`record_broken`]. A cancel or a termination is raised.
+pub(crate) fn contained<T>(
+    index: pg_sys::Oid,
+    body: impl FnOnce() -> T,
+) -> Result<Option<T>, Caught> {
+    match guard::isolated_unless(
+        AssertUnwindSafe(body),
+        Caught::ends_the_call,
+    ) {
+        Ok(done) => Ok(Some(done)),
+        Err(caught) if is_contention(caught.code) => {
+            note_held(Some(index), &caught.message);
+
+            Ok(None)
+        }
+        Err(caught) => Err(caught),
+    }
+}
+
+/// Records the ERROR that ended a check of `index` ([`contained`]),
+/// in another transaction: as a failed attempt, or shown only if it
+/// can pass.
+pub(crate) fn record_broken(
+    index: pg_sys::Oid,
+    caught: &Caught,
+) {
+    if caught.transient {
+        note_transient(index, &caught.message);
+    } else {
+        record_failure(index, &caught.message);
+    }
+}
+
+/// Notes that `key` is passed over, until it is [`freed`]; whether
+/// that is new, and so to be said.
+pub(super) fn newly_held(key: Option<pg_sys::Oid>) -> bool {
+    TIMES.set(TIMES.get() + 1);
+
+    HELD.with_borrow_mut(|held| held.insert(key, TIMES.get()))
+        .is_none()
+}
+
 /// Logs once that `index` is passed over, until it is [`freed`].
 pub(super) fn note_held(
     index: Option<pg_sys::Oid>,
     why: &str,
 ) {
-    TIMES.set(TIMES.get() + 1);
-    let said =
-        HELD.with_borrow_mut(|held| held.insert(index, TIMES.get()));
-    if said.is_some() {
+    if !newly_held(index) {
         return;
     }
     let what = index.map_or_else(

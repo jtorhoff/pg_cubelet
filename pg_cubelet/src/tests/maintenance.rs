@@ -1,9 +1,9 @@
-// =========================================================================
+// ===================================================================
 // Worker-driven maintenance for the engine
 // (`maintain/`) — drift metric, schedule_maintenance, and
 // auto_maintain-gated REINDEX. `crate::maintain::run_round` is
 // called directly (Rust-internal — no SQL surface).
-// =========================================================================
+// ===================================================================
 
 #[pg_test]
 fn maintenance_index_drift_build_1000_insert_300() {
@@ -401,7 +401,10 @@ fn a_flat_scan_refuses_a_heap_row_of_another_dimension() {
         ))
         .expect("ctid query")
         .expect("row exists");
-        assert_sql_hint(&error, &format!("WHERE ctid = '{ctid}'"));
+        assert_sql_hint(
+            &error,
+            &format_sql("WHERE ctid = %L", &[&ctid]),
+        );
     }
 }
 
@@ -3808,4 +3811,133 @@ fn a_temporary_index_is_not_scheduled() {
         &["sched_temp_idx", "temporary table"],
     );
     assert_sql_hint(&error, "REINDEX INDEX pg_temp");
+}
+
+/// A schedule parks at `cubelet.maintenance_max_attempts` failures
+/// in a row, whatever that is set to.
+#[pg_test]
+fn a_schedule_parks_at_the_attempts_set() {
+    install_am_opclasses();
+    build_index_with_drift("park_at", 48, 100, 0);
+    run_sql("SELECT cubelet.schedule_maintenance('park_at_idx')");
+    let oid = am_format_oid("park_at_idx");
+    let parked = || {
+        Spi::get_one::<bool>(
+            r#"
+                SELECT queue_parked
+                FROM cubelet.index_maintenance
+                WHERE
+                    index_relid = 'park_at_idx'::REGCLASS
+            "#,
+        )
+        .expect("the schedule")
+        .unwrap()
+    };
+    for most in [1, 2] {
+        run_fmt(
+            "SET cubelet.maintenance_max_attempts = %L",
+            &[&most],
+        );
+        for failure in 1..=most {
+            assert!(!parked(), "{most}, before failure {failure}");
+            crate::maintain::record_failure(oid, "a test's");
+        }
+        assert!(parked(), "{most}");
+        run_sql("SELECT cubelet.schedule_maintenance('park_at_idx')");
+    }
+}
+
+/// A partitioned table's own index has no pages: its partitions' are
+/// built, searched and scheduled, and the error that refuses it says
+/// where to find them.
+#[pg_test]
+fn a_partitioned_tables_indexes_are_its_partitions() {
+    install_am_opclasses();
+    run_sql(
+        r#"
+            CREATE TABLE parted (
+                id BIGINT,
+                embedding VECTOR(4)
+            )
+            PARTITION BY RANGE (id);
+
+            CREATE TABLE parted_a PARTITION OF parted
+                FOR VALUES FROM (1) TO (101);
+
+            CREATE TABLE parted_b PARTITION OF parted
+                FOR VALUES FROM (101) TO (1001)
+        "#,
+    );
+    bulk_insert_vectors(
+        "parted",
+        &deterministic_clustered_vectors(49, 200, 4, 3),
+    );
+    run_sql(
+        "CREATE INDEX parted_idx ON parted USING cubelet (embedding \
+         vector_l2_ops)",
+    );
+    run_sql("SET enable_seqscan = off");
+    let plan = explain_lines(
+        "SELECT id FROM parted ORDER BY embedding <-> '[1,2,3,4]' \
+         LIMIT 5",
+    )
+    .join("\n");
+    run_sql("RESET enable_seqscan");
+    for index in ["parted_a_embedding_idx", "parted_b_embedding_idx"]
+    {
+        assert!(plan.contains(index), "{index}: {plan}");
+    }
+
+    for sql in [
+        "SELECT cubelet.schedule_maintenance('parted_idx')",
+        "SELECT * FROM cubelet.index_drift('parted_idx')",
+        "SELECT * FROM cubelet.index_format('parted_idx')",
+    ] {
+        let error = sql_error(sql);
+        assert_sql_error(
+            &error,
+            "42809",
+            &["index of a partitioned table"],
+        );
+        assert_sql_hint(&error, "pg_inherits");
+    }
+    run_sql(
+        "SELECT \
+         cubelet.schedule_maintenance('parted_a_embedding_idx')",
+    );
+}
+
+/// An index whose counts cannot be read leaves the other schedules
+/// readable, and its own.
+#[pg_test]
+fn maintenance_status_survives_an_unreadable_index() {
+    install_am_opclasses();
+    for (table, seed) in [("status_bad", 50), ("status_good", 51)] {
+        build_index_with_drift(table, seed, 100, 3);
+        run_fmt(
+            "SELECT cubelet.schedule_maintenance(%L)",
+            &[&format!("{table}_idx")],
+        );
+    }
+    let open = open_index_oid(am_format_oid("status_bad_idx"));
+    crate::engine::metapage::test_corrupt_n_lists(
+        open.index(),
+        u32::MAX,
+    );
+    drop(open);
+    let rows = Spi::get_one::<String>(
+        r#"
+            SELECT STRING_AGG(index_name || ' '
+                || COALESCE(inserted_since_build::TEXT, '-'), ', '
+                ORDER BY index_name)
+            FROM cubelet.maintenance_status()
+            WHERE
+                index_name ~ '^status_(bad|good)_idx$'
+        "#,
+    )
+    .expect("the rows");
+    assert_eq!(
+        rows.as_deref(),
+        Some("status_bad_idx -, status_good_idx 3")
+    );
 }

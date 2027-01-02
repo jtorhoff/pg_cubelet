@@ -117,10 +117,11 @@ mod cubelet {
         ))
     }
 
-    /// The `(old_relid, new_relid)` index pairs `REINDEX
+    /// The `(old_relid, new_relid, ambiguous)` index pairs `REINDEX
     /// CONCURRENTLY` built in this backend since the last call,
-    /// cleared: for the `_carry_schedules` event trigger
-    /// (`maintain::carry`).
+    /// cleared; `ambiguous` where several indexes have the
+    /// definition, noted only for a client's NOTICE: for the
+    /// `_carry_schedules` event trigger (`maintain::carry`).
     #[pg_extern]
     fn _take_concurrent_copies() -> TableIterator<
         'static,
@@ -153,33 +154,13 @@ mod cubelet {
             name!(tids, Vec<String>),
         ),
     > {
-        // Any relation is nameable via regclass: check the AM first
+        // Any relation is nameable via regclass: this checks the AM,
         // so block 0 of an unrelated relation is never read as a
         // metapage.
-        let open = index
-            .is_index()
-            .then(|| {
-                crate::engine::buffer::OpenIndex::open(
-                    index.oid(),
-                    pg_sys::AccessShareLock as pg_sys::LOCKMODE,
-                )
-            })
-            .flatten();
-        let Some(open) = open else {
-            crate::errors::SqlError::new(
-                PgSqlErrorCode::ERRCODE_WRONG_OBJECT_TYPE,
-                format!(
-                    "pg_cubelet: _debug_list_pages: {} is not a \
-                     pg_cubelet access-method index",
-                    crate::spi::format_sql(
-                        "%I.%I",
-                        &[&index.namespace(), &index.name()]
-                    )
-                ),
-            )
-            .hint("CREATE INDEX ... USING cubelet first")
-            .raise();
-        };
+        let open = crate::maintain::open_native(
+            &index,
+            "pg_cubelet: _debug_list_pages",
+        );
         let meta = crate::engine::metapage::read(open.index());
         let pages = crate::engine::vacuum::debug_list_pages(
             open.index(),
@@ -212,7 +193,7 @@ mod cubelet {
     /// current row count (`total`) and `drift_fraction =
     /// inserted_since_build / total`. Reported, not a trigger: the
     /// worker goes by the rows there are and the searches' debt.
-    /// NULLs for an index of an older layout tag, whose counts are
+    /// 55000 for an index of a format or layout tag this build does
     /// not read. Errors if `idx` isn't a pg_cubelet index.
     #[pg_extern]
     fn index_drift(

@@ -232,6 +232,12 @@ pub(crate) fn as_table_owner<T>(
     out
 }
 
+/// Whether a client's transaction block is open.
+pub(crate) fn is_transaction_block() -> bool {
+    // SAFETY: plain backend state.
+    unsafe { pg_sys::IsTransactionBlock() }
+}
+
 /// Whether this backend sees searches counted (`track_counts`).
 pub(crate) fn counts_searches() -> bool {
     // SAFETY: reads a GUC's variable.
@@ -810,7 +816,8 @@ pub(crate) fn schema_name(namespace: pg_sys::Oid) -> Option<String> {
     unsafe { take_cstring(pg_sys::get_namespace_name(namespace)) }
 }
 
-/// Registers `cubelet.auto_rebuild_at`, `Userset`, with a check of
+/// Registers `cubelet.auto_rebuild_at`, `Suset` like the worker's
+/// other settings (`crate::gucs`), with a check of
 /// its value: Postgres refuses one that is no list of sizes (22023),
 /// in a configuration file too.
 pub(crate) fn define_rebuild_sizes_guc(
@@ -826,7 +833,7 @@ pub(crate) fn define_rebuild_sizes_guc(
             short,
             long,
             setting,
-            GucContext::Userset,
+            GucContext::Suset,
             GucFlags::default(),
             Some(check_rebuild_sizes),
             None,

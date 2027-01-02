@@ -3,6 +3,8 @@
 //! log, wall time and `RssAnon` per phase, at `DEBUG1` once it is
 //! done.
 
+#![forbid(unsafe_code)]
+
 use std::{cell::Cell, ffi::CStr};
 
 use pgrx::prelude::*;

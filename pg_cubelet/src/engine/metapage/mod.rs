@@ -266,8 +266,8 @@ pub(crate) struct MetaPage {
     /// [`Fallback::None`].
     pub(crate) calib_fallback: Fallback,
     pub(crate) target_recall: f32,
-    /// Rows at build time: the drift base, and reported by the flat
-    /// VACUUM.
+    /// Rows at build time: the base of the drift, of the bound past
+    /// which VACUUM splits a list and of a flat index's growth.
     pub(crate) total_vectors: u32,
     pub(crate) seed: u64,
     /// The center pages' first block, their chain id, and how many
@@ -279,10 +279,11 @@ pub(crate) struct MetaPage {
     pub(crate) filter_kind: FilterKind,
     pub(crate) filter_heap_attnum: i16,
     pub(crate) stats_start: pg_sys::BlockNumber,
-    /// Rows appended by `aminsert` since the last build. Stale in the
-    /// cached copy (inserts never invalidate the relcache): current
-    /// readers use [`read_inserted_count_fresh`] or
-    /// [`bump_inserted_on_page`]'s return value.
+    /// Rows appended by `aminsert` since the last build, as of the
+    /// [`read`] that returned this, which takes the word from block 0
+    /// each time (inserts never invalidate the relcache). Later:
+    /// [`read_inserted_count_fresh`] or [`bump_inserted_on_page`]'s
+    /// return value.
     pub(crate) inserted_since_build: u32,
     /// Bumped by each directory change since the build (a split's
     /// or a rewrite's publish, new groups') and by
@@ -349,11 +350,13 @@ pub(crate) enum QueriesSource {
 }
 
 impl QueriesSource {
-    fn from_bits(bits: u32) -> QueriesSource {
+    /// `None` for bits no build writes.
+    fn from_bits(bits: u32) -> Option<QueriesSource> {
         match bits {
-            1 => QueriesSource::Table,
-            2 => QueriesSource::Fallback,
-            _ => QueriesSource::Rows,
+            0 => Some(QueriesSource::Rows),
+            1 => Some(QueriesSource::Table),
+            2 => Some(QueriesSource::Fallback),
+            _ => None,
         }
     }
 
@@ -377,10 +380,12 @@ pub(crate) enum Fallback {
 }
 
 impl Fallback {
-    fn from_bits(bits: u32) -> Fallback {
+    /// `None` for bits no build writes.
+    fn from_bits(bits: u32) -> Option<Fallback> {
         match bits {
-            1 => Fallback::TooFewLive,
-            _ => Fallback::None,
+            0 => Some(Fallback::None),
+            1 => Some(Fallback::TooFewLive),
+            _ => None,
         }
     }
 
@@ -475,12 +480,12 @@ pub(crate) fn unpack_calibration(
 }
 
 /// The queries source in the first calibration word.
-fn queries_source_in(words: [u32; 3]) -> QueriesSource {
+fn queries_source_in(words: [u32; 3]) -> Option<QueriesSource> {
     QueriesSource::from_bits(words[0] >> QUERIES_SHIFT & 0b11)
 }
 
 /// The fallback in the first calibration word.
-fn fallback_in(words: [u32; 3]) -> Fallback {
+fn fallback_in(words: [u32; 3]) -> Option<Fallback> {
     Fallback::from_bits(words[0] >> FALLBACK_SHIFT & 0b11)
 }
 
@@ -648,7 +653,16 @@ pub(crate) fn read(index: Index) -> MetaPage {
     if let Some(meta) = super::cache::meta(index)
         && generation_in(&payload) == Some(meta.generation)
     {
-        return meta;
+        return MetaPage {
+            inserted_since_build: word_at(
+                &payload,
+                std::mem::offset_of!(
+                    MetaPageRaw,
+                    inserted_since_build
+                ),
+            ),
+            ..meta
+        };
     }
 
     let (format, raw) = match decode(&payload) {
@@ -711,6 +725,15 @@ fn from_raw(
         calib_recall,
         target_recall,
     ) = unpack_calibration(calibration);
+    let (Some(calib_queries), Some(calib_fallback)) =
+        (queries_source_in(calibration), fallback_in(calibration))
+    else {
+        crate::engine::buffer::corrupt!(
+            index,
+            "pg_cubelet: corrupt metapage — calibration word {:#x}",
+            raw.calib_pool_samples
+        )
+    };
 
     MetaPage {
         format,
@@ -728,8 +751,8 @@ fn from_raw(
         calib_samples,
         calib_reached,
         calib_recall,
-        calib_queries: queries_source_in(calibration),
-        calib_fallback: fallback_in(calibration),
+        calib_queries,
+        calib_fallback,
         target_recall,
         total_vectors: raw.total_vectors,
         seed: raw.seed,
@@ -1051,7 +1074,7 @@ fn too_few_live_in(payload: &Payload) -> bool {
     };
 
     fallback_in([raw.calib_pool_samples, 0, 0])
-        == Fallback::TooFewLive
+        == Some(Fallback::TooFewLive)
 }
 
 /// The rows of an index built flat ([`MetaPage::built_flat`]) and its
