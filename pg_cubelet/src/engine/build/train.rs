@@ -19,9 +19,9 @@ use super::{
     BuildCtx, Counted, Plan, Trained,
     hooks::{
         grouped_from, test_batch_rows, test_cancel_batches,
-        test_cancel_training, test_directory_groups, test_keep_rows,
-        test_no_kmeans_memory, test_no_sample_memory,
-        test_own_sample,
+        test_cancel_grouping, test_cancel_training,
+        test_directory_groups, test_keep_rows, test_no_kmeans_memory,
+        test_no_sample_memory, test_own_sample,
     },
     memory::Batches,
     phases::{Phase, Phases, SCAN_SAMPLE_ROWS},
@@ -142,6 +142,10 @@ fn group_lists(
         ctx.metric,
         ctx.seed,
         ctx.parallelism,
+        || {
+            test_cancel_grouping();
+            check_for_interrupts();
+        },
     )
 }
 

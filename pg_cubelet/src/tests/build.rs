@@ -1537,6 +1537,7 @@ fn a_build_in_batches_trains_as_its_batches_do() {
                     metric,
                     seed,
                     1,
+                    || {},
                 );
             }
             assert!(
@@ -1883,6 +1884,40 @@ fn a_cancel_while_k_means_trains_stops_the_build() {
         );
         TEST_CANCEL_TRAINING.set(false);
         assert_eq!(error.sqlstate, "57014", "{threads}: {error:?}");
+        let log = TEST_PROGRESS.take().unwrap();
+        let last = log[log.len() - 1]
+            .param(pg_sys::PROGRESS_CREATEIDX_SUBPHASE);
+        assert_eq!(
+            subphase_name(last),
+            Some(c"training k-means"),
+            "{threads}"
+        );
+    }
+}
+
+/// A cancel that arrives while a build puts its many lists in
+/// groups, after k-means, is taken there and not in a later phase.
+#[pg_test]
+fn a_cancel_while_the_lists_are_grouped_stops_the_build() {
+    use crate::engine::build::TEST_CANCEL_GROUPING;
+    use crate::engine::build::TEST_GROUPED_LISTS;
+    use crate::engine::build::{TEST_PROGRESS, subphase_name};
+    install_am_opclasses();
+    stream_table("grouping_cancel", 32, 2_000);
+    for threads in [1, 2] {
+        run_fmt("SET cubelet.build_parallelism = %L", &[&threads]);
+        TEST_GROUPED_LISTS.set(Some(10));
+        TEST_PROGRESS.set(Some(Vec::new()));
+        TEST_CANCEL_GROUPING.set(true);
+        let error = sql_error(
+            "CREATE INDEX grouping_cancel_idx ON grouping_cancel \
+             USING cubelet (embedding vector_l2_ops) WITH \
+             (small_n_threshold = 100, n_lists = 40)",
+        );
+        TEST_CANCEL_GROUPING.set(false);
+        TEST_GROUPED_LISTS.set(None);
+        assert_eq!(error.sqlstate, "57014", "{threads}: {error:?}");
+        // The lists are grouped before the next phase begins.
         let log = TEST_PROGRESS.take().unwrap();
         let last = log[log.len() - 1]
             .param(pg_sys::PROGRESS_CREATEIDX_SUBPHASE);

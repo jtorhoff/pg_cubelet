@@ -117,13 +117,15 @@ pub(crate) struct Grouping {
 
 impl Grouping {
     /// `centroids` clustered in about `n_groups` groups, as
-    /// [`Groups::new`] does, and put in their order.
+    /// [`Groups::new`] does, and put in their order. `tick`:
+    /// [`clusters`]'.
     pub(crate) fn cluster(
         centroids: &mut Vec<Vec<f32>>,
         n_groups: u32,
         metric: Metric,
         seed: u64,
         parallelism: usize,
+        tick: impl FnMut(),
     ) -> Grouping {
         let (centers, lists) = clusters(
             &refs(centroids),
@@ -131,7 +133,7 @@ impl Grouping {
             metric,
             seed,
             parallelism,
-            || {},
+            tick,
         );
         let sizes = lists.iter().map(Vec::len).collect();
         *centroids = lists
@@ -269,12 +271,35 @@ pub(crate) struct Groups<'a> {
 impl<'a> Groups<'a> {
     /// `centroids` in about `n_groups` groups. `parallelism`
     /// changes no group.
+    // tests and `bench/vector/kernels`
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new(
         centroids: &'a [impl AsRef<[f32]>],
         n_groups: u32,
         metric: Metric,
         seed: u64,
         parallelism: usize,
+    ) -> Self {
+        Self::ticking(
+            centroids,
+            n_groups,
+            metric,
+            seed,
+            parallelism,
+            &mut || {},
+        )
+    }
+
+    /// [`new`](Self::new) with [`clusters`]' `tick`: a `dyn`, as
+    /// k-means and grouping call each other, and a generic one
+    /// would instantiate without end.
+    pub(crate) fn ticking(
+        centroids: &'a [impl AsRef<[f32]>],
+        n_groups: u32,
+        metric: Metric,
+        seed: u64,
+        parallelism: usize,
+        tick: &mut dyn FnMut(),
     ) -> Self {
         let centroids: Vec<&[f32]> =
             centroids.iter().map(AsRef::as_ref).collect();
@@ -284,7 +309,7 @@ impl<'a> Groups<'a> {
             metric,
             seed,
             parallelism,
-            || {},
+            tick,
         );
 
         Groups::with(centers, lists, &centroids, metric)
@@ -558,8 +583,14 @@ mod tests {
             let order = lists_of(&groups).concat();
             assert!(!order.is_sorted(), "premise, {metric:?}");
             let mut after = before.clone();
-            let grouping =
-                Grouping::cluster(&mut after, 12, metric, 3, 1);
+            let grouping = Grouping::cluster(
+                &mut after,
+                12,
+                metric,
+                3,
+                1,
+                || {},
+            );
 
             assert_eq!(grouping.centers, centers_of(&groups));
             assert!(

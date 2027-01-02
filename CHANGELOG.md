@@ -22,7 +22,8 @@ pg_pinecone's history.
   comments that is not ASCII.
 - **Fixed: a vector column whose name is not ASCII could not be indexed in a database that is not UTF-8.**
 - **A cancel stops a build during k-means' first batch**, at the next of its 10 iterations. It waited for all of
-  them, minutes with tens of thousands of lists.
+  them, minutes with tens of thousands of lists. It also stops one that is clustering its centroids into groups, for
+  the directory or for a later batch's rows.
 - **Fixed: the worker, dropping the copy of a failed rebuild, could end a client's `REINDEX CONCURRENTLY` with a
   deadlock.** It now takes the table's lock before the drop's snapshot: it waits for it before the next rebuild, and
   otherwise leaves the copy to a later round while another session builds, vacuums, analyzes or alters the table.
