@@ -969,6 +969,16 @@ pub(crate) fn try_lock_relation(
     unsafe { pg_sys::ConditionalLockRelationOid(relid, lock) }
 }
 
+/// Takes `lock` on `relid`, waiting for it (to the end of the
+/// transaction).
+pub(crate) fn lock_relation(
+    relid: pg_sys::Oid,
+    lock: pg_sys::LOCKMODE,
+) {
+    // SAFETY: a lock-manager call by OID.
+    unsafe { pg_sys::LockRelationOid(relid, lock) }
+}
+
 /// Takes `index_lock` on `index` and `table_lock` on its `table` to
 /// the end of the transaction, and keeps its schema from a rename:
 /// by oid, so its name, checked after this, stays. Waits for the

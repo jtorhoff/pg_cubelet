@@ -23,9 +23,9 @@ pg_pinecone's history.
 - **Fixed: a vector column whose name is not ASCII could not be indexed in a database that is not UTF-8.**
 - **A cancel stops a build during k-means' first batch**, at the next of its 10 iterations. It waited for all of
   them, minutes with tens of thousands of lists.
-- **Fixed: the worker, dropping the copy of its failed rebuild, could end a client's `REINDEX CONCURRENTLY` that had
-  waited for it with a deadlock.** It leaves the copy to a later round while another session builds, vacuums
-  or analyzes the table.
+- **Fixed: the worker, dropping the copy of a failed rebuild, could end a client's `REINDEX CONCURRENTLY` with a
+  deadlock.** It now takes the table's lock before the drop's snapshot: it waits for it before the next rebuild, and
+  otherwise leaves the copy to a later round while another session builds, vacuums, analyzes or alters the table.
 - **Fixed: a build with `calibration_queries` showed no progress once it had read the queries**, so the worker took
   a client's running `REINDEX CONCURRENTLY` of such an index for one that had died: each round tried to drop its
   copy, waited for its lock and warned. Reading the queries ended the build's report in
