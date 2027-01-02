@@ -209,7 +209,7 @@ impl KMeans {
     /// last. Lloyd's iterations run on the first batch, `tick` (a
     /// cancel check) before and, without threads, during each, and
     /// each further batch is one mini-batch step
-    /// ([`Training::step`]).
+    /// ([`Training::step`]), which takes `tick` too.
     ///
     /// Worker closures never call into Postgres: only the caller's
     /// thread may (`build/`), which `tick` and `next` run on.
@@ -235,13 +235,13 @@ impl KMeans {
         batch: &mut S,
         config: TrainConfig,
         rng: SplitMix64,
-        tick: impl FnMut(),
+        mut tick: impl FnMut(),
         mut next: impl FnMut(&mut S) -> bool,
     ) -> Option<Self> {
         let mut training = Training::try_start(&*batch, config, rng)?;
-        training.iterate(&*batch, tick, true);
+        training.iterate(&*batch, &mut tick, true);
         while next(batch) {
-            training.step(&*batch);
+            training.step(&*batch, &mut tick);
         }
 
         Some(training.finish())
@@ -477,17 +477,19 @@ impl Training {
     ///
     /// From `config.grouped_from` lists on, a row goes to the
     /// nearest list of its nearest groups ([`Groups`]), made anew
-    /// of the centroids each step.
+    /// of the centroids each step. `tick` runs as those are made,
+    /// and before the rows are assigned.
     fn step<S: Sample + ?Sized>(
         &mut self,
         batch: &S,
+        tick: &mut dyn FnMut(),
     ) {
         if batch.len() == 0 {
             return;
         }
         let batch_idx: Vec<usize> = (0..batch.len()).collect();
         let mut assignment = vec![0usize; batch.len()];
-        self.assign(&mut assignment, &batch_idx, batch);
+        self.assign(&mut assignment, &batch_idx, batch, tick);
         self.update(&assignment, &batch_idx, batch, |_, _, _| ());
     }
 
@@ -496,6 +498,7 @@ impl Training {
         assignment: &mut [usize],
         sample_idx: &[usize],
         sample: &S,
+        tick: &mut dyn FnMut(),
     ) {
         let TrainConfig {
             dim,
@@ -508,6 +511,7 @@ impl Training {
         let n_lists = centroids.len();
         if n_lists < grouped_from {
             let centroids = Keyed::new(centroids, metric);
+            tick();
             assign_step(
                 assignment,
                 sample_idx,
@@ -520,13 +524,15 @@ impl Training {
 
             return;
         }
-        let groups = Groups::new(
+        let groups = Groups::ticking(
             &centroids,
             groups::default_groups(n_lists),
             metric,
             self.rng.next_u64(),
             parallelism,
+            tick,
         );
+        tick();
         assign_step(
             assignment,
             sample_idx,
@@ -2024,7 +2030,7 @@ mod tests {
             let after_first = add(first, &init);
             let before = owned(&training);
             close(&before, &after_first);
-            training.step(second);
+            training.step(second, &mut || {});
             let after_second = add(second, &before);
             let after = owned(&training);
             close(&after, &after_second);
@@ -2135,7 +2141,7 @@ mod tests {
             };
             let step = |grouped_from, parallelism| {
                 let mut training = trained(grouped_from, parallelism);
-                training.step(second);
+                training.step(second, &mut || {});
 
                 owned(&training)
             };
@@ -2175,6 +2181,74 @@ mod tests {
         }
     }
 
+    /// A step asks for a cancel before it assigns the batch's rows,
+    /// and during the clustering of its centroids as that alone
+    /// does.
+    #[test]
+    fn a_step_ticks_as_it_makes_its_groups() {
+        let rows = random_rows(23, 500, 8, 0.0);
+        let refs: Vec<&[f32]> =
+            rows.iter().map(Vec::as_slice).collect();
+        let (first, second) = refs.split_at(200);
+        let start = |grouped_from| {
+            Training::start(
+                first,
+                TrainConfig {
+                    grouped_from,
+                    ..config(8, 100, Metric::L2, 0)
+                },
+                SplitMix64::new(4),
+            )
+        };
+        let ticks = |grouped_from| {
+            let mut ticks = 0;
+            start(grouped_from).step(second, &mut || ticks += 1);
+
+            ticks
+        };
+        let mut grouping = 0;
+        Groups::ticking(
+            &owned(&start(100)),
+            groups::default_groups(100),
+            Metric::L2,
+            SplitMix64::new(4).next_u64(),
+            0,
+            &mut || grouping += 1,
+        );
+        assert!(grouping > 0, "premise");
+        assert_eq!(ticks(101), 1);
+        assert_eq!(ticks(100), grouping + 1);
+    }
+
+    /// Training's cancel check runs in the step of each batch past
+    /// the first.
+    #[test]
+    fn training_ticks_in_a_later_batch() {
+        use std::cell::{Cell, RefCell};
+
+        let rows = random_rows(24, 500, 8, 0.0);
+        let refs: Vec<&[f32]> =
+            rows.iter().map(Vec::as_slice).collect();
+        let (first, second) = refs.split_at(200);
+        let ticks = Cell::new(0);
+        let before_next = RefCell::new(Vec::new());
+        KMeans::train_batches(
+            &mut first.to_vec(),
+            config(8, 10, Metric::L2, 0),
+            SplitMix64::new(4),
+            || ticks.set(ticks.get() + 1),
+            |batch| {
+                before_next.borrow_mut().push(ticks.get());
+                *batch = second.to_vec();
+
+                before_next.borrow().len() == 1
+            },
+        );
+        let before_next = before_next.into_inner();
+        assert_eq!(before_next.len(), 2, "premise: one more batch");
+        assert!(before_next[1] > before_next[0], "{before_next:?}");
+    }
+
     /// A cluster no row was assigned to yet restarts at a row of
     /// the step's batch.
     #[test]
@@ -2190,7 +2264,7 @@ mod tests {
             rng: SplitMix64::new(1),
             config: config(2, 2, Metric::L2, 0),
         };
-        training.step(&batch);
+        training.step(&batch, &mut || {});
         let (near, far) =
             (&training.clusters[0], &training.clusters[1]);
         assert_eq!([near.count, far.count], [3, 0]);

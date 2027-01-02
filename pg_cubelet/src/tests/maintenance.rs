@@ -2133,6 +2133,57 @@ fn index_overread_reads_what_scans_do() {
     assert!((-0.2..0.05).contains(&rebuilt), "{seen}");
 }
 
+/// An OID that names no `cubelet` index, as a dropped one's may
+/// once it is reused, keeps no lock; an index's own goes with it.
+/// Nor does a table dropped after it was looked up, whose open
+/// gives none.
+#[pg_test]
+fn a_relation_that_is_no_cubelet_index_is_left_unlocked() {
+    use crate::engine::{buffer::OpenIndex, heap::OpenTable};
+
+    install_am_opclasses();
+    shifted_index("lock_left", 293, 100, 0);
+    run_sql(
+        r#"
+            CREATE TABLE lock_other (
+                id BIGINT PRIMARY KEY
+            )
+        "#,
+    );
+    let oid = |name: &str| {
+        Spi::get_one_with_args::<pg_sys::Oid>(
+            "SELECT $1::REGCLASS::OID",
+            &[name.into()],
+        )
+        .expect("an oid")
+        .expect("a relation")
+    };
+    let held = |oid: pg_sys::Oid| {
+        let lock = pg_sys::AccessShareLock as pg_sys::LOCKMODE;
+        // SAFETY: lock-manager calls by OID.
+        unsafe {
+            pg_sys::CheckRelationOidLockedByMe(oid, lock, false)
+        }
+    };
+    let other = oid("lock_other_pkey");
+    assert!(!held(other), "premise");
+    assert!(OpenIndex::open_if_free(other).is_none());
+    assert!(!held(other), "the lock was left");
+    let gone = pg_sys::Oid::from(u32::MAX);
+    assert!(OpenIndex::open_if_free(gone).is_none());
+    assert!(!held(gone), "the lock on no relation was left");
+
+    assert!(OpenTable::open_if_free(gone, gone).is_none());
+    assert!(!held(gone), "the lock on no table was left");
+
+    let index = oid("lock_left_idx");
+    let before = held(index);
+    let open = OpenIndex::open_if_free(index).expect("free");
+    assert!(held(index));
+    drop(open);
+    assert_eq!(held(index), before);
+}
+
 /// The truth a test measures by: the rows a sequential scan finds,
 /// in its order, without deleted ones, each in the list whose
 /// centroid is nearest it.

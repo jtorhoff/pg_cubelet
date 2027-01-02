@@ -655,8 +655,12 @@ impl OpenIndex {
         if !crate::pg::try_lock_relation(oid, lock) {
             return None;
         }
-        let mut open =
-            Self::open(oid, pg_sys::NoLock as pg_sys::LOCKMODE)?;
+        let no_lock = pg_sys::NoLock as pg_sys::LOCKMODE;
+        let Some(mut open) = Self::open(oid, no_lock) else {
+            crate::pg::unlock_relation(oid, lock);
+
+            return None;
+        };
         // Taken above: `drop` releases it.
         open.lock = lock;
 

@@ -58,6 +58,10 @@ thread_local! {
     /// batch of the sample.
     pub(crate) static TEST_CANCEL_TRAINING: Cell<bool> =
         const { Cell::new(false) };
+    /// TEST-ONLY: a cancel arrives as the directory's lists are put
+    /// in groups.
+    pub(crate) static TEST_CANCEL_GROUPING: Cell<bool> =
+        const { Cell::new(false) };
     /// TEST-ONLY: the sample pass sees this many live rows, as if a
     /// concurrent build's table lost the others after the count.
     pub(crate) static TEST_KEEP_ROWS: Cell<Option<usize>> =
@@ -135,6 +139,14 @@ pub(super) fn test_cancel_batches() {
 pub(super) fn test_cancel_training() {
     #[cfg(feature = "pg_test")]
     if TEST_CANCEL_TRAINING.with(Cell::get) {
+        raise_cancel();
+    }
+}
+
+/// TEST-ONLY: [`raise_cancel`] if [`TEST_CANCEL_GROUPING`] is set.
+pub(super) fn test_cancel_grouping() {
+    #[cfg(feature = "pg_test")]
+    if TEST_CANCEL_GROUPING.with(Cell::get) {
         raise_cancel();
     }
 }
