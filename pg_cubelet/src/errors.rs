@@ -8,6 +8,7 @@ use crate::spi::format_sql;
 /// wrong, the HINT the next SQL to run. `error!()` (XX000) is for
 /// can't-happen internal errors only.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use = "raise it: .raise()"]
 pub(crate) struct SqlError {
     pub(crate) code: PgSqlErrorCode,
     pub(crate) message: String,

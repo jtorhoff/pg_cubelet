@@ -361,22 +361,14 @@ denominators for the filtered-search claims).
     in `[0.5, 0.999]`) passes through `build_params` the same way; every native
     build records `cubelet.index_calibration()` (`build.calibration`, `None` on
     a build without it), and every point `SHOW`s `cubelet.scan_prune`.
-- *Churn is REINDEX-shaped, not pgvector's in-place live-index churn* --
-  an HONEST comparability difference, documented at the call site
-  (`harness/churn.py:run_churn_pg_cubelet_native`), not a like-for-like
-  substitute. (Stale since 0.8.0: the engine now has an incremental `aminsert`,
-  `engine/insert`; the protocol below was written for an earlier engine
-  and was not re-validated.)
-  The engine's `aminsert` was a hard-stub `ERROR` then (no
-  incremental insert yet), so ANY `INSERT`/vector-column `UPDATE` raises
-  while this system's index exists on the table -- churn can only reach the
-  index via a full rebuild. Per cycle: `VACUUM` (measured; reclaims already-
-  dead TIDs) -> `DROP INDEX` (measured) -> mutate the table exactly like
-  pgvector's churn (safe now, no index to reject the writes) -> `CREATE
-  INDEX` fresh (measured -- **the number to compare**: REINDEX time is counted
-  fully) -> recall against the fresh
-  build. There's no "pre-vacuum recall" here (no live index existed to
-  drift); recall reflects a normal fresh build every cycle, by construction.
+- *Churn is in place by default*, as for pgvector: the rows change under a
+  live index, so recall shows how far it drifted. With
+  `churn.rebuild_each_cycle: true` the harness runs the older protocol
+  instead (`harness/churn.py:run_churn_pg_cubelet_native`), from when the
+  index took no inserts. Per cycle: `VACUUM` (measured) -> `DROP INDEX`
+  (measured) -> mutate the table -> `CREATE INDEX` (measured -- **the number
+  to compare**) -> recall against the fresh build. It has no "pre-vacuum
+  recall", and its results do not compare with in-place ones.
 - See `configs/smoke_pg_cubelet_native.yaml` for a runnable plumbing-proof config
   (unfiltered + forced-mode-L + forced-mode-H `pg_cubelet_native` systems
   alongside a trimmed `pgvector_hnsw` sweep, 50k rows) -- run it with

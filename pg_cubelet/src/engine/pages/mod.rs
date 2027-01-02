@@ -19,9 +19,10 @@
 //! (`crate::engine::groups`), and VACUUM makes the groups anew as
 //! splits crowd them (`crate::engine::regroup`).
 //!
-//! **List page** (one list's records, chained): `ListPageHeader`
-//! (`next_block: u32`, `n_in_page: u32`, `chain_id: u32`, `flags:
-//! u32`, `tried: u32`, `retired: u64`), padding up to
+//! **List page** (one list's records, chained): a header of
+//! [`LIST_HEADER_SIZE`] bytes (`next_block: u32`, `n_in_page: u32`,
+//! `chain_id: u32`, `flags: u32`, `tried: u32`, `retired: u64`),
+//! padding up to
 //! [`CODES_OFFSET`], then arrays of `cap` (the page's capacity)
 //! elements, the first `n_in_page` live:
 //! ```text
@@ -138,6 +139,11 @@ pub(crate) const PB_SIZE: usize = 2;
 /// Record counts of a page block, widest first (the order breaks
 /// ties).
 const BLOCK_LANES: [usize; 3] = [64, 32, 16];
+// A block's results fit their arrays, and its filter mask a `u64`.
+const _: () = assert!(
+    BLOCK_LANES[0] <= crate::engine::kernel::BLOCK_MAX_LANES
+        && crate::engine::kernel::BLOCK_MAX_LANES <= 64
+);
 
 /// `D`, the code width in bits: the column dimension padded up to a
 /// multiple of 64 and to at least 256.

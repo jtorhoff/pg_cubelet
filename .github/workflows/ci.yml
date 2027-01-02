@@ -49,7 +49,8 @@ jobs:
       - name: Runner CPU
         run: |
           lscpu | grep -E '^(Architecture|Model name|Flags)'
-          grep -o -m1 avx512_vpopcntdq /proc/cpuinfo || echo 'no avx512_vpopcntdq'
+          grep -o -m1 avx512_vpopcntdq /proc/cpuinfo || [ "$(uname -m)" != x86_64 ] ||
+            echo '::warning::This runner has no AVX-512: the tests of the AVX-512 kernels check nothing here.'
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy

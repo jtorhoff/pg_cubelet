@@ -1,10 +1,10 @@
-// =========================================================================
+// ===================================================================
 // Iterative scan (`cubelet.iterative_scan`,
 // `cubelet.max_scan_tuples`, `cubelet.last_scan_stats()`):
 // the native AM keeps probing past its first batch while the
 // executor still wants rows (a residual qual, or a LIMIT
 // above the rescore pool).
-// =========================================================================
+// ===================================================================
 
 /// `auto` is the boot value: a native index reads it as an
 /// `off`-sized first batch and a `relaxed_order` continuation

@@ -15,7 +15,10 @@
 
 use std::{
     collections::HashSet,
-    sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering},
+    sync::atomic::{
+        AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering,
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use pgrx::{PGRXSharedMemory, PgAtomic, pg_shmem_init, pg_sys};
@@ -32,6 +35,83 @@ struct Requests {
     /// The databases whose log says that `track_counts` is off: kept
     /// here, as an idle worker exits and another takes its place.
     uncounted: Marks,
+    /// The databases that have waited long for a worker slot
+    /// (`worker::SlotWaits`), as the launcher last found.
+    no_slot: Marks,
+    /// The databases a worker has begun a round in and not ended
+    /// one: with no worker there, its last round was cut off.
+    in_round: Marks,
+    /// The tables whose dead copies wait for their next drop
+    /// (`maintain::concurrent`): longer than an idle worker lives.
+    pauses: Pauses,
+}
+
+/// A table whose next drop waits.
+struct Pause {
+    /// The database's oid above the table's; 0: free.
+    table: AtomicU64,
+    /// Until when, in seconds since the epoch.
+    until: AtomicU64,
+}
+
+type Pauses = [Pause; SLOTS];
+
+const fn no_pauses() -> Pauses {
+    [const {
+        Pause {
+            table: AtomicU64::new(0),
+            until: AtomicU64::new(0),
+        }
+    }; SLOTS]
+}
+
+/// Has `table` wait until `until`, `now` being before. Not with each
+/// slot taken by another that waits: it is then tried again sooner.
+fn pause_until(
+    pauses: &Pauses,
+    table: u64,
+    now: u64,
+    until: u64,
+) {
+    for pause in pauses {
+        let held = pause.table.load(Ordering::Acquire);
+        let is_free = held == table
+            || pause.until.load(Ordering::Acquire) <= now;
+        // One worker serves a database, but another database's may
+        // take the slot meanwhile.
+        if is_free
+            && pause
+                .table
+                .compare_exchange(
+                    held,
+                    table,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+        {
+            pause.until.store(until, Ordering::Release);
+
+            return;
+        }
+    }
+}
+
+/// Whether `table` waits at `now`, for `most` seconds at the most: a
+/// clock set back does not make it longer.
+fn is_waiting(
+    pauses: &Pauses,
+    table: u64,
+    now: u64,
+    most: u64,
+) -> bool {
+    pauses.iter().any(|pause| {
+        let until = pause.until.load(Ordering::Acquire);
+
+        pause.table.load(Ordering::Acquire) == table
+            && now < until
+            && until - now <= most
+    })
 }
 
 /// The oids of databases; 0: free.
@@ -70,6 +150,32 @@ fn mark(
     None
 }
 
+/// Whether `database` is marked.
+fn is_marked(
+    marks: &Marks,
+    database: pg_sys::Oid,
+) -> bool {
+    marks
+        .iter()
+        .any(|slot| slot.load(Ordering::Acquire) == database.to_u32())
+}
+
+/// Has `marks` hold `databases` and no other, as far as they fit.
+fn mark_only(
+    marks: &Marks,
+    databases: &[pg_sys::Oid],
+) {
+    for slot in marks {
+        let marked = pg_sys::Oid::from(slot.load(Ordering::Acquire));
+        if !databases.contains(&marked) {
+            unmark(marks, marked);
+        }
+    }
+    for &database in databases {
+        mark(marks, database);
+    }
+}
+
 /// Clears `database`'s mark; whether there was one.
 fn unmark(
     marks: &Marks,
@@ -95,6 +201,9 @@ impl Requests {
             launcher: AtomicI32::new(0),
             wanted: no_marks(),
             uncounted: no_marks(),
+            no_slot: no_marks(),
+            in_round: no_marks(),
+            pauses: no_pauses(),
         }
     }
 
@@ -204,6 +313,105 @@ fn newly(
     mark(marks, database).unwrap_or(true)
 }
 
+/// The databases that have waited long for a worker slot are now
+/// `databases`: the launcher's, each tick.
+pub(super) fn publish_no_slot(databases: &[pg_sys::Oid]) {
+    if let Some(requests) = requests() {
+        mark_only(&requests.no_slot, databases);
+    }
+}
+
+/// This database's worker begins a round, or has ended one.
+pub(super) fn note_round(begins: bool) {
+    let Some(requests) = requests() else {
+        return;
+    };
+    let database = crate::pg::current_database();
+    if begins {
+        mark(&requests.in_round, database);
+    } else {
+        unmark(&requests.in_round, database);
+    }
+}
+
+/// Without the preload no worker runs, and a process of its own
+/// remembers for itself.
+fn pauses() -> &'static Pauses {
+    static HERE: Pauses = no_pauses();
+
+    requests().map_or(&HERE, |requests| &requests.pauses)
+}
+
+fn in_this_database(table: pg_sys::Oid) -> u64 {
+    u64::from(crate::pg::current_database().to_u32()) << 32
+        | u64::from(table.to_u32())
+}
+
+fn seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
+/// Has the drops of the dead copies of `table` wait for `time`,
+/// whichever worker comes to them.
+pub(crate) fn pause_drops(
+    table: pg_sys::Oid,
+    time: Duration,
+) {
+    let now = seconds();
+    pause_until(
+        pauses(),
+        in_this_database(table),
+        now,
+        now + time.as_secs(),
+    );
+}
+
+/// Whether `table` waits by [`pause_drops`] of `time`.
+pub(crate) fn drops_paused(
+    table: pg_sys::Oid,
+    time: Duration,
+) -> bool {
+    is_waiting(
+        pauses(),
+        in_this_database(table),
+        seconds(),
+        time.as_secs(),
+    )
+}
+
+/// TEST-ONLY: ends every pause, as their time does.
+#[cfg(feature = "pg_test")]
+pub(crate) fn test_end_pauses() {
+    for pause in pauses() {
+        pause.until.store(0, Ordering::Release);
+    }
+}
+
+/// Why this database's maintenance does not run though the launcher
+/// does, as `cubelet.doctor()` tells.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Trouble {
+    /// No background worker slot is free for its worker.
+    NoSlot,
+    /// Its last worker ended in the middle of a round.
+    CutOff,
+}
+
+/// This database's [`Trouble`], `None` too without the preload.
+pub(crate) fn trouble() -> Option<Trouble> {
+    let requests = requests()?;
+    let database = crate::pg::current_database();
+    if is_marked(&requests.no_slot, database) {
+        return Some(Trouble::NoSlot);
+    }
+
+    (is_marked(&requests.in_round, database)
+        && !super::worker_lock_held_for(database))
+    .then_some(Trouble::CutOff)
+}
+
 /// The launcher has started: [`request_round`] wakes this process.
 pub(crate) fn launcher_started() {
     if let Some(requests) = requests() {
@@ -226,11 +434,8 @@ pub(crate) fn take(
 /// takes no request while `cubelet.worker_enabled` is off.
 #[cfg(feature = "pg_test")]
 pub(crate) fn wanted(database: pg_sys::Oid) -> bool {
-    requests().is_some_and(|requests| {
-        requests.wanted.iter().any(|slot| {
-            slot.load(Ordering::Acquire) == database.to_u32()
-        })
-    })
+    requests()
+        .is_some_and(|requests| is_marked(&requests.wanted, database))
 }
 
 #[cfg(test)]
@@ -239,7 +444,10 @@ mod tests {
 
     use pgrx::pg_sys::Oid;
 
-    use super::{Requests, SLOTS, newly, no_marks};
+    use super::{
+        Requests, SLOTS, is_marked, is_waiting, mark, mark_only,
+        newly, no_marks, no_pauses, pause_until,
+    };
 
     fn db(oid: u32) -> Oid {
         Oid::from(oid)
@@ -296,6 +504,40 @@ mod tests {
         }
         assert!(newly(&marks, db(99), false));
         assert!(newly(&marks, db(99), false), "no slot: each time");
+    }
+
+    #[test]
+    fn a_table_waits_until_its_pause_is_over() {
+        let pauses = no_pauses();
+        let waits = |table, now| is_waiting(&pauses, table, now, 600);
+        pause_until(&pauses, 7, 1_000, 1_600);
+        assert!(waits(7, 1_000) && waits(7, 1_599));
+        assert!(!waits(7, 1_600), "over");
+        assert!(!waits(8, 1_000), "another table");
+        assert!(!waits(7, 900), "the clock was set back");
+
+        // Anew in the same slot, and the others' are left.
+        pause_until(&pauses, 7, 1_600, 2_200);
+        for table in 100..100 + SLOTS as u64 {
+            pause_until(&pauses, table, 1_700, 2_300);
+        }
+        assert!(waits(7, 1_700) && waits(100, 1_700));
+        let last = 99 + SLOTS as u64;
+        assert!(!waits(last, 1_700), "no slot for it");
+        pause_until(&pauses, last, 2_200, 2_800);
+        assert!(waits(last, 2_200) && !waits(7, 2_200));
+    }
+
+    #[test]
+    fn a_tick_replaces_the_marks_of_the_last() {
+        let marks = no_marks();
+        mark(&marks, db(5));
+        mark_only(&marks, &[db(6), db(7)]);
+        assert!(!is_marked(&marks, db(5)));
+        assert!(is_marked(&marks, db(6)) && is_marked(&marks, db(7)));
+
+        mark_only(&marks, &[]);
+        assert!(!is_marked(&marks, db(6)));
     }
 
     #[test]

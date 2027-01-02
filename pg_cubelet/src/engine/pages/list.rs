@@ -3,6 +3,7 @@
 //! module's docs.
 
 use super::*;
+use crate::engine::kernel::BLOCK_MAX_LANES;
 
 /// One stored record, as the writers take it and [`ListPage::record`]
 /// hands it back.
@@ -311,19 +312,19 @@ pub(crate) fn free_page_body() -> Vec<u8> {
 
 /// The scalars of one block, copied out of the page as native values.
 pub(crate) struct BlockScalars {
-    pub(crate) rnorm: [f32; 64],
-    pub(crate) dot: [f32; 64],
-    pub(crate) rc: [f32; 64],
-    pub(crate) pb: [u16; 64],
+    pub(crate) rnorm: [f32; BLOCK_MAX_LANES],
+    pub(crate) dot: [f32; BLOCK_MAX_LANES],
+    pub(crate) rc: [f32; BLOCK_MAX_LANES],
+    pub(crate) pb: [u16; BLOCK_MAX_LANES],
 }
 
 impl BlockScalars {
     pub(crate) fn new() -> BlockScalars {
         BlockScalars {
-            rnorm: [0.0; 64],
-            dot: [0.0; 64],
-            rc: [0.0; 64],
-            pb: [0; 64],
+            rnorm: [0.0; BLOCK_MAX_LANES],
+            dot: [0.0; BLOCK_MAX_LANES],
+            rc: [0.0; BLOCK_MAX_LANES],
+            pb: [0; BLOCK_MAX_LANES],
         }
     }
 }

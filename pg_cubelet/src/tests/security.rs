@@ -1,9 +1,9 @@
-// =========================================================================
+// ===================================================================
 // Security: schedule_maintenance
 // ownership, cached_directory/list_heads corruption bounds,
 // chain cycle guards, index_drift/_debug_list_pages
 // infoleak, NaN poisoning.
-// =========================================================================
+// ===================================================================
 
 /// Only the table owner (or a superuser) may schedule maintenance
 /// on an index — a non-owner's attempt must error. NOTE: nothing
@@ -639,4 +639,184 @@ fn install_opclasses_runs_no_operator_on_the_callers_search_path() {
     run_sql("DROP OPERATOR = (OID, REGCLASS)");
     run_sql("DROP OPERATOR || (OID, OID)");
     assert_eq!(cubelet_opclasses(), before);
+}
+
+/// Nobody but the extension's owner runs what its worker and
+/// triggers run, or touches the schedules: `PUBLIC` holds no grant.
+#[pg_test]
+fn the_internal_functions_and_schedules_are_not_for_the_public() {
+    let open = Spi::get_one::<String>(
+        r#"
+            SELECT pg_catalog.string_agg(p.proname, ', '
+                ORDER BY p.proname)
+            FROM pg_catalog.pg_proc AS p
+            WHERE
+                p.pronamespace = 'cubelet'::REGNAMESPACE
+                AND p.proname ~ '^_'
+                AND pg_catalog.has_function_privilege(
+                    'public', p.oid, 'EXECUTE'
+                )
+        "#,
+    )
+    .expect("the grants");
+    assert_eq!(
+        open.as_deref(),
+        Some("_am_handler, _install_opclasses"),
+        "what anyone may run"
+    );
+    for privilege in ["SELECT", "INSERT", "UPDATE", "DELETE"] {
+        let granted = Spi::get_one_with_args::<bool>(
+            "SELECT pg_catalog.has_table_privilege('public', \
+             'cubelet.index_maintenance', $1)",
+            &[privilege.into()],
+        )
+        .expect("the table's grants");
+        assert_eq!(granted, Some(false), "{privilege}");
+    }
+}
+
+/// What the worker, which serves every role's indexes, takes from
+/// its database's settings is not the database owner's to set.
+#[pg_test]
+fn the_workers_settings_need_a_superuser() {
+    run_sql("CREATE ROLE worker_settings");
+    run_sql("SET ROLE worker_settings");
+    for sql in [
+        "SET cubelet.auto_maintain = off",
+        "SET cubelet.auto_rebuild_at = '1'",
+        "SET cubelet.maintenance_max_attempts = 1",
+        "SET cubelet.maintain_concurrently = off",
+    ] {
+        assert_sql_error(
+            &sql_error(sql),
+            "42501",
+            &["permission denied to set parameter"],
+        );
+    }
+    run_sql("RESET ROLE");
+}
+
+/// `maintenance_status` reads each index's counts as `index_drift`
+/// does, and like it only for who may `SELECT` from the table: a role
+/// that schedules its own indexes may read the schedules.
+#[pg_test]
+fn maintenance_status_hides_the_rows_of_unreadable_tables() {
+    install_am_opclasses();
+    build_index_with_drift("status_acl", 46, 100, 7);
+    run_sql("SELECT cubelet.schedule_maintenance('status_acl_idx')");
+    run_sql(
+        r#"
+            CREATE ROLE status_reader;
+
+            GRANT USAGE ON SCHEMA cubelet TO status_reader;
+
+            GRANT SELECT ON cubelet.index_maintenance TO status_reader
+        "#,
+    );
+    let inserted = || {
+        Spi::get_one::<i64>(
+            r#"
+                SELECT inserted_since_build
+                FROM cubelet.maintenance_status()
+                WHERE
+                    index_name = 'status_acl_idx'
+            "#,
+        )
+        .expect("one row")
+    };
+
+    run_sql("SET ROLE status_reader");
+    assert_eq!(inserted(), None, "no SELECT on the table");
+    run_sql("RESET ROLE");
+    run_sql("GRANT SELECT ON status_acl TO status_reader");
+    run_sql("SET ROLE status_reader");
+    assert_eq!(inserted(), Some(7));
+    run_sql("RESET ROLE");
+}
+
+/// A damaged link into another chain's page stops VACUUM's sweep: it
+/// would rewrite that page as the list's own.
+#[pg_test]
+fn a_sweep_stops_at_a_page_of_another_chain() {
+    use crate::engine::{chain::Walker, metapage, vacuum};
+
+    install_am_opclasses();
+    build_index_with_drift("sweep_foreign", 47, 2_000, 0);
+    let oid = am_format_oid("sweep_foreign_idx");
+    let error = error_of(move || {
+        let open = open_index_oid(oid);
+        let index = open.index();
+        let meta = metapage::read(index);
+        let heads = Walker::new(index).list_heads(&meta);
+        vacuum::test_set_next_block(index, heads[0], heads[1]);
+        vacuum::bulk_delete(index, &meta, |_| true);
+    });
+    assert_sql_error(&error, "XX002", &["not of chain"]);
+}
+
+/// The maintenance functions use no operator or type on the caller's
+/// `search_path` either, though it names `pg_catalog` last; nor does
+/// the refusal of a caller who does not own the table.
+#[pg_test]
+fn maintenance_uses_nothing_on_the_callers_search_path() {
+    am_format_native("maint_path", false);
+    plant_operators();
+    run_sql(
+        r#"
+            CREATE FUNCTION planted_equal(OID, OID) RETURNS BOOLEAN
+                LANGUAGE plpgsql
+                AS $$
+            BEGIN
+                RAISE EXCEPTION 'a planted operator ran';
+            END
+            $$;
+
+            CREATE OPERATOR = (
+                LEFTARG = OID,
+                RIGHTARG = OID,
+                FUNCTION = planted_equal
+            );
+
+            CREATE FUNCTION planted_check() RETURNS BOOLEAN
+                LANGUAGE plpgsql
+                AS $$
+            BEGIN
+                RAISE EXCEPTION 'a planted type was used';
+            END
+            $$;
+
+            CREATE DOMAIN regrole AS pg_catalog.REGROLE
+                CHECK (planted_check());
+
+            CREATE ROLE maint_path_other;
+
+            GRANT USAGE ON SCHEMA cubelet TO maint_path_other;
+
+            SET LOCAL search_path = public, pg_catalog
+        "#,
+    );
+    for sql in ["SELECT 1::OID = 1::OID", "SELECT 10::OID::REGROLE"] {
+        let planted = sql_error(sql);
+        assert!(
+            planted.message.contains("planted"),
+            "premise: {sql}"
+        );
+    }
+
+    run_sql("SELECT cubelet.schedule_maintenance('maint_path_idx')");
+    run_sql("SELECT * FROM cubelet.maintenance_status()");
+
+    run_sql("SET ROLE maint_path_other");
+    for sql in [
+        "SELECT cubelet.schedule_maintenance('maint_path_idx')",
+        "SELECT * FROM cubelet.index_overread('maint_path_idx')",
+        "SELECT * FROM cubelet.recalibrate('maint_path_idx')",
+    ] {
+        assert_sql_error(
+            &sql_error(sql),
+            "42501",
+            &["must own the table"],
+        );
+    }
+    run_sql("RESET ROLE");
 }

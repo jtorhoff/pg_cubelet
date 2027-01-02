@@ -1,9 +1,8 @@
 //! Catalog lookups shared by the access method,
 //! `cubelet.create_index` and the maintenance surface, through
 //! `pg.rs`'s syscache wrappers; only [`extension_version`] uses SPI
-//! (no `pg_extension` wrapper yet). Identifiers returned come from
-//! `pg_catalog`; SQL takes them as `%I` args of
-//! `spi::format_sql`.
+//! (no wrapper yet). Identifiers returned come from `pg_catalog`;
+//! SQL takes them as `%I` args of `spi::format_sql`.
 
 #![forbid(unsafe_code)]
 

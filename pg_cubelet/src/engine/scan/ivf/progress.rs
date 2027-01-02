@@ -2,6 +2,8 @@
 //! are private to this module, so each part keeps its own
 //! invariants.
 
+#![forbid(unsafe_code)]
+
 use pgrx::pg_sys;
 
 use crate::engine::blockscan::{Candidate, nan_last};

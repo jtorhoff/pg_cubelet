@@ -1,6 +1,8 @@
 //! The metapage's bytes: the payload struct and its codec. What the
 //! fields mean is in the parent module.
 
+#![forbid(unsafe_code)]
+
 /// The payload's layout tag, its first word. 9: directory pages have
 /// a flags word.
 pub(super) const META_TAG: u32 = 9;

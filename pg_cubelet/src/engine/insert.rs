@@ -93,6 +93,8 @@ use std::borrow::Cow;
 
 use pgrx::prelude::*;
 
+use crate::errors::Notice;
+
 use super::{
     buffer::{self, Image, Index, Lock},
     chain::{Chain, ChainRef, Walker},
@@ -321,27 +323,32 @@ fn warn_flat_growth(
             small_n_threshold: meta.small_n_threshold,
         });
         let advice = if rebuilds {
-            "; the maintenance worker (cubelet.auto_maintain, \
-             cubelet.auto_rebuild_at) rebuilds it once the table's \
-             statistics show small_n_threshold vectors: if it does \
-             not, ANALYZE the table, see cubelet.doctor() and \
-             cubelet.maintenance_status(), or REINDEX it"
-                .to_string()
+            format!(
+                "the maintenance worker (cubelet.auto_maintain, \
+                 cubelet.auto_rebuild_at) rebuilds it once the \
+                 table's statistics show small_n_threshold vectors: \
+                 if it does not, ANALYZE the table, see \
+                 cubelet.doctor() and cubelet.maintenance_status(), \
+                 or {}",
+                idx.reindex_hint()
+            )
         } else {
             format!(
-                ": once its rows are loaded, {}",
+                "once its rows are loaded, {}",
                 idx.reindex_hint()
             )
         };
-        warning!(
-            "pg_cubelet: index {} bootstrapped as a flat \
-             (one-list) index with {} rows and has now grown to ~{} \
-             rows via inserts — VACUUM splits its list, but a \
-             rebuilt index searches faster{advice}",
+        Notice::new(format!(
+            "pg_cubelet: index {} bootstrapped as a flat (one-list) \
+             index with {} rows and has now grown to ~{} rows via \
+             inserts: VACUUM splits its list, but a rebuilt index \
+             searches faster",
             idx.qualified_name(),
             meta.total_vectors,
             effective_total,
-        );
+        ))
+        .hint(advice)
+        .warning();
     }
 }
 

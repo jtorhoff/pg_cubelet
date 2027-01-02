@@ -1,6 +1,8 @@
 //! The `scan` phase: every row assigned to its centroid and
 //! encoded into the records' sort.
 
+#![forbid(unsafe_code)]
+
 use std::borrow::Cow;
 use std::thread;
 

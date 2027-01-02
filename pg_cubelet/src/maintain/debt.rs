@@ -494,11 +494,9 @@ pub(crate) fn settle_debt(index_relid: pg_sys::Oid) -> Option<bool> {
     let file = index.relfilenode();
     let searches = searches(index_relid);
     // A build starts a new ledger.
-    let mut ledger = if stored.file == Some(file) {
-        stored.ledger
-    } else {
-        Ledger::opened(searches, pg::timeline())
-    };
+    let before = (stored.file == Some(file)).then_some(stored.ledger);
+    let mut ledger = before
+        .unwrap_or_else(|| Ledger::opened(searches, pg::timeline()));
     ledger.count_from(searches, pg::timeline());
     let load = load(index, &meta, searches, ledger.counted());
     ledger.charge(&load);
@@ -527,7 +525,11 @@ pub(crate) fn settle_debt(index_relid: pg_sys::Oid) -> Option<bool> {
             outdated,
         );
     }
-    store(index_relid, file, &ledger);
+    // A round that changed nothing writes nothing: an idle server's
+    // WAL stays quiet.
+    if before != Some(ledger) {
+        store(index_relid, file, &ledger);
+    }
 
     Some(due)
 }
@@ -679,13 +681,14 @@ fn log_recalibrated(
 
 /// The oldest transaction still running, as a full id.
 fn oldest_running_xid() -> i64 {
-    Spi::get_one::<i64>(
+    crate::spi::read_one::<i64>(
         r#"
             SELECT
                 pg_catalog.pg_snapshot_xmin(
                     pg_catalog.pg_current_snapshot()
                 )::TEXT::BIGINT
         "#,
+        &[],
     )
     .expect("pg_cubelet: reading the oldest transaction failed")
     .expect("pg_cubelet: a snapshot has an xmin")
@@ -719,7 +722,7 @@ fn searches(index_relid: pg_sys::Oid) -> i64 {
         return searches;
     }
 
-    Spi::get_one_with_args::<i64>(
+    crate::spi::read_one::<i64>(
         "SELECT pg_catalog.pg_stat_get_numscans($1)",
         &[index_relid.into()],
     )

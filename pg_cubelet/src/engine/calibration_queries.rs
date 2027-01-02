@@ -521,12 +521,7 @@ impl Draw {
 /// sets it, and it means the table is busy.
 fn is_interruption(caught: &Caught) -> bool {
     caught.code != PgSqlErrorCode::ERRCODE_LOCK_NOT_AVAILABLE
-        && (caught.transient
-            || matches!(
-                caught.code,
-                PgSqlErrorCode::ERRCODE_ADMIN_SHUTDOWN
-                    | PgSqlErrorCode::ERRCODE_CRASH_SHUTDOWN
-            ))
+        && (caught.transient || caught.ends_the_call())
 }
 
 /// Reads up to `limit` distinct queries of the table `raw` names, as

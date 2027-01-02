@@ -276,16 +276,12 @@ class System:
                            scan_fraction=None):
         if self.kind == "hnsw":
             conn.execute(f"SET hnsw.ef_search = {int(sweep_value)}")
-            if iterative_scan is not None:
-                conn.execute(f"SET hnsw.iterative_scan = {iterative_scan}")
-            if scan_budget is not None:
-                conn.execute(f"SET hnsw.max_scan_tuples = {int(scan_budget)}")
+            _set_or_reset(conn, "hnsw.iterative_scan", iterative_scan)
+            _set_or_reset(conn, "hnsw.max_scan_tuples", scan_budget)
         elif self.kind == "ivfflat":
             conn.execute(f"SET ivfflat.probes = {int(sweep_value)}")
-            if iterative_scan is not None:
-                conn.execute(f"SET ivfflat.iterative_scan = {iterative_scan}")
-            if scan_budget is not None:
-                conn.execute(f"SET ivfflat.max_probes = {int(scan_budget)}")
+            _set_or_reset(conn, "ivfflat.iterative_scan", iterative_scan)
+            _set_or_reset(conn, "ivfflat.max_probes", scan_budget)
         elif self.kind == "exact":
             # No knob -- the forced-seqscan GUCs (enable_seqscan/enable_indexscan/
             # enable_bitmapscan) are set by workloads.py's force_seqscan lever,
@@ -326,17 +322,17 @@ class System:
             assert forced in ("auto", "l", "h"), f"cubelet.force_scan_mode must be auto/l/h, got {forced!r}"
             conn.execute(f"SET cubelet.force_scan_mode = '{forced}'")
         # Iterative-scan axes (`cubelet.iterative_scan` enum,
-        # `cubelet.max_scan_tuples` int). Left untouched when None so a build
-        # without them keeps working for every non-residual config.
+        # `cubelet.max_scan_tuples` int): the server's own when None.
         if scan_fraction is not None:
             _assert_and_set_pg_cubelet_guc(conn, "scan_fraction", scan_fraction)
+        elif self.sweep_param != "scan_fraction" and "scan_fraction" not in bp:
+            conn.execute("RESET cubelet.scan_fraction")
         if iterative_scan is not None:
             assert iterative_scan in ("auto", "off", "relaxed_order", "strict_order"), (
                 f"cubelet.iterative_scan must be auto/off/relaxed_order/strict_order, got "
                 f"{iterative_scan!r}")
-            conn.execute(f"SET cubelet.iterative_scan = {iterative_scan}")
-        if scan_budget is not None:
-            conn.execute(f"SET cubelet.max_scan_tuples = {int(scan_budget)}")
+        _set_or_reset(conn, "cubelet.iterative_scan", iterative_scan)
+        _set_or_reset(conn, "cubelet.max_scan_tuples", scan_budget)
 
     def pg_cubelet_native_is_flat(self, n_rows: int) -> bool:
         """Whether a pg_cubelet_native build of `n_rows` rows is the small-N
@@ -411,6 +407,16 @@ _PG_CUBELET_NATIVE_SESSION_GUCS = {
     "scan_fraction": (0.0, 1.0, float),
     "mode_l_threshold": (0.0, 1.0, float),
 }
+
+
+def _set_or_reset(conn, guc: str, value) -> None:
+    """Sets `guc`, or resets it for None: a sweep's workers keep their
+    session, and a point at the default must not run with what the last
+    one set."""
+    if value is None:
+        conn.execute(f"RESET {guc}")
+    else:
+        conn.execute(f"SET {guc} = {value}")
 
 
 def _assert_and_set_pg_cubelet_guc(conn, name: str, value) -> None:

@@ -117,6 +117,7 @@ churn:
   reembed_pct: 0.02
   delete_reinsert_pct: 0.02
   vacuum_after_each_cycle: true
+  rebuild_each_cycle: true
   system: {name: pnat_churn, type: pg_cubelet_native,
            build_params: {seed: 42, rescore_multiplier: 10},
            sweep_param: rescore_multiplier, sweep_values: [10]}

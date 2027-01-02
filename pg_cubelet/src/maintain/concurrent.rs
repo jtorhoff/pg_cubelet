@@ -15,20 +15,27 @@
 
 #![forbid(unsafe_code)]
 
-use std::panic::AssertUnwindSafe;
+use std::{panic::AssertUnwindSafe, time::Duration};
 
 use pgrx::{bgworkers::BackgroundWorker, prelude::*, spi::Spi};
 
 use super::{
     GIVE_UPS_PER_ROUND, carry,
     leftovers::{self, DeadCopy, dead_copies, is_building},
-    round::{self, BUILDING, Due, is_contention, note_held},
+    round::{
+        self, BUILDING, Due, freed, is_contention, newly_held,
+        note_held,
+    },
     table::{self, Failure, Pause},
 };
 use crate::{
+    errors::Notice,
     guard::{self, Caught},
     pg::{self, DbText},
-    worker::{limit_lock_waits, top_level::run_top_level_if},
+    worker::{
+        drops_paused, limit_lock_waits, pause_drops,
+        top_level::run_top_level_if,
+    },
 };
 
 /// Rebuilds the indexes of `due`, those that failed before last, up
@@ -114,6 +121,12 @@ const DROP_LOCK_WAIT_MS: i32 = 5_000;
 /// copy, delaying every other table's rebuilds.
 const DROP_FAILURES_PER_ROUND: u32 = 3;
 
+/// How long a round drops no copy of a table whose last drop's wait
+/// ran out: the transaction in its way is a long one, and each try
+/// adds [`DROP_LOCK_WAIT_MS`] to a round. As long as a rebuild that
+/// failed once waits.
+const DROP_PAUSE: Duration = Duration::from_secs(10 * 60);
+
 /// Every scheduled index's [`dead_copies`], for [`drop_copies`].
 pub(crate) fn all_dead() -> Vec<DeadCopy> {
     dead_copies(None)
@@ -121,10 +134,12 @@ pub(crate) fn all_dead() -> Vec<DeadCopy> {
 
 /// Drops the copies `dead`, each waiting at most
 /// [`DROP_LOCK_WAIT_MS`] for a lock. A failed drop is a WARNING,
-/// retried next round, and skips its table's other copies. One that
-/// [`drop_if_free`] passes over is left to a later round. Call it
-/// outside a transaction.
-pub(crate) fn drop_copies(dead: Vec<DeadCopy>) {
+/// retried next round, and skips its table's other copies. One whose
+/// wait ran out is retried after [`DROP_PAUSE`], by this worker or
+/// another; one that [`drop_if_free`] passes over, said once, is left
+/// to the next round. Call it outside a transaction.
+pub(crate) fn drop_copies(mut dead: Vec<DeadCopy>) {
+    dead.retain(|copy| !drops_paused(copy.table(), DROP_PAUSE));
     if dead.is_empty() {
         return;
     }
@@ -137,25 +152,46 @@ fn drop_each(dead: Vec<DeadCopy>) {
         if failed.len() as u32 >= DROP_FAILURES_PER_ROUND {
             break;
         }
-        if failed.contains(&copy.table()) {
+        let table = copy.table();
+        if failed.contains(&table) {
             continue;
         }
         let drop = copy.statement();
-        match drop_if_free(drop, copy.owner(), copy.table()) {
-            Ok(true) => {}
-            Ok(false) => log!(
-                "pg_cubelet: a dead index copy is left to the next \
-                 round, as {LOCKED}; or {}",
-                by_hand(drop)
-            ),
+        match drop_if_free(drop, copy.owner(), table) {
+            Ok(true) => freed(table),
+            Ok(false) => {
+                if newly_held(Some(table)) {
+                    log!(
+                        "pg_cubelet: a dead index copy is left to a \
+                         later round, as {LOCKED}; or {}",
+                        by_hand(drop)
+                    );
+                }
+            }
             Err(e) => {
-                warning!(
-                    "pg_cubelet: dropping a dead index copy failed: \
-                     {}; the next round retries, or {}",
+                failed.push(table);
+                if in_the_way(&e) == Pause::None {
+                    Notice::new(format!(
+                        "pg_cubelet: dropping a dead index copy \
+                         failed: {}",
+                        e.message
+                    ))
+                    .hint(format!(
+                        "the next round retries, or {}",
+                        by_hand(drop)
+                    ))
+                    .warning();
+                    continue;
+                }
+                pause_drops(table, DROP_PAUSE);
+                log!(
+                    "pg_cubelet: a dead index copy is not dropped \
+                     yet, as another transaction is in the way: {}; \
+                     tried again in {} minutes, or {}",
                     e.message,
+                    DROP_PAUSE.as_secs() / 60,
                     by_hand(drop)
                 );
-                failed.push(copy.table());
             }
         }
     }
@@ -400,12 +436,16 @@ fn drop_leftovers(
                 return;
             }
             Err(e) => {
-                warning!(
+                Notice::new(format!(
                     "pg_cubelet: the failed rebuild's copy is left: \
-                     {}; a later round drops it, or {}",
-                    e.message,
+                     {}",
+                    e.message
+                ))
+                .hint(format!(
+                    "a later round drops it, or {}",
                     by_hand(&drop)
-                );
+                ))
+                .warning();
                 message.push_str(&format!(
                     "; dropping its leftover copy failed: {}",
                     e.message
@@ -453,18 +493,23 @@ fn settle(
         pause: failure.map_or(Pause::None, |f| f.pause),
     };
     if settled(Some(&failure)).is_err() {
-        let message = failure.message;
-        warning!(
+        Notice::new(format!(
             "pg_cubelet: {} is not recorded, so its schedule will \
-             neither count it nor park: {message}; \
-             cubelet.maintenance_status() shows the schedule, \
-             cubelet.doctor() the setup",
-            due.statement()
-        );
+             neither count it nor park: {}",
+            due.statement(),
+            failure.message
+        ))
+        .hint(SEE_STATUS)
+        .warning();
     }
 
     false
 }
+
+/// Where a schedule and the setup show.
+const SEE_STATUS: &str = "SELECT * FROM cubelet.maintenance_status() \
+                          shows the schedule, SELECT * FROM \
+                          cubelet.doctor() the setup";
 
 /// Runs `body` in a transaction of its own; an ERROR in it comes back
 /// with a WARNING, or a line once if another transaction was in the
@@ -488,11 +533,13 @@ fn report(
 
         return;
     }
-    warning!(
+    Notice::new(format!(
         "pg_cubelet: maintenance bookkeeping for {} failed: {}",
         due.statement(),
         caught.message
-    );
+    ))
+    .hint(SEE_STATUS)
+    .warning();
 }
 
 #[cfg(test)]

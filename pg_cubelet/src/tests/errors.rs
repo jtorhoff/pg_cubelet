@@ -105,7 +105,7 @@ fn maintain_errors_carry_sqlstate_and_hint() {
         "42809",
         &["not a pg_cubelet access-method index"],
     );
-    assert_sql_hint(&error, "USING cubelet");
+    assert_sql_hint(&error, "a.amname = 'cubelet'");
 
     for sql in [
         "SELECT cubelet.schedule_maintenance('err_maint_idx', 0)",
@@ -571,24 +571,153 @@ fn messages_quote_names_as_postgres_does() {
         &[r#"public."Err Quoted Idx" is not a pg_cubelet"#],
     );
     run_sql("SET ROLE err_quoted_other");
-    for (sql, part) in [
+    let owner = Spi::get_one::<String>("SELECT SESSION_USER::TEXT")
+        .expect("the owner")
+        .unwrap();
+    for (sql, part, remedy) in [
         (
             r#"
                 SELECT
                     cubelet.schedule_maintenance('"Err Quoted Vec"')
             "#,
             "must own the table of",
+            format_sql("SET ROLE %I", &[&owner]),
         ),
         (
             r#"SELECT cubelet.index_drift('"Err Quoted Vec"')"#,
             "SELECT on the table of",
+            "GRANT SELECT ON public.\"Err Quoted\" TO \
+             err_quoted_other"
+                .to_string(),
         ),
     ] {
+        let error = sql_error(sql);
+        assert_sql_hint(&error, &remedy);
         assert_sql_error(
-            &sql_error(sql),
+            &error,
             "42501",
             &[part, r#"of public."Err Quoted Vec""#],
         );
     }
     run_sql("RESET ROLE");
+}
+
+/// pgvector's own way to index a cast, an expression, is refused as
+/// the vector column, with the plain column to index instead.
+#[pg_test]
+fn an_expression_is_refused_as_the_vector_column() {
+    install_am_opclasses();
+    run_sql(
+        r#"
+            CREATE TABLE err_expr (
+                id BIGINT PRIMARY KEY,
+                embedding VECTOR(3)
+            )
+        "#,
+    );
+    let error = sql_error(
+        "CREATE INDEX ON err_expr USING cubelet \
+         ((embedding::HALFVEC(3)) halfvec_l2_ops)",
+    );
+    assert_sql_error(&error, "0A000", &["plain indexed column"]);
+    assert!(error.hint.is_some(), "{error:?}");
+}
+
+/// A NaN, which pgvector's input refuses, is refused by a build, an
+/// insert and a query too: it would spoil a centroid, or the order
+/// of a scan.
+#[pg_test]
+fn a_nan_component_is_refused_by_build_insert_and_query() {
+    install_am_opclasses();
+    // SAFETY: a palloc'd, 4-byte-header varlena of 4 `f32`s, as
+    // pgvector lays a `vector(4)` out.
+    let datum = unsafe {
+        let len = 4 + 4 + 4 * 4;
+        let v = pg_sys::palloc0(len).cast::<pg_sys::varlena>();
+        pg_sys::SET_VARSIZE!(v, len as i32);
+        v.cast::<u8>().add(4).cast::<i16>().write(4);
+        v.cast::<u8>().add(8).cast::<f32>().add(2).write(f32::NAN);
+        pg_sys::Datum::from(v)
+    };
+    let vector = Spi::get_one::<pg_sys::Oid>(
+        "SELECT 'vector'::PG_CATALOG.REGTYPE::PG_CATALOG.OID",
+    )
+    .expect("vector oid")
+    .expect("pgvector");
+    let with_datum = move |sql: &str| {
+        Spi::run_with_args(
+            sql,
+            // SAFETY: a varlena datum of the type named.
+            &[unsafe {
+                pgrx::datum::DatumWithOid::new(datum, vector)
+            }],
+        )
+    };
+    let vectors = deterministic_clustered_vectors(27, 50, 4, 3);
+    for table in ["err_nan_build", "err_nan"] {
+        run_fmt(
+            r#"
+                CREATE TABLE %I (
+                    id BIGINT PRIMARY KEY,
+                    embedding VECTOR(4)
+                )
+            "#,
+            &[&table],
+        );
+        bulk_insert_vectors(table, &vectors);
+    }
+    let create = |table: &str| {
+        format_sql(
+            "CREATE INDEX ON %I USING cubelet (embedding \
+             vector_l2_ops) WITH (small_n_threshold = 10)",
+            &[&table],
+        )
+    };
+
+    with_datum(
+        r#"
+            INSERT INTO err_nan_build
+            VALUES
+                (999, $1)
+        "#,
+    )
+    .expect("store the NaN");
+    let error = sql_error(&create("err_nan_build"));
+    assert_sql_error(
+        &error,
+        "22000",
+        &["the vector at heap tuple", "non-finite"],
+    );
+
+    run_sql(&create("err_nan"));
+    let error = error_of(|| {
+        with_datum(
+            r#"
+                INSERT INTO err_nan
+                VALUES
+                    (999, $1)
+            "#,
+        )
+        .expect("should raise");
+    });
+    assert_sql_error(&error, "22000", &["non-finite"]);
+
+    run_sql("SET enable_seqscan = off");
+    let error = error_of(|| {
+        with_datum(
+            r#"
+                SELECT id
+                FROM err_nan
+                ORDER BY embedding <-> $1
+                LIMIT 1
+            "#,
+        )
+        .expect("should raise");
+    });
+    run_sql("SET enable_seqscan = on");
+    assert_sql_error(
+        &error,
+        "22000",
+        &["the query vector", "non-finite"],
+    );
 }

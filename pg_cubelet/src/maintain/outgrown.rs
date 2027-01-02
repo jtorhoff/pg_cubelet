@@ -179,14 +179,18 @@ fn outgrown(
                             errors::qualified(Some(&schema), &name)
                         },
                     );
-                warning!(
+                errors::Notice::new(format!(
                     "pg_cubelet: reading index {name} failed \
                      (SQLSTATE {}: {}), so the worker cannot tell \
-                     whether it is a flat index to schedule; \
-                     REINDEX it if the error stays",
+                     whether it is a flat index to schedule",
                     guard::sqlstate(caught.code),
                     caught.message
-                );
+                ))
+                .hint(crate::spi::format_sql(
+                    "if the error stays: REINDEX INDEX %s",
+                    &[&name],
+                ))
+                .warning();
             }
             answer(Some(if caught.transient {
                 Asked::Failing

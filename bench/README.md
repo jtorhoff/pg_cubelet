@@ -35,7 +35,9 @@ Results land in `vector/results/` (one JSON and one markdown file per run), giti
 - `vector/REPORT-residual-filter.md`: iterative scan vs pgvector, 1M x 768d, 2026-10-07.
 - `vector/REPORT-halfvec.md`: pgvector halfvec vs FP32 hnsw and native, 1M x 768d, 2026-10-16.
 - `vector/REPORT-halfvec-filtered.md`: the same on 1% and 10% filters, 0.10.0, 2026-10-22.
-- `vector/REPORT-overram.md`: search under a memory cap, 2026-10-22.
+- `vector/REPORT-overram.md`: search under a memory cap, 2026-10-23.
+- `vector/REPORT-wikidpr-10m.md`: pg_pinecone 0.11.0 vs pgvector hnsw, 10M x 768d, 2026-10-27.
+- `vector/REPORT-mixed.md`: search beside OLTP and vector updates, pg_pinecone 0.13.0, 2026-12-08.
 
 ## Not reproducible from this tree
 

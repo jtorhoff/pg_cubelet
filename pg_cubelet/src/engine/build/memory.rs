@@ -2,6 +2,8 @@
 //! a batch, the k-means sample's draw and its sort, and the
 //! records' sorts; and the setting a short build asks for.
 
+#![forbid(unsafe_code)]
+
 use crate::{
     engine::{kmeans::MAX_BATCH_ROWS, source::Batch},
     spi::format_sql,

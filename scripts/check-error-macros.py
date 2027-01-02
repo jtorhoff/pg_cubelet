@@ -3,7 +3,8 @@
 
 Every error!() in pg_cubelet/src carries a "// internal" mark (same line, or the line above);
 a user-facing error is a errors::SqlError with a real SQLSTATE and a HINT. Also bans the removed
-ereport!(ERROR) and error_with_hint() shapes. Run from the repo root.
+ereport!(ERROR) and error_with_hint() shapes, and raw warning!() and notice!(), which take no HINT:
+errors::Notice. Run from the repo root.
 """
 import pathlib
 import re
@@ -11,6 +12,7 @@ import sys
 
 ERROR = re.compile(r"(^|[^`\w])error!\(")
 BANNED = re.compile(r"(^|[^`\w])(ereport!\(\s*(?:\w+\s*::\s*)*ERROR\b|error_with_hint\()")
+RAW = re.compile(r"(^|[^`\w])(warning|notice)!\(")
 
 
 def main():
@@ -28,6 +30,9 @@ def main():
             text = line.strip()
             if text.startswith("//"):
                 continue
+            raw = RAW.search(line)
+            if raw and "tests" not in path.parts:
+                bad.append(f"{path}:{i + 1}: use errors::Notice, which takes a HINT, instead of {raw[2]}!()")
             if not ERROR.search(line):
                 continue
             prev = next((l.strip() for l in reversed(lines[:i]) if l.strip()), "")

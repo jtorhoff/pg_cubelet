@@ -1,6 +1,8 @@
 //! The exact scan of every list's matching rows: mode L, and every
 //! scan of a flat index.
 
+#![forbid(unsafe_code)]
+
 use pgrx::prelude::*;
 
 use crate::engine::{

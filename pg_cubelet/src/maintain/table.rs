@@ -8,8 +8,9 @@ use pgrx::{prelude::*, spi::Spi};
 use super::concurrent::REBUILD_LOCK_WAIT_MS;
 use super::leftovers::move_schedule;
 use crate::{
-    guard,
+    errors::Notice,
     pg::{self, DbText},
+    spi::read_one,
 };
 
 // Not a `pg_extension_config_dump` table: a restore loads such rows
@@ -421,46 +422,39 @@ fn concurrent_reindex_may_run() -> bool {
 
 /// Whether another transaction holds the row of `index_relid`'s
 /// schedule (an open `cubelet.schedule_maintenance`): asked before
-/// the work whose result could not be stored.
-pub(super) fn held_by_another(index_relid: pg_sys::Oid) -> bool {
-    // Rolled back, to drop the row lock it takes.
-    let held = guard::rolled_back_caught_unless(
-        || {
-            Spi::get_one_with_args::<bool>(
-                r#"
-                    WITH free AS MATERIALIZED (
-                        SELECT m.index_relid
-                        FROM cubelet.index_maintenance AS m
-                        WHERE
-                            m.index_relid::OID = $1
-                        FOR UPDATE SKIP LOCKED
-                    )
+/// the work whose result could not be stored. Without locking the
+/// row, which would take a transaction id, in every round of an idle
+/// server.
+pub(crate) fn held_by_another(index_relid: pg_sys::Oid) -> bool {
+    let row = Spi::connect(|client| {
+        let rows = client.select(
+            r#"
+                SELECT
+                    tableoid,
+                    ctid
+                FROM cubelet.index_maintenance
+                WHERE
+                    index_relid::OID = $1
+            "#,
+            Some(1),
+            &[index_relid.into()],
+        )?;
+        if rows.is_empty() {
+            return Ok(None);
+        }
 
-                    SELECT NOT EXISTS (
-                            SELECT 1
-                            FROM free
-                        ) AND EXISTS (
-                                  SELECT 1
-                                  FROM cubelet.index_maintenance AS m
-                                  WHERE
-                                      m.index_relid::OID = $1
-                              )
-                "#,
-                &[index_relid.into()],
-            )
-            .expect("pg_cubelet: the schedule's lock lookup failed")
-            .expect("pg_cubelet: EXISTS is NULL")
-        },
-        |_| true,
-    );
+        rows.first()
+            .get_two::<pg_sys::Oid, pg_sys::ItemPointerData>()
+            .map(|(table, row)| table.zip(row))
+    })
+    .expect("pg_cubelet: the schedule's row lookup failed");
 
-    // Every ERROR is raised.
-    held.unwrap_or(true)
+    row.is_some_and(|(table, row)| pg::is_row_held(table, row))
 }
 
 /// Whether `index_relid`'s next rebuild waits ([`put_off`]).
 pub(super) fn is_put_off(index_relid: pg_sys::Oid) -> bool {
-    Spi::get_one_with_args::<bool>(
+    read_one::<bool>(
         r#"
             SELECT EXISTS (
                 SELECT 1
@@ -689,13 +683,16 @@ pub(super) fn purge_gone(index_relid: pg_sys::Oid) {
     );
 
     if deleted > 0 {
-        warning!(
+        Notice::new(format!(
             "pg_cubelet: maintenance schedule for index oid \
-             {index_relid} purged — the index no longer exists (if \
-             a REINDEX CONCURRENTLY replaced it next to an index of \
-             the same definition, the new one is unscheduled: \
-             schedule it)"
-        );
+             {index_relid} purged: the index no longer exists"
+        ))
+        .hint(
+            "if a REINDEX CONCURRENTLY replaced it next to an index \
+             of the same definition, the new one is unscheduled: \
+             SELECT cubelet.schedule_maintenance('<index>')",
+        )
+        .warning();
     }
 }
 
@@ -787,6 +784,73 @@ pub(super) fn count_failure(
     }
 }
 
+/// Shows `message` as the last error of `index_relid`, whose check
+/// failed for a reason that can pass: not counted, as ten rounds of
+/// a full disk must not park it. Logged once while it stays.
+pub(super) fn note_transient(
+    index_relid: pg_sys::Oid,
+    message: &str,
+) {
+    let is_new = Spi::get_one_with_args::<bool>(
+        r#"
+            WITH noted AS (
+                UPDATE cubelet.index_maintenance
+                SET
+                    last_error = $2,
+                    last_checked_at = NOW()
+                WHERE
+                    index_relid::OID = $1
+                    AND last_error IS DISTINCT FROM $2
+                RETURNING 1
+            )
+
+            SELECT EXISTS (
+                SELECT 1
+                FROM noted
+            )
+        "#,
+        &[index_relid.into(), (&*pg::storable(message)).into()],
+    )
+    .expect("pg_cubelet: noting a failed check failed")
+    .expect("pg_cubelet: EXISTS is NULL");
+    if is_new {
+        log_failure(index_relid, message);
+    }
+}
+
+/// Whether a check that found nothing due is to be recorded: it
+/// clears a failure or a note, or reads another drift, or the last
+/// record is an hour old. Else each round would write every schedule
+/// of an idle server.
+fn is_news(
+    index_relid: pg_sys::Oid,
+    drift: f64,
+) -> bool {
+    read_one::<bool>(
+        r#"
+            SELECT EXISTS (
+                SELECT 1
+                FROM cubelet.index_maintenance
+                WHERE
+                    index_relid::OID = $1
+                    AND (
+                        attempts <> 0
+                        OR last_error IS NOT NULL
+                        OR rebuild_table IS NOT NULL
+                        OR rebuild_name IS NOT NULL
+                        OR last_drift_fraction IS DISTINCT FROM $2
+                        OR last_checked_at IS NULL
+                        OR last_checked_at
+                            < NOW() - INTERVAL '1 hour'
+                    )
+            )
+        "#,
+        &[index_relid.into(), drift.into()],
+    )
+    .expect("pg_cubelet: the schedule's state lookup failed")
+    .expect("pg_cubelet: EXISTS is NULL")
+}
+
 /// A successful attempt (REINDEX or not): resets the failure count.
 /// After a rebuild the next round opens the new file's ledger.
 pub(super) fn record_success(
@@ -799,6 +863,9 @@ pub(super) fn record_success(
     } else {
         drift
     };
+    if !reindexed && !is_news(index_relid, drift) {
+        return;
+    }
     Spi::run_with_args(
         r#"
             UPDATE cubelet.index_maintenance
@@ -830,6 +897,34 @@ fn note_warned(
     index_relid: pg_sys::Oid,
     by_debt: bool,
 ) -> Option<f64> {
+    // Asked first: the UPDATE takes a transaction id though it finds
+    // nothing, each round until the owner rebuilds the index.
+    let warned = read_one::<bool>(
+        r#"
+            SELECT EXISTS (
+                SELECT 1
+                FROM
+                    cubelet.index_maintenance AS m
+                JOIN
+                    pg_catalog.pg_class AS c
+                    ON c.oid = m.index_relid::OID
+                WHERE
+                    c.oid = $1
+                    AND m.warned_file = c.relfilenode
+                    AND NOT COALESCE(
+                            $2 AND m.debt >= 2 * m.warned_debt,
+                            FALSE
+                        )
+            )
+        "#,
+        &[index_relid.into(), by_debt.into()],
+    )
+    .expect("pg_cubelet: the rebuild warning's lookup failed")
+    .expect("pg_cubelet: EXISTS is NULL");
+    if warned {
+        return None;
+    }
+
     Spi::get_one_with_args::<f64>(
         r#"
             WITH warned AS (
@@ -899,7 +994,7 @@ pub(super) fn warn_due(
                       the worker rebuild"
             .to_string(),
     };
-    crate::errors::Notice::new(format!(
+    Notice::new(format!(
         "pg_cubelet: index {} is due for a rebuild: {reason}",
         crate::errors::qualified(Some(&schema), &name)
     ))
@@ -913,7 +1008,7 @@ pub(super) fn warn_due(
 /// Whether `index_relid`'s threshold is infinite, which opts an
 /// index with lists out of every rebuild.
 pub(super) fn is_exempt(index_relid: pg_sys::Oid) -> bool {
-    Spi::get_one_with_args::<bool>(
+    read_one::<bool>(
         r#"
             SELECT EXISTS (
                 SELECT 1

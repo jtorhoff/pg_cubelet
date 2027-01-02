@@ -134,12 +134,18 @@ pub(crate) fn cosine_from(
     }
 }
 
+/// A norm below this has a square near the subnormals, where a
+/// dot product's rounding is no longer a share of its scale.
+pub(crate) const TINY_NORM: f32 = 1e-15;
+
 /// How far a key made of a dot product may be from its exact value,
 /// per unit of its scale (`(|x| + |c|)^2` for `|c|^2 - 2 x.c`,
 /// `|x|` for `-x.c / |c|`): a dot product of `n` terms in `f32` is
 /// off by at most `n u |x||c|` (Higham's `gamma_n`, `u` the unit
 /// roundoff), here `n` the dimension and the lane tree; doubled
 /// for the norms and the key's own arithmetic, and again for slack.
+///
+/// Only where nothing underflows: see [`TINY_NORM`].
 pub(crate) fn key_error_per_scale(dim: usize) -> f32 {
     4.0 * (dim as f32 + 16.0) * (f32::EPSILON / 2.0)
 }
@@ -179,11 +185,6 @@ pub(crate) fn dot_tile(
     xs: &TileRows<'_>,
     cs: [&[f32]; TILE_COLS],
 ) -> [[f32; TILE_COLS]; TILE_ROWS] {
-    let n = xs.xs[0].len();
-    assert!(
-        cs.iter().all(|v| v.len() == n),
-        "pg_cubelet: dot_tile of unequal lengths"
-    );
     #[cfg(target_arch = "aarch64")]
     {
         tile_neon::dot_tile(xs, cs)
@@ -319,6 +320,20 @@ impl<'a> TileRows<'a> {
 
         TileRows { xs, m, tail }
     }
+
+    /// Every path asserts this itself: the SIMD ones read `cs` by
+    /// pointer, as far as the rows go.
+    #[inline(always)]
+    fn assert_as_long(
+        &self,
+        cs: [&[f32]; TILE_COLS],
+    ) {
+        let n = self.xs[0].len();
+        assert!(
+            cs.iter().all(|v| v.len() == n),
+            "pg_cubelet: dot_tile of unequal lengths"
+        );
+    }
 }
 
 /// One pair's eight lanes to its sum, in the fixed order every
@@ -354,6 +369,7 @@ fn dot_tile_portable(
     rows: &TileRows<'_>,
     cs: [&[f32]; TILE_COLS],
 ) -> [[f32; TILE_COLS]; TILE_ROWS] {
+    rows.assert_as_long(cs);
     let TileRows { xs, m, tail } = rows;
     const W: usize = TILE_LANES;
     let mut acc = [[[0f32; W]; TILE_COLS]; TILE_ROWS];
@@ -419,6 +435,7 @@ mod tile_neon {
         rows: &TileRows<'_>,
         cs: [&[f32]; TILE_COLS],
     ) -> [[f32; TILE_COLS]; TILE_ROWS] {
+        rows.assert_as_long(cs);
         let TileRows { xs, m, tail } = rows;
         let (_, ctail) = tile_tails(cs);
 
@@ -493,6 +510,7 @@ mod tile_avx2 {
         rows: &TileRows<'_>,
         cs: [&[f32]; TILE_COLS],
     ) -> [[f32; TILE_COLS]; TILE_ROWS] {
+        rows.assert_as_long(cs);
         let TileRows { xs, m, tail } = rows;
         let (_, ctail) = tile_tails(cs);
 
@@ -3073,6 +3091,27 @@ mod tests {
     fn dot_tile_sums_each_pair_alike_in_any_slot() {
         check_tile(dot_tile);
         check_tile(dot_tile_portable);
+    }
+
+    /// The SIMD paths read the columns by pointer, as far as the
+    /// rows go: each path refuses a shorter one.
+    #[test]
+    fn dot_tile_refuses_unequal_lengths() {
+        type Tile = fn(
+            &TileRows<'_>,
+            [&[f32]; TILE_COLS],
+        ) -> [[f32; TILE_COLS]; TILE_ROWS];
+        let paths: [Tile; 2] = [dot_tile, dot_tile_portable];
+        for path in paths {
+            let refused = std::panic::catch_unwind(|| {
+                let mut cs: [&[f32]; TILE_COLS] =
+                    [&[0.0; 16]; TILE_COLS];
+                cs[TILE_COLS - 1] = &[0.0; 8];
+
+                path(&TileRows::new([&[0.0; 16]; TILE_ROWS]), cs)
+            });
+            assert!(refused.is_err());
+        }
     }
 
     fn check_tile(

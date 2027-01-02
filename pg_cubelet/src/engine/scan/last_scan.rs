@@ -4,6 +4,8 @@
 //! scan that started last zeroes the counters, and later batches of
 //! any scan in the statement add to them.
 
+#![forbid(unsafe_code)]
+
 use std::cell::Cell;
 
 use crate::engine::blockscan::ScanCounters;

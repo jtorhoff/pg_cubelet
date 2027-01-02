@@ -51,7 +51,12 @@ use pgrx::{
     spi::Spi,
 };
 
-pub(crate) use self::handle::WorkerHandle;
+pub(crate) use self::{
+    handle::WorkerHandle,
+    wake::{Trouble, drops_paused, pause_drops, trouble},
+};
+#[cfg(feature = "pg_test")]
+pub(crate) use self::wake::test_end_pauses;
 use crate::{
     catalog,
     errors::Notice,
@@ -338,16 +343,27 @@ impl SlotWaits {
         }) {
             return Vec::new();
         }
-        let overdue: Vec<_> = refused
-            .iter()
-            .copied()
-            .filter(|dboid| {
-                now.duration_since(self.since[dboid]) >= limit
-            })
-            .collect();
+        let overdue = self.overdue(now, limit);
         if !overdue.is_empty() {
             self.said_at = Some(now);
         }
+
+        overdue
+    }
+
+    /// The databases that have waited `limit` at `now`.
+    fn overdue(
+        &self,
+        now: Instant,
+        limit: Duration,
+    ) -> Vec<pg_sys::Oid> {
+        let mut overdue: Vec<_> = self
+            .since
+            .iter()
+            .filter(|(_, since)| now.duration_since(**since) >= limit)
+            .map(|(&dboid, _)| dboid)
+            .collect();
+        overdue.sort_unstable_by_key(|dboid| dboid.to_u32());
 
         overdue
     }
@@ -580,9 +596,7 @@ impl VersionGuard {
 
         Verdict::Skip(Some(format!(
             "pg_cubelet worker {compiled} idle: extension is \
-             {installed} — run ALTER EXTENSION pg_cubelet UPDATE if \
-             the worker's version is the newer, else restart \
-             Postgres to load the new library"
+             {installed}"
         )))
     }
 }
@@ -604,7 +618,13 @@ pub(crate) fn guarded<T>(
         Verdict::Run => Ok(work()),
         Verdict::Skip(announce) => {
             if let Some(message) = announce {
-                warning!("{message}");
+                Notice::new(message)
+                    .hint(
+                        "run ALTER EXTENSION pg_cubelet UPDATE if \
+                         the worker's version is the newer, else \
+                         restart Postgres to load the new library",
+                    )
+                    .warning();
             }
 
             Err(NotRun::Skipped)
@@ -725,6 +745,8 @@ impl Launcher {
         let limit = naptime * SLOT_WAIT_ROUNDS;
         let overdue = self.slot_waits.record(&refused, now, limit);
         warn_of_no_slot(&overdue, limit);
+        // For `cubelet.doctor()`, in every tick.
+        wake::publish_no_slot(&self.slot_waits.overdue(now, limit));
     }
 
     fn reap_dead(&mut self) {
@@ -775,6 +797,7 @@ pub extern "C-unwind" fn pg_cubelet_launcher_main(
             );
         } else {
             launcher.slot_waits.forget();
+            wake::publish_no_slot(&[]);
             if holds_liveness_lock {
                 // At once, for `cubelet.doctor()`; the launcher
                 // stays.
@@ -915,9 +938,8 @@ fn join() -> bool {
 fn round(version_guard: &mut VersionGuard) -> Result<u32, NotRun> {
     let was_enabled = worker_enabled();
     let concurrently = crate::gucs::MAINTAIN_CONCURRENTLY.get();
-    let scheduled =
-        guarded_transaction(version_guard, None, begin_round)
-            .unwrap_or(Err(NotRun::Skipped))?;
+    let scheduled = guarded_transaction(version_guard, begin_round)
+        .unwrap_or(Err(NotRun::Skipped))?;
     let mut due = Vec::new();
     let mut reindexed = 0;
     let mut give_ups = 0;
@@ -926,7 +948,7 @@ fn round(version_guard: &mut VersionGuard) -> Result<u32, NotRun> {
             break;
         }
         let checked = if concurrently {
-            guarded_transaction(version_guard, Some(index), || {
+            index_transaction(version_guard, index, || {
                 maintain::check(index, false)
             })
         } else {
@@ -951,8 +973,7 @@ fn round(version_guard: &mut VersionGuard) -> Result<u32, NotRun> {
     reindexed += maintain::rebuild_all(due, || goes_on(was_enabled));
     // Asked again: the rebuilds may have taken hours.
     serve_sighup();
-    match guarded_transaction(version_guard, None, maintain::all_dead)
-    {
+    match guarded_transaction(version_guard, maintain::all_dead) {
         Some(Ok(dead)) => maintain::drop_copies(dead),
         Some(Err(NotRun::Gone)) => return Err(NotRun::Gone),
         // Later; what was rebuilt still counts.
@@ -970,37 +991,84 @@ fn check_and_rebuild(
     version_guard: &mut VersionGuard,
     index: pg_sys::Oid,
 ) -> Option<Result<Checked, NotRun>> {
-    let checked =
-        guarded_transaction(version_guard, Some(index), || {
-            maintain::check(index, false)
-        });
+    let checked = index_transaction(version_guard, index, || {
+        maintain::check(index, false)
+    });
     let Some(Ok(Checked::Due(due))) = checked else {
         return checked;
     };
     if !maintain::begin_rebuild(&due) {
         return Some(Ok(Checked::Nothing));
     }
-    let rebuilt =
-        guarded_transaction(version_guard, Some(index), || {
-            maintain::check(index, true)
-        });
+    let rebuilt = index_transaction(version_guard, index, || {
+        maintain::check(index, true)
+    });
     maintain::end_rebuild(&due);
 
     rebuilt
 }
 
-/// [`guarded`] `work` on `index`, or on the round's own part, in a
-/// transaction of its own. `None` if another transaction was in its
-/// way ([`maintain::unless_held`]), `Some(Err)` if the guard ends the
+/// [`guarded`] `work` on `index` in a transaction of its own. `None`
+/// if another transaction was in its way or it raised: that index's
+/// failure, recorded in another transaction
+/// ([`maintain::contained`]). `Some(Err)` if the guard ends the
+/// round.
+fn index_transaction<T>(
+    version_guard: &mut VersionGuard,
+    index: pg_sys::Oid,
+    work: impl FnOnce() -> T,
+) -> Option<Result<T, NotRun>> {
+    let done = contained_transaction(version_guard, index, work);
+    let caught = match done {
+        Ok(done) => return done,
+        Err(caught) => caught,
+    };
+    let recorded =
+        contained_transaction(version_guard, index, || {
+            maintain::record_broken(index, &caught)
+        });
+    if let Err(e) = recorded {
+        Notice::new(format!(
+            "pg_cubelet: a check of index oid {index} failed: {}; \
+             recording that failed: {}",
+            caught.message, e.message
+        ))
+        .hint("SELECT * FROM cubelet.doctor()")
+        .warning();
+    }
+
+    None
+}
+
+fn contained_transaction<T>(
+    version_guard: &mut VersionGuard,
+    index: pg_sys::Oid,
+    work: impl FnOnce() -> T,
+) -> Result<Option<Result<T, NotRun>>, crate::guard::Caught> {
+    BackgroundWorker::transaction(std::panic::AssertUnwindSafe(
+        || {
+            maintain::contained(index, || {
+                guarded(
+                    version_guard,
+                    env!("CARGO_PKG_VERSION"),
+                    work,
+                )
+            })
+        },
+    ))
+}
+
+/// [`guarded`] `work`, a round's own part, in a transaction of its
+/// own. `None` if another transaction was in its way
+/// ([`maintain::unless_held`]), `Some(Err)` if the guard ends the
 /// round.
 fn guarded_transaction<T>(
     version_guard: &mut VersionGuard,
-    index: Option<pg_sys::Oid>,
     work: impl FnOnce() -> T,
 ) -> Option<Result<T, NotRun>> {
     BackgroundWorker::transaction(std::panic::AssertUnwindSafe(
         || {
-            maintain::unless_held(index, || {
+            maintain::unless_held(None, || {
                 guarded(
                     version_guard,
                     env!("CARGO_PKG_VERSION"),
@@ -1040,7 +1108,9 @@ fn interruptible_round(
     if BackgroundWorker::sigterm_received() {
         return ControlFlow::Break(());
     }
+    wake::note_round(true);
     let reindexed = round(version_guard);
+    wake::note_round(false);
     // pgrx's handler again, whose flag `pause` reads. An ERROR in
     // the round ends the worker, so that path needs none.
     BackgroundWorker::attach_signal_handlers(
@@ -1122,7 +1192,8 @@ pub extern "C-unwind" fn pg_cubelet_test_round_main(
     );
     BackgroundWorker::connect_worker_to_spi_by_oid(Some(dboid), None);
     if !BackgroundWorker::transaction(join) {
-        warning!("pg_cubelet test round: another worker is there");
+        Notice::new("pg_cubelet test round: another worker is there")
+            .warning();
 
         return;
     }
@@ -1135,13 +1206,15 @@ pub extern "C-unwind" fn pg_cubelet_test_round_main(
         match interruptible_round(&mut version_guard) {
             ControlFlow::Continue(Ok(_)) => {}
             ControlFlow::Continue(Err(NotRun::Skipped)) => {
-                warning!("pg_cubelet test round: it was skipped")
+                Notice::new("pg_cubelet test round: it was skipped")
+                    .warning()
             }
             ControlFlow::Continue(Err(NotRun::Gone)) => return,
             ControlFlow::Break(()) => {
-                warning!(
-                    "pg_cubelet test round: SIGTERM before the round"
-                );
+                Notice::new(
+                    "pg_cubelet test round: SIGTERM before the round",
+                )
+                .warning();
 
                 return;
             }
@@ -1281,10 +1354,7 @@ mod tests {
         assert_eq!(
             guard.decide("0.9.0", Some("0.9.1")),
             Verdict::Skip(Some(
-                "pg_cubelet worker 0.9.0 idle: extension is 0.9.1 — \
-                 run ALTER EXTENSION pg_cubelet UPDATE if the \
-                 worker's version is the newer, else restart \
-                 Postgres to load the new library"
+                "pg_cubelet worker 0.9.0 idle: extension is 0.9.1"
                     .to_string()
             ))
         );

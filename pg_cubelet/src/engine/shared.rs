@@ -28,7 +28,8 @@
 use std::{
     cell::{RefCell, UnsafeCell},
     ffi::CStr,
-    panic::UnwindSafe,
+    mem::offset_of,
+    panic::{AssertUnwindSafe, UnwindSafe},
     ptr::NonNull,
     rc::{Rc, Weak},
     sync::atomic::{AtomicBool, AtomicPtr, Ordering},
@@ -45,7 +46,7 @@ use crate::guard::{Caught, caught};
 /// Ends in the version of [`Table`] and of a segment's contents:
 /// without the preload, sessions of two versions of this library can
 /// run at once.
-const TABLE_NAME: &CStr = c"pg_cubelet directories 3";
+const TABLE_NAME: &CStr = c"pg_cubelet directories 4";
 
 /// The most segments in use at a time, over all indexes: as many as
 /// Postgres has beside the five a connection
@@ -97,7 +98,23 @@ struct Slot {
     sessions: u32,
     /// Whether the directory is whole, for others to map.
     shared: bool,
+    /// Whether a session is writing it, and has not shared it yet.
+    filling: bool,
 }
+
+// Sessions of two versions map one table: a change here is a new
+// version in `TABLE_NAME`.
+const _: () = assert!(
+    size_of::<Key>() == 28
+        && offset_of!(Key, generation) == 12
+        && size_of::<Slot>() == 48
+        && offset_of!(Slot, segment) == 28
+        && offset_of!(Slot, bytes) == 32
+        && offset_of!(Slot, sessions) == 40
+        && offset_of!(Slot, shared) == 44
+        && offset_of!(Slot, filling) == 45
+        && SLOTS == 64
+);
 
 /// The slot whose segment holds the latest directory of index file
 /// `file` and dimension `dim`, of generation `since` or a later one.
@@ -134,7 +151,7 @@ enum Refused {
     NoSegment,
     /// Not even the [`Table`] is to be had.
     NoTable,
-    /// The session that reads it takes too long.
+    /// Another session is writing it, or takes too long to.
     Unread,
 }
 
@@ -153,6 +170,12 @@ impl Refusal {
             why: Refused::Unread,
             problem: "another session is still reading it".into(),
         }
+    }
+
+    /// Whether the directory may be shared soon, by the session that
+    /// reads it.
+    pub(crate) fn is_unread(&self) -> bool {
+        self.why == Refused::Unread
     }
 
     /// Says why a directory is not shared, and flags it for
@@ -197,7 +220,10 @@ fn first_time(why: Refused) -> bool {
 }
 
 /// Takes a free slot for the calling session to fill, if the
-/// directories then take no more than `most` bytes.
+/// directories then take no more than `most` bytes. Not where
+/// another session fills one with the same directory: the lock that
+/// has one session read it (`Index::try_lock_directory_load`) does
+/// not part the workers of a parallel query.
 fn claim(
     slots: &mut [Slot],
     key: Key,
@@ -205,6 +231,13 @@ fn claim(
     most: u64,
 ) -> Result<usize, Refused> {
     let taken = |slot: &&Slot| slot.sessions > 0;
+    if slots
+        .iter()
+        .filter(taken)
+        .any(|slot| slot.filling && slot.key == key)
+    {
+        return Err(Refused::Unread);
+    }
     let held: u64 =
         slots.iter().filter(taken).map(|slot| slot.bytes).sum();
     if held.saturating_add(bytes as u64) > most {
@@ -220,6 +253,7 @@ fn claim(
         bytes: bytes as u64,
         sessions: 1,
         shared: false,
+        filling: true,
     };
 
     Ok(at)
@@ -422,10 +456,22 @@ fn contained<T>(
         );
         let context = pg_sys::CurrentMemoryContext;
         let outer = pg_sys::CurrentResourceOwner;
-        let owner = pg_sys::ResourceOwnerCreate(
-            outer,
-            c"pg_cubelet shared memory".as_ptr(),
-        );
+        // It allocates: an ERROR here is handed back too, as the
+        // caller has counted itself in a slot.
+        let owner = caught(AssertUnwindSafe(|| {
+            pg_sys::ResourceOwnerCreate(
+                outer,
+                c"pg_cubelet shared memory".as_ptr(),
+            )
+        }));
+        let owner = match owner {
+            Ok(owner) => owner,
+            Err(error) => {
+                pg_sys::MemoryContextSwitchTo(context);
+
+                return Err(error);
+            }
+        };
         pg_sys::CurrentResourceOwner = owner;
         let made = caught(make);
         pg_sys::MemoryContextSwitchTo(context);
@@ -622,7 +668,9 @@ impl Words for Segment {
         self.filling = false;
         if let Ok(table) = table() {
             table.with_slots(|slots| {
-                slots[self.mapping.slot].shared = true;
+                let slot = &mut slots[self.mapping.slot];
+                slot.shared = true;
+                slot.filling = false;
             });
         }
     }
@@ -716,11 +764,15 @@ pub(crate) fn create(
 
             claim(slots, key, bytes, most)
         })
-        .map_err(|why| Refusal {
-            why,
-            problem: format!(
-                "{SLOTS} directories and {most} bytes are the most"
-            ),
+        .map_err(|why| match why {
+            Refused::Unread => Refusal::unread(),
+            _ => Refusal {
+                why,
+                problem: format!(
+                    "{SLOTS} directories and {most} bytes are the \
+                     most"
+                ),
+            },
         })?;
     #[cfg(feature = "pg_test")]
     let bytes = TEST_BYTES.get().unwrap_or(bytes);
@@ -867,6 +919,7 @@ mod tests {
         bytes: 0,
         sessions: 0,
         shared: false,
+        filling: false,
     };
 
     const fn key(
@@ -907,6 +960,22 @@ mod tests {
 
         slots[at].sessions -= 1;
         assert_eq!(found(&slots, 7, 1), None, "left");
+    }
+
+    /// The workers of a parallel query pass the lock that has one
+    /// session read a directory: the second is turned away.
+    #[test]
+    fn a_directory_is_filled_by_one_session_at_a_time() {
+        let mut slots = [FREE; 3];
+        let at = claim(&mut slots, key(7, 1), 10, 1_000).unwrap();
+        let second = claim(&mut slots, key(7, 1), 10, 1_000);
+        assert_eq!(second, Err(Refused::Unread));
+        let other = claim(&mut slots, key(7, 2), 10, 1_000);
+        assert!(other.is_ok(), "another generation: {other:?}");
+
+        // Gone before it was done.
+        slots[at].sessions = 0;
+        assert!(claim(&mut slots, key(7, 1), 10, 1_000).is_ok());
     }
 
     /// Any since the one asked for will do, the latest best, across

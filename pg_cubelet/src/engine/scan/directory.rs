@@ -3,6 +3,8 @@
 //! too) into the backend's cache. A large directory is read by one
 //! session and shared with the others.
 
+#![forbid(unsafe_code)]
+
 use std::{
     collections::HashMap,
     rc::Rc,
@@ -160,6 +162,9 @@ fn shared_or_read(
                 || shared::create(index, &shape, meta.generation);
             let made = if alone.is_some() {
                 create().or_else(|refusal| {
+                    if refusal.is_unread() {
+                        return Err(refusal);
+                    }
                     // Perhaps for want of the room the old one takes.
                     previous
                         .take_if(|old| old.is_shared())
@@ -172,6 +177,19 @@ fn shared_or_read(
             };
             match made {
                 Ok(words) => room = Some(words),
+                // A worker of the same parallel query reads it: the
+                // lock does not part those.
+                Err(refusal)
+                    if refusal.is_unread()
+                        && alone.is_some()
+                        && !wait.is_over() =>
+                {
+                    alone = None;
+                    previous.take_if(|old| old.is_shared());
+                    wait.nap();
+                    meta = metapage::read(index);
+                    continue;
+                }
                 Err(refusal) => refused = refused.or(Some(refusal)),
             }
         }
@@ -336,8 +354,11 @@ fn out_of_memory(
         ),
     )
     .hint(format!(
-        "free memory, or lower n_lists (ALTER INDEX ... SET (n_lists \
-         = ...)) and run {}",
+        "free memory, or lower n_lists: {}; {}",
+        crate::spi::format_sql(
+            "ALTER INDEX %s SET (n_lists = %L)",
+            &[&index.qualified_name(), &(meta.n_lists / 2).max(1)],
+        ),
         index.reindex_hint()
     ))
     .raise()

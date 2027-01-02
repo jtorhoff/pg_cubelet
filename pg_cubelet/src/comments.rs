@@ -92,8 +92,9 @@ extension_sql!(
 
         COMMENT ON FUNCTION cubelet.last_scan_stats () IS
             'Counters of the last pg_cubelet index scan of this '
-        'session: batches, rows rescored, whether it was capped '
-        'or deepened.';
+        'session: batches, rows rescored, whether the cap ended '
+        'it, batches deepened, lists probed, records scanned '
+        'and admitted, and blocks skipped.';
 
         -- tables
 

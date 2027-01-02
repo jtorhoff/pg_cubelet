@@ -1270,3 +1270,81 @@ fn vacuum_groups_the_lists_under_a_shared_directory() {
     }
     split_drop_db(db);
 }
+
+/// A directory the allocator refuses, with no older one to give up,
+/// is an ERROR with a way out, and leaves no slot and no lock behind:
+/// the next scan reads it.
+#[pg_test]
+fn a_refused_directory_is_an_error_that_leaves_nothing() {
+    use crate::engine::{
+        cache::{TEST_NO_MEMORY, is_cached},
+        metapage,
+        scan::cached_directory,
+        shared::{TEST_BYTES, test_slots},
+    };
+
+    install_am_opclasses();
+    let oid = shared_index("shared_refused");
+    let open = open_index_oid(oid);
+    let index = open.index();
+    index.invalidate_relcache();
+    crate::pg::command_counter_increment();
+    assert!(!is_cached(oid), "premise: no older one");
+    TEST_BYTES.set(Some(1 << 60));
+    TEST_NO_MEMORY.set(true);
+    let error = error_of(move || {
+        let open = open_index_oid(oid);
+        let index = open.index();
+        cached_directory(index, &metapage::read(index));
+    });
+    TEST_BYTES.set(None);
+    assert_sql_error(
+        &error,
+        "53200",
+        &["out of memory for the centroid directory"],
+    );
+    assert_sql_hint(&error, "REINDEX INDEX");
+    assert_sql_hint(&error, "SET (n_lists = '100')");
+
+    assert_eq!(test_slots(index), []);
+    let directory = cached_directory(index, &metapage::read(index));
+    assert!(directory.is_shared(), "the lock is free");
+}
+
+/// A worker of the same parallel query passes the lock that has one
+/// session read a directory. It waits for the one that fills a slot
+/// all the same, and takes that directory.
+#[pg_test]
+fn a_directory_being_filled_is_waited_for() {
+    use crate::engine::{
+        cache::Shape,
+        metapage, rotation,
+        scan::{TEST_NAP, cached_directory},
+        shared::{self, test_slots},
+    };
+
+    install_am_opclasses();
+    let oid = shared_index("shared_filling");
+    let open = open_index_oid(oid);
+    let index = open.index();
+    index.invalidate_relcache();
+    crate::pg::command_counter_increment();
+    let meta = metapage::read(index);
+    let shape = Shape {
+        dim: 1000,
+        padded: rotation::padded_dim(1000),
+        lists: meta.n_lists as usize,
+        groups: meta.n_groups as usize,
+    };
+    let filling = shared::create(index, &shape, meta.generation)
+        .unwrap_or_else(|_| panic!("a segment"));
+    assert_eq!(test_slots(index), [(meta.generation, 1, false)]);
+    // Gone as this session naps: then it reads the directory itself.
+    TEST_NAP.set(Some(Box::new(move || drop(filling))));
+
+    let directory = cached_directory(index, &meta);
+
+    assert!(TEST_NAP.take().is_none(), "it napped");
+    assert!(directory.is_shared());
+    assert_eq!(test_slots(index), [(meta.generation, 1, true)]);
+}

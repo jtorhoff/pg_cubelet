@@ -874,13 +874,13 @@ def run(cfg: dict, data_dir: str | None = None, prep_only: bool = False) -> dict
             log.info("  churn index isolation: dropped %s, building %s fresh", dropped, churn_system.name)
             churn_build = wl_mod.build_index(pg, table, COLUMN, metric, churn_system,
                                               n_rows)
-            if churn_system.kind == "pg_cubelet_native":
-                # REINDEX-shaped protocol, not `run_churn`'s in-place live-index
-                # churn -- written when aminsert was a hard-stub ERROR (pre-0.8), so churn's
-                # mutations can only reach the index via a full rebuild (see
-                # `churn_mod.run_churn_pg_cubelet_native`'s own docstring for the
-                # honest-comparability note this is; the rebuild time is
-                # counted fully).
+            # In place, as the other systems: the drift of a live index is what
+            # churn measures. `rebuild_each_cycle: true` drops and rebuilds the
+            # index around each cycle instead, as runs before inserts worked did
+            # (`churn_mod.run_churn_pg_cubelet_native`).
+            rebuilds = (churn_system.kind == "pg_cubelet_native"
+                        and churn_cfg.get("rebuild_each_cycle", False))
+            if rebuilds:
                 cycles = churn_mod.run_churn_pg_cubelet_native(
                     pg, table, COLUMN, metric, churn_system, dataset, n_centers,
                     cycles=churn_cfg["cycles"], reembed_pct=churn_cfg["reembed_pct"],
@@ -904,7 +904,7 @@ def run(cfg: dict, data_dir: str | None = None, prep_only: bool = False) -> dict
                 # if a config ever set k != 10. Also records the pre-churn drop
                 # list (previously computed but only logged, never persisted).
                 pre_churn_dropped_indexes=dropped,
-                reindex_shaped=churn_system.kind == "pg_cubelet_native",
+                reindex_shaped=rebuilds,
                 cycles=cycles,
             )
             ckpt_state["churn"] = churn_results
@@ -929,7 +929,8 @@ def run(cfg: dict, data_dir: str | None = None, prep_only: bool = False) -> dict
     dirty = git_dirty(cwd=str(BENCH_DIR))
     content_hash_end = bench_content_hash(BENCH_DIR)
     return dict(
-        run_name=cfg["name"], started=started.isoformat(), finished=finished.isoformat(),
+        run_name=cfg["name"], started_tag=started_tag,
+        started=started.isoformat(), finished=finished.isoformat(),
         wall_seconds=(finished - started).total_seconds(), machine=_machine_info(),
         stamps=dict(git_sha=git_sha(cwd=str(BENCH_DIR)), git_dirty=dirty,
                     bench_content_hash=content_hash_end,
@@ -987,6 +988,10 @@ def save_results(results: dict, allow_dirty: bool = False) -> Path:
         json.dump(sanitize_for_json(results), f, indent=2, default=str, allow_nan=False)
     # The final write succeeded -- this run's incremental checkpoints
     # (`_write_checkpoint`) are now strictly redundant with the complete file.
-    for partial in RESULTS_DIR.glob(f"{results['run_name']}_*.partial.json*"):
-        partial.unlink(missing_ok=True)
+    # This run's alone: another of the name, or of one that begins with it,
+    # may be running, or have crashed with no other record.
+    if "started_tag" in results:
+        name = f"{results['run_name']}_{results['started_tag']}.partial.json"
+        for partial in RESULTS_DIR.glob(f"{name}*"):
+            partial.unlink(missing_ok=True)
     return path

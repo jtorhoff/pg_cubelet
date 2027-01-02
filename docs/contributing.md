@@ -41,8 +41,8 @@ has to follow the restart immediately. Within a cycle:
   symbol from the Rust name (`<name>_wrapper`): don't rename a `#[pg_extern]`, don't change its arguments or
   `RETURNS TABLE` columns. A new SQL signature is a new Rust function (`#[pg_extern(name = "...")]`, an
   overload) next to the old one. `CREATE OR REPLACE` cannot change a result type, a parameter name or drop a
-  default: the diff tool says when it needs `DROP` plus `CREATE`. It can change a default's value (it flipped
-  `create_index`'s `engine`) and keeps the function's owner and grants, which `DROP` plus `CREATE` would lose.
+  default: the diff tool says when it needs `DROP` plus `CREATE`. It can change a default's value and keeps the
+  function's owner and grants, which `DROP` plus `CREATE` would lose.
 - **A removed `#[pg_extern]` is dropped by the script** (`DROP FUNCTION IF EXISTS`). The script runs after the
   restart, so a call to it errors in between.
 - **A new `#[pg_extern]` is a plain `CREATE FUNCTION` in the script.** Postgres resolves its symbol in the
@@ -113,8 +113,8 @@ For the given `pg_config`, from the base release's tarball, on a scratch cluster
 
 - installs the released tarball (checked against its `.sha256`; a missing one fails the drill unless
   `UPGRADE_ALLOW_UNVERIFIED=1`, for local runs; `UPGRADE_BASE_TARBALL` names a local build) and builds a fixture: a
-  clustered native index with a filter column and a maintenance schedule (600 rows over its `small_n_threshold`
-  of 50: a flat one has one zero centroid and no calibration) and a native index `create_index` built;
+  clustered index with a filter column and a maintenance schedule (600 rows over its `small_n_threshold`
+  of 50: a flat one has one zero centroid and no calibration) and an index `create_index` built;
 - builds this tree, swaps its files in, restarts Postgres and runs `ALTER EXTENSION pg_cubelet UPDATE`;
 - **catalog**: `pg_dump --schema-only` of the extension's objects (normalized: comments, OIDs, order, the
   stubs of dropped columns), `extconfig` and the extension's comment are identical to a fresh
@@ -124,7 +124,7 @@ For the given `pg_config`, from the base release's tarball, on a scratch cluster
   changes with it;
 - **function**: `maintenance_status()`, every search and its plan return what they returned before, also in
   the window between restart and update (new library, old catalog); `worker_version()` shows `compiled` newer
-  there and equal after the update; after it, `create_index` builds a native index, the native index takes
+  there and equal after the update; after it, `create_index` builds an index, the fixture's takes
   inserts and `doctor()` reports no failure;
 - **native indexes**: each keeps the format word the base wrote, its calibration and its `relfilenode` (the update
   rebuilds nothing) and reads as format 3 through `cubelet.index_format()`. A new index writes format 3. A
@@ -141,7 +141,9 @@ HINT that names the next SQL to run. `error!()` raises XX000 and is only for can
 (extension-owned SQL failing, a catalog lookup that cannot miss); mark each one `// internal` on the line
 above. `scripts/check-error-macros.py` (the `lint` job) fails on an unmarked `error!()`, on
 `ereport!(ERROR, ..)` (a WARNING/NOTICE with a SQLSTATE is fine) and on `error_with_hint()`. A NOTICE or
-WARNING goes through `errors::Notice`, with `.detail()` and `.hint()`.
+WARNING goes through `errors::Notice`, with `.detail()` and `.hint()`: the script fails on a raw `notice!()` or
+`warning!()`. A `panic!`, an `.expect()` or an `unreachable!()` is XX000 too, and by its nature says "can't
+happen": it needs no mark, but must not be reachable by what a user does.
 
 | Class | SQLSTATE | Constructor | Example |
 |---|---|---|---|
@@ -163,11 +165,14 @@ on it; the fix, which used to follow ` — `, is the HINT.
 ## Unsafe code
 
 Unsafe code lives at the Postgres boundary: the `am/` callbacks and the safe wrappers in `pg.rs`,
-`engine/buffer.rs`, `engine/heap.rs`, `engine/cache.rs`, `engine/shared.rs`, `engine/sorter.rs`, `vector.rs`
-and `guard.rs`, plus the SIMD kernels, the shared memory `worker/wake.rs` declares and the worker
-registrations of `worker/handle.rs`. Everything else uses those wrappers. A module with no unsafe code says
+`engine/buffer.rs`, `engine/heap.rs`, `engine/cache.rs`, `engine/shared.rs`, `engine/sorter.rs`,
+`engine/metapage/mod.rs`, `engine/calibration_queries.rs`, `vector.rs` and `guard.rs`, plus the SIMD kernels, the reloptions' registration and layout (`engine/options.rs`), the
+planner's and the build's structs where the engine is handed them (`engine/scan/mod.rs`, `engine/filter.rs`,
+`engine/build/`), and the worker's own: its signal handling, its top-level statements
+(`worker/top_level.rs`), its registrations (`worker/handle.rs`) and the shared memory `worker/wake.rs`
+declares. Everything else uses those wrappers. A module with no unsafe code says
 `#![forbid(unsafe_code)]`; keep it there. Every `unsafe` block carries a `// SAFETY:` comment that says why
-it is sound (clippy's `undocumented_unsafe_blocks`, which the `lint` job denies).
+it is sound (clippy's `undocumented_unsafe_blocks`, which the `pgrx-tests` job denies).
 
 ## Provenance
 
