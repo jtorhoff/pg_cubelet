@@ -208,18 +208,11 @@ def run_churn_pg_cubelet_native(pg, table, column, metric, system: System, datas
                            cycles: int, reembed_pct: float, delete_pct: float, seed: int,
                            sweep_value, filter_specs: list[dict] | None = None, k: int = 10,
                            expected_index: str | None = None):
-    """pg_cubelet_native's churn protocol -- REINDEX-shaped, NOT `run_churn`'s
-    in-place live-index churn. Documented, honest comparability difference
-    (a protocol constraint), not a like-for-like substitute:
-
-    Local-mode pg_cubelet's `aminsert` is a hard-stub `ERROR` (incremental insert
-    is not implemented yet) -- so ANY `INSERT`, or any `UPDATE` that touches
-    the indexed vector column (always a non-HOT update, since the vector
-    column IS indexed), raises immediately while this system's pg_cubelet index
-    exists on the table. `run_churn`'s `churn_cycle` does both (re-embed via
-    `UPDATE`, delete+reinsert via `COPY`), so it cannot run as-is against a
-    live pg_cubelet_native index. The only way churn's mutated rows ever reach the
-    index at all is a full rebuild. Per cycle:
+    """pg_cubelet_native's churn with a rebuild each cycle
+    (`churn.rebuild_each_cycle`), NOT `run_churn`'s in-place churn of a live
+    index: what rebuilding after every change costs, and the protocol of the
+    runs made before the index took inserts. Its recall is always a fresh
+    build's. Per cycle:
 
       1. (index present) `VACUUM` -- reclaims already-dead TIDs
          (`ambulkdelete`'s O(churn) list-page sweep). Reported for the
@@ -228,8 +221,8 @@ def run_churn_pg_cubelet_native(pg, table, column, metric, system: System, datas
          it's real, separately-measurable work an honest accounting counts.
       2. `DROP INDEX` (measured; expected to be cheap).
       3. Mutate the table exactly like pgvector's churn (`churn_cycle`):
-         re-embed `reembed_pct`, delete+reinsert `delete_pct` -- safe now,
-         since no pg_cubelet index exists to reject the writes.
+         re-embed `reembed_pct`, delete+reinsert `delete_pct`,
+         with no index to keep up.
       4. `CREATE INDEX` fresh (`workloads.build_index`) -- THE number
          ("REINDEX time IS the number, count it fully"):
          `maintenance_seconds_total` sums all three steps, no discount.
