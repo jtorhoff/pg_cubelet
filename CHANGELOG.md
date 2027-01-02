@@ -15,8 +15,9 @@ pg_pinecone's history.
   `NULL`, with a WARNING.
 - **Fixed: an unexpected error in the check of one index ended the maintenance worker**, and the next one began with the
   same index, so those after it were never checked. It is now that index's failed attempt, and the round goes on.
-- **The maintenance worker writes nothing when it finds nothing to do.** Each round took two transaction ids and
-  updated the schedule of every index, every other second on an idle server.
+- **The maintenance worker writes nothing when it finds nothing to do**, but for each schedule's `last_checked_at`
+  once an hour. Each round took two transaction ids and updated the schedule of every index, every other second on an
+  idle server.
 - **A dead index copy whose drop waits for a long transaction holds up one round in 10 minutes, not each**, nor does
   the server log say so each round.
 - **A cancel, a timeout or a shutdown stops a parallel build in the middle of a k-means iteration.** It waited for the

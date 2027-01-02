@@ -424,6 +424,121 @@ pub(crate) fn owns_relation(
     }
 }
 
+/// The role that owns relation `relid`, `None` for one dropped
+/// meanwhile.
+pub(crate) fn relation_owner(
+    relid: pg_sys::Oid
+) -> Option<pg_sys::Oid> {
+    // SAFETY: a syscache lookup by OID; the owner is copied before
+    // the tuple is released.
+    unsafe {
+        let tuple = pg_sys::SearchSysCache1(
+            pg_sys::SysCacheIdentifier::RELOID as _,
+            pg_sys::Datum::from(relid),
+        );
+        if tuple.is_null() {
+            return None;
+        }
+        let form = &*pg_sys::GETSTRUCT!(tuple)
+            .get()
+            .cast::<pg_sys::FormData_pg_class>();
+        let owner = form.relowner;
+        pg_sys::ReleaseSysCache(tuple);
+        Some(owner)
+    }
+}
+
+/// Whether another transaction that still runs has locked or changed
+/// the row at `row` of `table`. Reads only: to lock the row, and so
+/// find out, takes a transaction id. `false` if `table` is not a
+/// heap or has no row there.
+pub(crate) fn is_row_held(
+    table: pg_sys::Oid,
+    row: pg_sys::ItemPointerData,
+) -> bool {
+    let mut tuple = pg_sys::HeapTupleData {
+        t_self: row,
+        ..Default::default()
+    };
+    // SAFETY: the relation is open and locked and, as checked, a
+    // heap; `heap_fetch` checks the TID, and returns true with the
+    // buffer pinned. The header is read under the buffer's lock, as
+    // its two fields change together.
+    let (xmax, infomask) = unsafe {
+        let lock = pg_sys::AccessShareLock as pg_sys::LOCKMODE;
+        let rel = pg_sys::table_open(table, lock);
+        let mut buffer = pg_sys::InvalidBuffer as pg_sys::Buffer;
+        let found = (*(*rel).rd_rel).relam
+            == pg_sys::HEAP_TABLE_AM_OID
+            && pg_sys::heap_fetch(
+                rel,
+                &raw mut pg_sys::SnapshotAnyData,
+                &raw mut tuple,
+                &raw mut buffer,
+                false,
+            );
+        let header = found.then(|| {
+            pg_sys::LockBuffer(
+                buffer,
+                pg_sys::BufferLockMode::BUFFER_LOCK_SHARE,
+            );
+            let header = &*tuple.t_data;
+            let read = (
+                header.t_choice.t_heap.t_xmax,
+                u32::from(header.t_infomask),
+            );
+            pg_sys::UnlockReleaseBuffer(buffer);
+
+            read
+        });
+        pg_sys::table_close(rel, lock);
+        match header {
+            Some(read) => read,
+            None => return false,
+        }
+    };
+    if infomask & pg_sys::HEAP_XMAX_INVALID != 0 {
+        return false;
+    }
+    if infomask & pg_sys::HEAP_XMAX_IS_MULTI == 0 {
+        return is_anothers_running(xmax);
+    }
+
+    // SAFETY: a multixact the row names, so not yet truncated;
+    // `members` is a palloc'd array of the length returned, unset if
+    // that is not above 0.
+    unsafe {
+        let mut members = std::ptr::null_mut();
+        let n = pg_sys::GetMultiXactIdMembers(
+            xmax,
+            &raw mut members,
+            false,
+            infomask & pg_sys::HEAP_XMAX_LOCK_ONLY != 0,
+        );
+        let Ok(n @ 1..) = usize::try_from(n) else {
+            return false;
+        };
+        let held = std::slice::from_raw_parts(members, n)
+            .iter()
+            .any(|member| is_anothers_running(member.xid));
+        pg_sys::pfree(members.cast());
+
+        held
+    }
+}
+
+/// Whether `xid` is of a transaction still running, or of a
+/// subtransaction of one, and not this one's. Not by `pg_locks`: a
+/// subtransaction gives back the lock on its id when it ends, and its
+/// parent goes on.
+fn is_anothers_running(xid: pg_sys::TransactionId) -> bool {
+    // SAFETY: reads backend and shared state, for any id.
+    unsafe {
+        pg_sys::TransactionIdIsInProgress(xid)
+            && !pg_sys::TransactionIdIsCurrentTransactionId(xid)
+    }
+}
+
 /// The type of column `attnum` of `relid`, `InvalidOid` if none.
 pub(crate) fn column_type(
     relid: pg_sys::Oid,

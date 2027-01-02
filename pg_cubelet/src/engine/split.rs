@@ -458,7 +458,7 @@ pub(crate) fn maintain_with(
     // of the filter values missed, not one it has.
     let inserted = metapage::read_inserted_count_fresh(index);
     // Before it too: a page an insert adds meanwhile is no lost one.
-    let blocks = index.n_blocks() as usize;
+    let n_blocks = index.n_blocks() as usize;
     // First: `recycle` trusts the chain ids this checks.
     let Survey {
         lists,
@@ -466,12 +466,10 @@ pub(crate) fn maintain_with(
         pages,
     } = survey(index, &meta);
     let past = state.recycle.is_some_and(|x| removable(x.get()));
-    // Block 0 and the statistics' page aside, every page is a list's
-    // or the directory's, or free. The free space map is not WAL-
-    // logged: a crash or a failover can lose it, and with it them.
-    let others = 1 + usize::from(meta.has_filter());
+    // The free space map is not WAL-logged: a crash or a failover
+    // can lose it, and with it the free pages.
     let lost = state.recycle.is_none()
-        && pages + others < blocks
+        && unused_pages(&meta, pages, n_blocks) > 0
         && !index.has_free_page();
     if past || state.interrupted || lost {
         let (freed, oldest) = recycle(index, &meta, &removable);
@@ -849,6 +847,18 @@ fn sparse(
     capacity: usize,
 ) -> bool {
     pages > SPARSE_FACTOR * rows.div_ceil(capacity.max(1)).max(1)
+}
+
+/// How many of `n_blocks` pages are free: not block 0, the filter
+/// statistics' or one of the `listed` ([`Survey::pages`]).
+fn unused_pages(
+    meta: &MetaPage,
+    listed: usize,
+    n_blocks: usize,
+) -> usize {
+    let meta_pages = 1 + usize::from(meta.has_filter());
+
+    n_blocks.saturating_sub(listed + meta_pages)
 }
 
 /// Each list with a head. Raises where the metapage's next chain id
@@ -2700,6 +2710,32 @@ pub(crate) fn test_write_chain(
     walker.chain_pages(chain, &geometry, |_, p| pages.push(p.n));
 
     pages
+}
+
+/// TEST-ONLY: [`unused_pages`] of `index`.
+#[cfg(feature = "pg_test")]
+pub(crate) fn test_unused_pages(index: Index) -> usize {
+    let meta = metapage::read(index);
+    let n_blocks = index.n_blocks() as usize;
+
+    unused_pages(&meta, survey(index, &meta).pages, n_blocks)
+}
+
+/// TEST-ONLY: the records of entry 0's list past the first `read`.
+#[cfg(feature = "pg_test")]
+pub(crate) fn test_unread(
+    index: Index,
+    read: usize,
+) -> usize {
+    let meta = metapage::read(index);
+    let chain = cached_directory(index, &meta).chain(0);
+    let cursor = Cursor {
+        read,
+        ..Cursor::start(chain)
+    };
+    let geometry = Walker::new(index).geometry(&meta);
+
+    cursor.unread(index, chain, &geometry)
 }
 
 /// TEST-ONLY: sets the metapage's split flag, as a split that did not

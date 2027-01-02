@@ -14,10 +14,11 @@ use pgrx::{
 
 // ---- maintenance and the background worker ----
 //
-// What the worker, a superuser that serves every role's indexes,
-// takes from its database's settings is `Suset`: a database's owner
-// could otherwise stop the maintenance of other roles' indexes, or
-// have it rebuild them at any size (`ALTER DATABASE .. SET`).
+// The settings that decide whether and when the worker, a superuser
+// that serves every role's indexes, maintains one are `Suset`: it
+// takes them from its database, whose owner could otherwise stop the
+// maintenance of other roles' indexes, or have it rebuild them at
+// any size (`ALTER DATABASE .. SET`).
 
 /// Consecutive failed maintenance attempts an index's schedule
 /// tolerates before it parks (`maintain::table::record_failure`).

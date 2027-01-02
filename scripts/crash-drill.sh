@@ -44,6 +44,11 @@
 #                            heap ctids (both directions, duplicates
 #                            included), total record count, plus sampled
 #                            end-to-end self-findability.
+#   D9 mid-VACUUM split  -- a split writes its new chains, seals the old
+#                            one and only then names the new ones in the
+#                            directory: a kill in between must leave each
+#                            row in the lists once, and the next VACUUM
+#                            must go on splitting.
 #
 # Health-gate hardening: every leg starts with a
 # leg_precheck (instance reachable, else one restart attempt -- a prior

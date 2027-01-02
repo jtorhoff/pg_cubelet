@@ -422,38 +422,34 @@ fn concurrent_reindex_may_run() -> bool {
 
 /// Whether another transaction holds the row of `index_relid`'s
 /// schedule (an open `cubelet.schedule_maintenance`): asked before
-/// the work whose result could not be stored. By the row's `xmax`,
-/// whose transaction holds a lock on its own id while it runs:
-/// locking the row to find out would take a transaction id, in
-/// every round of an idle server.
-pub(super) fn held_by_another(index_relid: pg_sys::Oid) -> bool {
-    read_one::<bool>(
-        r#"
-            SELECT EXISTS (
-                SELECT 1
-                FROM cubelet.index_maintenance AS m
+/// the work whose result could not be stored. Without locking the
+/// row, which would take a transaction id, in every round of an idle
+/// server.
+pub(crate) fn held_by_another(index_relid: pg_sys::Oid) -> bool {
+    let row = Spi::connect(|client| {
+        let rows = client.select(
+            r#"
+                SELECT
+                    tableoid,
+                    ctid
+                FROM cubelet.index_maintenance
                 WHERE
-                    m.index_relid::OID = $1
-                    AND m.xmax <> 0
-                    AND EXISTS (
-                            SELECT 1
-                            FROM pg_catalog.pg_locks AS l
-                            WHERE
-                                l.locktype = 'transactionid'
-                                AND l.transactionid = m.xmax
-                                AND l.mode = 'ExclusiveLock'
-                                AND l.granted
-                                -- A prepared transaction's has no
-                                -- process.
-                                AND l.pid IS DISTINCT
-                                    FROM pg_catalog.pg_backend_pid()
-                        )
-            )
-        "#,
-        &[index_relid.into()],
-    )
-    .expect("pg_cubelet: the schedule's lock lookup failed")
-    .expect("pg_cubelet: EXISTS is NULL")
+                    index_relid::OID = $1
+            "#,
+            Some(1),
+            &[index_relid.into()],
+        )?;
+        if rows.is_empty() {
+            return Ok(None);
+        }
+
+        rows.first()
+            .get_two::<pg_sys::Oid, pg_sys::ItemPointerData>()
+            .map(|(table, row)| table.zip(row))
+    })
+    .expect("pg_cubelet: the schedule's row lookup failed");
+
+    row.is_some_and(|(table, row)| pg::is_row_held(table, row))
 }
 
 /// Whether `index_relid`'s next rebuild waits ([`put_off`]).

@@ -4645,3 +4645,47 @@ fn a_vacuum_sees_by_itself_that_the_map_is_lost() {
     case.insert(&vectors, 4_000, 4_400);
     assert_eq!(index.n_blocks(), size, "the inserts took them");
 }
+
+/// Of a healthy index VACUUM does not think that pages were lost:
+/// each that is not free is counted as used, so that it does not
+/// read the whole index for them each time.
+#[pg_test]
+fn a_fresh_index_has_no_unused_page() {
+    install_am_opclasses();
+    let vectors = gaussian_mixture(54, 4_000, 8, 40, 2.0);
+    for (table, tenant, groups) in [
+        ("split_all_used", None, 1),
+        (
+            "split_all_used_by_groups",
+            Some((|i| Some((i % 5) as i64)) as fn(usize) -> _),
+            3,
+        ),
+    ] {
+        let case = SplitCase {
+            built: vectors.len(),
+            tenant,
+            ..SplitCase::new(table)
+        };
+        let oid = build_in_groups(&case, &vectors, groups);
+        let open = open_index_oid(oid);
+        assert_eq!(
+            crate::engine::split::test_unused_pages(open.index()),
+            0,
+            "{table}"
+        );
+    }
+}
+
+/// A list that holds fewer records than a split has read of it is
+/// corrupt, not a count below zero.
+#[pg_test]
+fn a_list_that_lost_records_under_a_split_is_corrupt() {
+    install_am_opclasses();
+    let vectors = gaussian_mixture(55, 1_000, 8, 10, 2.0);
+    let oid = SplitCase::new("split_unread").build(&vectors);
+    let error = error_of(move || {
+        let open = open_index_oid(oid);
+        crate::engine::split::test_unread(open.index(), 1_001);
+    });
+    assert_sql_error(&error, "XX002", &["fewer records"]);
+}

@@ -113,7 +113,7 @@ pub(crate) use self::{
 pub(crate) use self::{
     debt::{TEST_SEARCHES, TEST_TESTS_PER_ROUND},
     round::{due_round, run_round},
-    table::{record_failure, schedule_by_worker},
+    table::{held_by_another, record_failure, schedule_by_worker},
 };
 
 use pgrx::{PgRelation, prelude::*};

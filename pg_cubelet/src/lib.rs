@@ -419,7 +419,10 @@ mod cubelet {
     /// averaged over the tests: about 0 for a fresh index, `NULL`
     /// before a reading. Under 0.05 (0.10 where the tests ran on
     /// rows) it adds no debt. An index dropped since it was scheduled
-    /// shows `index_name = '<dropped:OID>'` and `NULL` drift columns.
+    /// shows `index_name = '<dropped:OID>'`. The drift columns are
+    /// `NULL` for it, for an index whose table the caller may not
+    /// `SELECT` from, and, with a WARNING, for one that cannot be
+    /// read.
     /// `retry_after`: no rebuild before then, as one on its table
     /// gave up on a lock or found its index renamed, or its own
     /// could not drop an earlier copy, or was cut off after another

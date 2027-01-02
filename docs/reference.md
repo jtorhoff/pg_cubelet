@@ -35,7 +35,7 @@ every GUC and function, the error-message table, and known limits.
 | Option | Default | Range | |
 |---|---|---|---|
 | `n_lists` | `0` | 0 to 1,000,000 | The lists the build clusters the rows into. `0`: the square root of the row count, rounded up. |
-| `small_n_threshold` | `1000` | 0 to 100,000,000 | Below this many rows the build makes one list, a flat index that every search scans exactly. Also read later: by the insert that warns, the worker and `VACUUM`, once inserts have outgrown it ([runbook](runbook.md#index-maintenance)). |
+| `small_n_threshold` | `1000` | 0 to 100,000,000 | Below this many rows the build makes one list, a flat index that every search scans exactly. Also read later by the worker and `VACUUM`, once inserts have outgrown it; the insert that warns of that goes by the build's value ([runbook](runbook.md#index-maintenance)). |
 | `target_recall` | `0.95` | 0.5 to 0.999 | The recall@10 the build [calibrates](#native-engine-calibrated-defaults) the probe count and the pool for. Also read by `cubelet.recalibrate`. |
 | `rescore_multiplier` | `0` | 0 to 1,000 | Pins the rescore pool at this times 100 rows; the build then calibrates the probe count alone. `0`: calibrated. |
 | `calibration_queries` | *(none)* | `schema.table` or `schema.table(column)` | A table of real queries to [calibrate on](#native-engine-calibrated-defaults) in place of the table's rows. Also read by `cubelet.recalibrate` and the overread tests. |

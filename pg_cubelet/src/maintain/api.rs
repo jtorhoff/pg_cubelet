@@ -31,7 +31,10 @@ pub(super) fn require_table_owner(
             "{func}: must own the table of {} (or be superuser)",
             format_sql("%I.%I", &[&idx.namespace(), &idx.name()])
         ));
-        match catalog::owner_name(table_relid) {
+        // Not by SPI: some callers' `search_path` is not pinned.
+        let owner =
+            pg::relation_owner(table_relid).and_then(pg::role_name);
+        match owner {
             Some(owner) => error.hint(format_sql(
                 "run it as the table's owner or a superuser: SET \
                  ROLE %I",

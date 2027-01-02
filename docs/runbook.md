@@ -79,8 +79,8 @@ An upgrade is install, restart, `ALTER EXTENSION pg_cubelet UPDATE` ([steps](#up
 A preloaded library keeps its code until Postgres restarts, and a worker must not run maintenance with code
 that does not match the catalog. Every round the worker compares its compiled version with
 `pg_extension.extversion`; while they differ it skips the whole round, naps, and logs one WARNING per
-database: `pg_cubelet worker 0.2.0 idle: extension is 0.1.0 — run ALTER EXTENSION pg_cubelet UPDATE if the
-worker's version is the newer, else restart Postgres to load the new library`.
+database: `pg_cubelet worker 0.2.0 idle: extension is 0.1.0`. Its HINT: run `ALTER EXTENSION pg_cubelet UPDATE`
+if the worker's version is the newer, else restart Postgres to load the new library.
 
 ```sql
 SELECT * FROM cubelet.worker_version();   -- compiled | installed | idle
@@ -384,8 +384,8 @@ that gave up on a lock does. A shutdown or `pg_terminate_backend` ends a rebuild
 copy. With `auto_maintain` on, each round then drops any invalid `_ccnew` or `_ccold` of a scheduled
 index's definition, unless the table is locked in that way (the server log says so); the next rebuild of an index drops
 its copy first in any case. A drop waits at most 5 s for a
-transaction on the table to end and is otherwise retried the next round, which stops dropping after
-three failures. A table whose drop waited that long is left alone for 10 minutes. A manual `REINDEX INDEX CONCURRENTLY` also moves the schedule, except when the table
+transaction on the table to end; if that runs out, the table is left alone for 10 minutes. A drop that fails
+otherwise is retried the next round, which stops dropping after three failures. A manual `REINDEX INDEX CONCURRENTLY` also moves the schedule, except when the table
 has two pg_cubelet indexes of the same definition (access method, columns, operator classes,
 collations, ordering, options): which one the copy replaced is ambiguous, so the REINDEX says so in a
 NOTICE, the worker drops the old schedule as gone, and `cubelet.schedule_maintenance` sets it again.

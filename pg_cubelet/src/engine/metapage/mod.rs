@@ -1272,6 +1272,17 @@ pub(crate) fn test_corrupt_n_lists(
     )
 }
 
+/// TEST-ONLY: sets the bits of the calibration's queries source to
+/// ones no build writes.
+#[cfg(feature = "pg_test")]
+pub(crate) fn test_corrupt_queries_source(index: Index) {
+    test_write_u32(
+        index,
+        std::mem::offset_of!(MetaPageRaw, calib_pool_samples),
+        0b11 << QUERIES_SHIFT,
+    )
+}
+
 /// TEST-ONLY: overwrites the `u32` at `offset` of the payload
 /// (`FORMAT_OFFSET`: the format word; 0: the layout tag) and
 /// invalidates the relcache.

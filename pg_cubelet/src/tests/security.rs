@@ -753,3 +753,54 @@ fn a_sweep_stops_at_a_page_of_another_chain() {
     });
     assert_sql_error(&error, "XX002", &["not of chain"]);
 }
+
+/// The maintenance functions run no operator on the caller's
+/// `search_path` either, though it names `pg_catalog` last; nor does
+/// the refusal of a caller who does not own the table.
+#[pg_test]
+fn maintenance_runs_no_operator_on_the_callers_search_path() {
+    am_format_native("maint_path", false);
+    plant_operators();
+    run_sql(
+        r#"
+            CREATE FUNCTION planted_equal(OID, OID) RETURNS BOOLEAN
+                LANGUAGE plpgsql
+                AS $$
+            BEGIN
+                RAISE EXCEPTION 'a planted operator ran';
+            END
+            $$;
+
+            CREATE OPERATOR = (
+                LEFTARG = OID,
+                RIGHTARG = OID,
+                FUNCTION = planted_equal
+            );
+
+            CREATE ROLE maint_path_other;
+
+            GRANT USAGE ON SCHEMA cubelet TO maint_path_other;
+
+            SET LOCAL search_path = public, pg_catalog
+        "#,
+    );
+    let planted = sql_error("SELECT 1::OID = 1::OID");
+    assert!(planted.message.contains("planted"), "premise");
+
+    run_sql("SELECT cubelet.schedule_maintenance('maint_path_idx')");
+    run_sql("SELECT * FROM cubelet.maintenance_status()");
+
+    run_sql("SET ROLE maint_path_other");
+    for sql in [
+        "SELECT cubelet.schedule_maintenance('maint_path_idx')",
+        "SELECT * FROM cubelet.index_overread('maint_path_idx')",
+        "SELECT * FROM cubelet.recalibrate('maint_path_idx')",
+    ] {
+        assert_sql_error(
+            &sql_error(sql),
+            "42501",
+            &["must own the table"],
+        );
+    }
+    run_sql("RESET ROLE");
+}

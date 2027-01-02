@@ -3093,6 +3093,27 @@ mod tests {
         check_tile(dot_tile_portable);
     }
 
+    /// The SIMD paths read the columns by pointer, as far as the
+    /// rows go: each path refuses a shorter one.
+    #[test]
+    fn dot_tile_refuses_unequal_lengths() {
+        type Tile = fn(
+            &TileRows<'_>,
+            [&[f32]; TILE_COLS],
+        ) -> [[f32; TILE_COLS]; TILE_ROWS];
+        let paths: [Tile; 2] = [dot_tile, dot_tile_portable];
+        for path in paths {
+            let refused = std::panic::catch_unwind(|| {
+                let mut cs: [&[f32]; TILE_COLS] =
+                    [&[0.0; 16]; TILE_COLS];
+                cs[TILE_COLS - 1] = &[0.0; 8];
+
+                path(&TileRows::new([&[0.0; 16]; TILE_ROWS]), cs)
+            });
+            assert!(refused.is_err());
+        }
+    }
+
     fn check_tile(
         dot_tile: impl Fn(
             &TileRows<'_>,

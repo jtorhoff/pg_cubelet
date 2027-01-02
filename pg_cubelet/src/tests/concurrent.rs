@@ -6779,6 +6779,33 @@ fn an_idle_round_writes_no_schedule() {
     let before = row();
     a_round(db);
     assert_eq!(row(), before, "the row was written or locked");
+
+    // What is news is written still.
+    for stale in [
+        "attempts = 1",
+        "last_error = 'passed since'",
+        "last_drift_fraction = 0.5",
+        "last_checked_at = NOW() - INTERVAL '2 hours'",
+    ] {
+        dblink_exec(
+            &conninfo,
+            &format_sql(
+                "UPDATE cubelet.index_maintenance SET %s",
+                &[&stale],
+            ),
+        );
+        a_round(db);
+        assert_eq!(
+            scheduled_where(
+                &conninfo,
+                "attempts = 0 AND last_error IS NULL AND \
+                 last_drift_fraction = 0 AND last_checked_at > \
+                 NOW() - INTERVAL '1 hour'",
+            ),
+            1,
+            "{stale}"
+        );
+    }
     drop_scratch(db);
 }
 
@@ -6838,6 +6865,46 @@ fn a_check_that_raises_fails_its_index_alone() {
         1,
         "the next was checked"
     );
+
+    // One that can pass is shown and not counted.
+    dblink_exec(
+        &conninfo,
+        r#"
+            CREATE OR REPLACE FUNCTION broken() RETURNS TRIGGER
+                LANGUAGE plpgsql
+                AS $f$
+            BEGIN
+                RAISE EXCEPTION 'full for now'
+                    USING ERRCODE = 'disk_full';
+            END
+            $f$;
+
+            UPDATE cubelet.index_maintenance
+            SET
+                attempts = 0,
+                last_error = 'an older one',
+                last_checked_at = NULL
+        "#,
+    );
+    a_round(db);
+    assert_eq!(
+        scheduled_where(
+            &conninfo,
+            "index_relid = 'ric_idx'::REGCLASS AND attempts = 0 AND \
+             last_error = 'full for now'",
+        ),
+        1,
+        "not counted"
+    );
+    assert_eq!(
+        scheduled_where(
+            &conninfo,
+            "index_relid = 'zzz_idx'::REGCLASS AND last_error IS \
+             NULL AND last_checked_at IS NOT NULL",
+        ),
+        1,
+        "the next was checked"
+    );
     drop_scratch(db);
 }
 
@@ -6862,5 +6929,80 @@ fn a_blocked_drop_holds_up_one_round_only() {
     release();
     assert_eq!(invalid_indexes(&conninfo), 1, "premise: blocked");
     assert!((4..10).contains(&took), "one wait of 5 s: {took} s");
+    drop_scratch(db);
+}
+
+/// TEST-ONLY: whether a round finds `index`'s schedule held: 1, or 0.
+#[pg_extern]
+fn schedule_is_held(index: pg_sys::Oid) -> i64 {
+    i64::from(crate::maintain::held_by_another(index))
+}
+
+/// A schedule that an open transaction changed in a savepoint it has
+/// released, as a PL/pgSQL `EXCEPTION` block does, is held, though
+/// the savepoint's own id is locked no more; and one it locked first.
+#[pg_test]
+fn a_schedule_written_in_a_savepoint_is_held() {
+    let db = "cubelet_worker_savepoint";
+    let conninfo = idle_schedule(db);
+    let is_held = || {
+        dblink_i64(
+            &conninfo,
+            "SELECT tests.schedule_is_held('ric_idx'::REGCLASS)",
+        )
+    };
+    assert_eq!(is_held(), 0, "nobody's");
+
+    let lock = "DO $d$ BEGIN PERFORM 1 FROM \
+                cubelet.index_maintenance FOR SHARE; END $d$";
+    let write = "UPDATE cubelet.index_maintenance SET attempts = 0";
+    for sql in [
+        &["BEGIN", write][..],
+        &["BEGIN", "SAVEPOINT s", write, "RELEASE s"],
+        // Two holders: a multixact.
+        &["BEGIN", lock, "SAVEPOINT s", write, "RELEASE s"],
+    ] {
+        hold(&conninfo, sql);
+        let held = is_held();
+        release();
+        assert_eq!(held, 1, "{sql:?}");
+        assert_eq!(is_held(), 0, "committed: {sql:?}");
+    }
+    drop_scratch(db);
+}
+
+/// TEST-ONLY: `cubelet.doctor()`'s `worker` row as with a launcher
+/// running: 1 if it says that the last worker was cut off, or 0.
+#[pg_extern]
+fn doctor_sees_a_round_cut_off() -> i64 {
+    crate::doctor::TEST_LAUNCHER_RUNS.set(true);
+    let (_, detail, _) = doctor_check(&doctor_rows(), "worker");
+    crate::doctor::TEST_LAUNCHER_RUNS.set(false);
+
+    i64::from(detail.contains("ended in the middle of a round"))
+}
+
+/// `cubelet.doctor()` says so of a worker that ended in the middle of
+/// a round, until another ends one; not of one still in it.
+#[pg_test]
+fn doctor_tells_of_a_round_cut_off() {
+    let db = "cubelet_worker_cut_off";
+    let (conninfo, worker, pid) = hold_a_rebuild(db, "ric");
+    let cut_off = || {
+        dblink_i64(
+            &conninfo,
+            "SELECT tests.doctor_sees_a_round_cut_off()",
+        )
+    };
+    assert_eq!(cut_off(), 0, "it runs");
+
+    let ended = terminated_promptly(&worker, pid);
+    let seen = cut_off();
+    release();
+    assert!(ended, "premise");
+    assert_eq!(seen, 1);
+
+    a_round(db);
+    assert_eq!(cut_off(), 0, "another ended its round");
     drop_scratch(db);
 }

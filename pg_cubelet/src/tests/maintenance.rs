@@ -3941,3 +3941,45 @@ fn maintenance_status_survives_an_unreadable_index() {
         Some("status_bad_idx -, status_good_idx 3")
     );
 }
+
+/// The planner takes the metapage's insert count of a table never
+/// analyzed: a cached metapage reads it anew.
+#[pg_test]
+fn a_cached_metapage_counts_later_inserts() {
+    use crate::engine::metapage;
+
+    install_am_opclasses();
+    build_index_with_drift("meta_count", 52, 100, 0);
+    let open = open_index_oid(am_format_oid("meta_count_idx"));
+    let count = || metapage::read(open.index()).inserted_since_build;
+    assert_eq!(count(), 0);
+
+    run_sql(
+        r#"
+            INSERT INTO meta_count
+            SELECT
+                1000 + g,
+                '[1, 2, 3, 4]'
+            FROM GENERATE_SERIES(1, 3) AS g
+        "#,
+    );
+    assert_eq!(count(), 3);
+}
+
+/// Calibration bits no build writes are a corrupt metapage.
+#[pg_test]
+fn a_calibration_of_unknown_bits_is_refused() {
+    install_am_opclasses();
+    build_index_with_drift("meta_bits", 53, 100, 0);
+    let oid = am_format_oid("meta_bits_idx");
+    let error = error_of(move || {
+        let open = open_index_oid(oid);
+        crate::engine::metapage::test_corrupt_queries_source(
+            open.index(),
+        );
+        drop(open);
+        let open = open_index_oid(oid);
+        crate::engine::metapage::read(open.index());
+    });
+    assert_sql_error(&error, "XX002", &["calibration word"]);
+}

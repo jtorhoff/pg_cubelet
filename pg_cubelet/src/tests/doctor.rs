@@ -773,3 +773,40 @@ fn doctor_does_not_tell_of_an_unreadable_tables_growth() {
     run_sql("RESET ROLE");
     assert!(!detail.contains("doctor_hidden_idx"), "{detail}");
 }
+
+/// A schedule whose last check failed is named, and once it parked
+/// by what parked it alone.
+#[pg_test]
+fn doctor_names_a_failing_schedule() {
+    am_format_native("doctor_failing", false);
+    run_sql(
+        "SELECT cubelet.schedule_maintenance('doctor_failing_idx')",
+    );
+    let check = || doctor_check(&doctor_rows(), "maintenance");
+    let tried_again = "and tried again";
+    let (status, detail, _) = check();
+    assert_eq!(status, "ok", "{detail}");
+
+    run_sql(
+        r#"
+            UPDATE cubelet.index_maintenance
+            SET
+                last_error = 'a test''s'
+        "#,
+    );
+    let (status, detail, _) = check();
+    assert_eq!(status, "warn", "{detail}");
+    assert!(detail.contains("public.doctor_failing_idx"), "{detail}");
+    assert!(detail.contains(tried_again), "{detail}");
+
+    run_sql(
+        r#"
+            UPDATE cubelet.index_maintenance
+            SET
+                queue_parked = TRUE
+        "#,
+    );
+    let (status, detail, _) = check();
+    assert_eq!(status, "fail", "{detail}");
+    assert!(!detail.contains(tried_again), "{detail}");
+}

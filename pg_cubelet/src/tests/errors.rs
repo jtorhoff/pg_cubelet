@@ -571,21 +571,30 @@ fn messages_quote_names_as_postgres_does() {
         &[r#"public."Err Quoted Idx" is not a pg_cubelet"#],
     );
     run_sql("SET ROLE err_quoted_other");
-    for (sql, part) in [
+    let owner = Spi::get_one::<String>("SELECT SESSION_USER::TEXT")
+        .expect("the owner")
+        .unwrap();
+    for (sql, part, remedy) in [
         (
             r#"
                 SELECT
                     cubelet.schedule_maintenance('"Err Quoted Vec"')
             "#,
             "must own the table of",
+            format_sql("SET ROLE %I", &[&owner]),
         ),
         (
             r#"SELECT cubelet.index_drift('"Err Quoted Vec"')"#,
             "SELECT on the table of",
+            "GRANT SELECT ON public.\"Err Quoted\" TO \
+             err_quoted_other"
+                .to_string(),
         ),
     ] {
+        let error = sql_error(sql);
+        assert_sql_hint(&error, &remedy);
         assert_sql_error(
-            &sql_error(sql),
+            &error,
             "42501",
             &[part, r#"of public."Err Quoted Vec""#],
         );

@@ -165,8 +165,8 @@ on it; the fix, which used to follow ` — `, is the HINT.
 ## Unsafe code
 
 Unsafe code lives at the Postgres boundary: the `am/` callbacks and the safe wrappers in `pg.rs`,
-`engine/buffer.rs`, `engine/heap.rs`, `engine/cache.rs`, `engine/shared.rs`, `engine/sorter.rs`, `vector.rs`
-and `guard.rs`, plus the SIMD kernels, the reloptions' registration and layout (`engine/options.rs`), the
+`engine/buffer.rs`, `engine/heap.rs`, `engine/cache.rs`, `engine/shared.rs`, `engine/sorter.rs`,
+`engine/metapage/mod.rs`, `engine/calibration_queries.rs`, `vector.rs` and `guard.rs`, plus the SIMD kernels, the reloptions' registration and layout (`engine/options.rs`), the
 planner's and the build's structs where the engine is handed them (`engine/scan/mod.rs`, `engine/filter.rs`,
 `engine/build/`), and the worker's own: its signal handling, its top-level statements
 (`worker/top_level.rs`), its registrations (`worker/handle.rs`) and the shared memory `worker/wake.rs`
