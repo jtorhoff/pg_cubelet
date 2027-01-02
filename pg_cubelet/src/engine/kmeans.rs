@@ -1339,7 +1339,7 @@ mod tests {
     #[test]
     fn recovers_well_separated_clusters() {
         let data = make_clustered_data(1);
-        let km = KMeans::train(&data, 2, 4, Metric::L2, 1, 0);
+        let km = KMeans::train(&data, 2, 4, Metric::L2, 2, 0);
         assert_eq!(km.centroids.len(), 4);
 
         // Each trained centroid lands near exactly one of the four

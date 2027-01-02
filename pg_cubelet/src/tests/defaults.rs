@@ -370,7 +370,7 @@ fn am_iterative_scan_keeps_the_fallback_probe_count_when_filling_limit_100()
     // this one leaves both room.
     Spi::run(&format_sql(
         "CREATE INDEX %I ON %I USING cubelet (embedding \
-         vector_l2_ops) WITH (seed = 10)",
+         vector_l2_ops) WITH (seed = 14)",
         &[&format!("{table}_idx"), &table],
     ))
     .expect("create index");

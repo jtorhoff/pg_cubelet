@@ -22,38 +22,39 @@
 /// `SplitMix64::new` doesn't hash its seed, so two consumers seeded
 /// from the same `seed` would draw lock-step correlated sequences.
 pub(crate) mod domain {
-    // ASCII-ish "KMEANS_1"
-    pub(crate) const KMEANS: u64 = 0x4B4D45414E535F31;
+    /// The k-means sample (`kmeans.rs`): not on-disk format. ASCII
+    /// "KMEANS__".
+    pub(crate) const KMEANS: u64 = 0x4B_4D_45_41_4E_53_5F_5F;
     /// The RaBitQ rotation's stream (`rotation.rs`): on-disk format,
     /// like `fnv1a64` — an index's codes are only meaningful
     /// against the rotation this constant and the seed regenerate.
     /// ASCII "ROTATION".
-    pub(crate) const ROTATION: u64 = 0x524F544154494F4E;
+    pub(crate) const ROTATION: u64 = 0x52_4F_54_41_54_49_4F_4E;
     /// The query rounding offsets of `rabitq::prepare_query_into`:
     /// not on-disk format (they decide which of two neighbouring
     /// 4-bit levels a query coordinate rounds to), so ranks can
     /// differ between builds that change it. ASCII "ROUNDING".
-    pub(crate) const ROUNDING: u64 = 0x524F_554E_4449_4E47;
+    pub(crate) const ROUNDING: u64 = 0x52_4F_55_4E_44_49_4E_47;
     /// The sample queries of the build-time calibration
     /// (`calibrate.rs`): not on-disk format, they decide which
     /// rows stand in for queries. ASCII "CALIBRAT".
-    pub(crate) const CALIBRATION: u64 = 0x4341_4C49_4252_4154;
+    pub(crate) const CALIBRATION: u64 = 0x43_41_4C_49_42_52_41_54;
     /// The rows that stand in for sample queries a cosine index
     /// leaves out (`source.rs`). ASCII "SPAREROW".
-    pub(crate) const SPARES: u64 = 0x5350_4152_4552_4F57;
+    pub(crate) const SPARES: u64 = 0x53_50_41_52_45_52_4F_57;
     /// Which blocks a build's count reads when it does not read
     /// them all (`source.rs`). ASCII "BLOCKS__".
-    pub(crate) const BLOCKS: u64 = 0x424C_4F43_4B53_5F5F;
+    pub(crate) const BLOCKS: u64 = 0x42_4C_4F_43_4B_53_5F_5F;
     /// The rows a build's count keeps for the k-means sample's
     /// center (`source.rs`). ASCII "CENTER__".
-    pub(crate) const CENTER: u64 = 0x4345_4E54_4552_5F5F;
+    pub(crate) const CENTER: u64 = 0x43_45_4E_54_45_52_5F_5F;
     /// A list split's 2-means seeding (`split.rs`), XORed with the
     /// split list's chain id too: not on-disk format. ASCII
     /// "SPLIT___".
-    pub(crate) const SPLIT: u64 = 0x5350_4C49_545F_5F5F;
+    pub(crate) const SPLIT: u64 = 0x53_50_4C_49_54_5F_5F_5F;
     /// The shadow test's sample (`shadow.rs`): not on-disk format.
     /// ASCII "SHADOW__".
-    pub(crate) const SHADOW: u64 = 0x5348_4144_4F57_5F5F;
+    pub(crate) const SHADOW: u64 = 0x53_48_41_44_4F_57_5F_5F;
 }
 
 /// A SplitMix64 generator, seeded once and then advanced via
